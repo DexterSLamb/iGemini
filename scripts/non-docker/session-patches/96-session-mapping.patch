@@ -33,6 +33,7 @@ diff --git a/server/modules/database/migrations.ts b/server/modules/database/mig
 +    migrateLegacySessionNames(db);
      ensureProjectsForSessionPaths(db);
 diff --git a/server/modules/database/tests/sessions-provider-mapping.test.ts b/server/modules/database/tests/sessions-provider-mapping.test.ts
+index 45e4a41..5305455 100644
 --- a/server/modules/database/tests/sessions-provider-mapping.test.ts
 +++ b/server/modules/database/tests/sessions-provider-mapping.test.ts
 @@ -44,6 +44,17 @@
