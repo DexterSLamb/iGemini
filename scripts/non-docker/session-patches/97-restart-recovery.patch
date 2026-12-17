@@ -1,0 +1,333 @@
+diff --git a/server/modules/database/migrations.ts b/server/modules/database/migrations.ts
+index fd09ce8..05c4e30 100644
+--- a/server/modules/database/migrations.ts
++++ b/server/modules/database/migrations.ts
+@@ -226,6 +226,7 @@ const rebuildProjectsTableWithPrimaryKeySchema = (db: Database): void => {
+         isArchived
+       FROM prepared_rows
+     `);
++    db.exec('DROP TRIGGER IF EXISTS ig_publish_shell_draft');
+     db.exec('DROP TABLE projects');
+     db.exec('ALTER TABLE projects__new RENAME TO projects');
+     db.exec('COMMIT');
+@@ -280,6 +281,10 @@ const rebuildSessionsTableWithProjectSchema = (db: Database): void => {
+     ? "COALESCE(provider, 'claude')"
+     : "'claude'";
+ 
++  const providerSessionIdExpression = columnNames.includes('provider_session_id')
++    ? 'provider_session_id'
++    : 'session_id';
++
+   const customNameExpression = columnNames.includes('custom_name')
+     ? 'custom_name'
+     : 'NULL';
+@@ -307,6 +312,7 @@ const rebuildSessionsTableWithProjectSchema = (db: Database): void => {
+     db.exec(`
+       CREATE TABLE sessions__new (
+         session_id TEXT NOT NULL,
++        provider_session_id TEXT,
+         provider TEXT NOT NULL DEFAULT 'claude',
+         custom_name TEXT,
+         project_path TEXT,
+@@ -324,6 +330,7 @@ const rebuildSessionsTableWithProjectSchema = (db: Database): void => {
+       WITH source_rows AS (
+         SELECT
+           session_id,
++          ${providerSessionIdExpression} AS provider_session_id,
+           ${providerExpression} AS provider,
+           ${customNameExpression} AS custom_name,
+           ${projectPathExpression} AS project_path,
+@@ -338,6 +345,7 @@ const rebuildSessionsTableWithProjectSchema = (db: Database): void => {
+       ranked_rows AS (
+         SELECT
+           session_id,
++          provider_session_id,
+           provider,
+           custom_name,
+           project_path,
+@@ -353,6 +361,7 @@ const rebuildSessionsTableWithProjectSchema = (db: Database): void => {
+       )
+       INSERT INTO sessions__new (
+         session_id,
++        provider_session_id,
+         provider,
+         custom_name,
+         project_path,
+@@ -363,6 +372,7 @@ const rebuildSessionsTableWithProjectSchema = (db: Database): void => {
+       )
+       SELECT
+         session_id,
++        provider_session_id,
+         provider,
+         custom_name,
+         project_path,
+@@ -373,6 +383,7 @@ const rebuildSessionsTableWithProjectSchema = (db: Database): void => {
+       FROM ranked_rows
+       WHERE session_rank = 1
+     `);
++    db.exec('DROP TRIGGER IF EXISTS ig_publish_shell_draft');
+     db.exec('DROP TABLE sessions');
+     db.exec('ALTER TABLE sessions__new RENAME TO sessions');
+     db.exec('COMMIT');
+diff --git a/server/modules/database/tests/sessions-provider-mapping.test.ts b/server/modules/database/tests/sessions-provider-mapping.test.ts
+index 5305455..f8ada3c 100644
+--- a/server/modules/database/tests/sessions-provider-mapping.test.ts
++++ b/server/modules/database/tests/sessions-provider-mapping.test.ts
+@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
+ import path from 'node:path';
+ import test from 'node:test';
+ 
+-import { closeConnection } from '@/modules/database/connection.js';
++import { closeConnection, getConnection } from '@/modules/database/connection.js';
+ import { initializeDatabase } from '@/modules/database/init-db.js';
+ import { sessionsDb } from '@/modules/database/repositories/sessions.db.js';
+ 
+@@ -54,6 +54,49 @@ test('restart preserves unbound app sessions and existing native mappings', asyn
+   });
+ });
+ 
++test('pre-mapping tables and name-only rows backfill once, never on later app sessions', async () => {
++  await withIsolatedDatabase(async () => {
++    const db = getConnection();
++    db.exec(`
++      DROP TRIGGER ig_publish_shell_draft;
++      DROP TABLE sessions;
++      CREATE TABLE sessions (session_id TEXT PRIMARY KEY, workspace_path TEXT, provider TEXT);
++      INSERT INTO sessions VALUES ('legacy', NULL, 'claude');
++      CREATE TABLE session_names (session_id TEXT, provider TEXT, custom_name TEXT, created_at TEXT, updated_at TEXT);
++      INSERT INTO session_names VALUES ('named', 'claude', 'Title', NULL, NULL);
++    `);
++    await initializeDatabase();
++    sessionsDb.createAppSession('empty', 'claude', '/workspace/demo');
++    await initializeDatabase();
++    assert.equal(sessionsDb.getSessionById('legacy')?.provider_session_id, 'legacy');
++    assert.equal(sessionsDb.getSessionById('named')?.provider_session_id, 'named');
++    assert.equal(sessionsDb.getSessionById('named')?.custom_name, 'Title');
++    assert.equal(sessionsDb.getSessionById('empty')?.provider_session_id, null);
++  });
++});
++
++test('workspace upgrade preserves explicit and unbound IDs and restores draft publication', async () => {
++  await withIsolatedDatabase(async () => {
++    const db = getConnection();
++    sessionsDb.createAppSession('empty', 'claude', '/workspace/demo');
++    sessionsDb.createAppSession('bound', 'claude', '/workspace/demo');
++    sessionsDb.assignProviderSessionId('bound', 'private-id');
++    const project = sessionsDb.getSessionById('empty')!.project_path!;
++    const draft = sessionsDb.reserveAppSession('pending', project);
++    db.exec('ALTER TABLE sessions RENAME COLUMN project_path TO workspace_path');
++    closeConnection();
++    await initializeDatabase();
++    await initializeDatabase();
++    assert.equal(sessionsDb.getSessionById('empty')?.provider_session_id, null);
++    assert.equal(sessionsDb.getSessionById('bound')?.provider_session_id, 'private-id');
++    getConnection().prepare('INSERT INTO ig_session_rounds(session,token,actor,request) VALUES (?,?,?,?)')
++      .run(draft, 'turn', 'test', 'request');
++    assert.equal(sessionsDb.getSessionById(draft)?.project_path, project);
++    assert.equal(sessionsDb.getUnpublishedDraft(draft), null);
++    assert.deepEqual(getConnection().pragma('foreign_key_check'), []);
++  });
++});
++
+ test('app sessions get the provider id assigned without creating a duplicate row', async () => {
+   await withIsolatedDatabase(() => {
+     sessionsDb.createAppSession('app-id-1', 'claude', '/workspace/demo');
+diff --git a/server/modules/session-copies/store.js b/server/modules/session-copies/store.js
+index e571778..9e305e3 100644
+--- a/server/modules/session-copies/store.js
++++ b/server/modules/session-copies/store.js
+@@ -75,6 +75,8 @@ export class CopyStore {
+           // A missing or temporarily inaccessible *private* transcript is
+           // still native. A personal transcript with the same UUID is unrelated.
+           if (nativeLayout || (!row.jsonl_path && (!row.provider_session_id || row.session_id !== sourceId))) continue;
++          if (row.jsonl_path === null && this.db.prepare(`SELECT 1 FROM ig_shell_drafts WHERE published_session=?
++            UNION ALL SELECT 1 FROM ig_session_rounds WHERE session=? LIMIT 1`).get(row.session_id,row.session_id)) continue;
+         }
+         const project = row.project_path && path.isAbsolute(row.project_path) ? actual(row.project_path) : '';
+         // Null/ambiguous project paths stay pending for source verification.
+diff --git a/server/modules/websocket/services/round-transcript.js b/server/modules/websocket/services/round-transcript.js
+index f2a865f..ec1389d 100644
+--- a/server/modules/websocket/services/round-transcript.js
++++ b/server/modules/websocket/services/round-transcript.js
+@@ -21,17 +21,42 @@ function checkPath(file, nativeId) {
+ function findFile(nativeId) {
+   if (!uuid.test(nativeId)) throw Error('Invalid native Claude session ID');
+   const root = privateRoot();
+-  if (!fs.existsSync(root)) return null;
++  if (!fs.lstatSync(root,{throwIfNoEntry:false})) return null;
+   const paths = [];
+   for (const dir of fs.readdirSync(root, {withFileTypes:true})) {
+     if (!dir.isDirectory()) continue;
+     const candidate = path.join(root,dir.name,nativeId+'.jsonl');
+-    if (fs.existsSync(candidate)) paths.push(checkPath(candidate,nativeId));
++    if (fs.lstatSync(candidate,{throwIfNoEntry:false})) paths.push(checkPath(candidate,nativeId));
+   }
+   if (paths.length > 1) throw Error('Ambiguous native Claude transcript');
+   return paths[0] ?? null;
+ }
+ 
++function canRetryUnwrittenTurn(id, project) {
++  const db = getConnection();
++  const hasTable = name => db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
++  if (!hasTable('ig_round_boundaries')) return false;
++  const attempts = db.prepare(`SELECT r.outcome, r.pid, b.native, b.offset, b.resume
++    FROM ig_session_rounds r LEFT JOIN ig_round_boundaries b ON b.revision=r.revision
++    WHERE r.session=?`).all(id);
++  if (!attempts.length || attempts.some(turn =>
++    !['stopped','error'].includes(turn.outcome) || turn.pid !== null ||
++    turn.resume !== 0 || turn.offset !== 0 || !turn.native)) return false;
++
++  const draft = db.prepare(`SELECT d.published_session, p.project_path FROM ig_shell_drafts d
++    LEFT JOIN projects p ON p.project_id=d.project_id WHERE d.session_id=?`).get(id);
++  if (draft && (draft.published_session !== id || draft.project_path !== project)) return false;
++  if (!draft && attempts.some(turn => turn.native === id)) return false;
++  if (hasTable('ig_owned_files') && db.prepare('SELECT 1 FROM ig_owned_files WHERE session_id=?').get(id)) return false;
++  if (hasTable('ig_copies') && db.prepare('SELECT 1 FROM ig_copies WHERE id=?').get(id)) return false;
++  const previousIds = new Set(attempts.map(turn => turn.native));
++  previousIds.delete(id);
++  for (const previous of previousIds) {
++    if (findFile(previous)) return false;
++  }
++  return true;
++}
++
+ export function runnable(id) {
+   const root = privateRoot();
+   const row = sessionsDb.getSessionById(id);
+@@ -44,9 +69,10 @@ export function runnable(id) {
+     const encoded = dir.replace(/[^a-z0-9-]/gi,'-');
+     if (fs.lstatSync(path.join(root,encoded),{throwIfNoEntry:false})?.isSymbolicLink()) throw Error('Linked Claude project directory');
+   }
+-  const nativeId = row.provider_session_id;
++  let nativeId = row.provider_session_id;
+   if (row.jsonl_path && !nativeId) throw Error('Unmapped Claude transcript');
+   const file = row.jsonl_path ? checkPath(row.jsonl_path,nativeId) : nativeId && findFile(nativeId);
++  if (!file && row.jsonl_path === null && nativeId === id && canRetryUnwrittenTurn(id,cwd)) nativeId = null;
+   if ((nativeId && !uuid.test(nativeId)) || (nativeId && !file)) throw Error('Private Claude transcript unavailable');
+   return { id, cwd, nativeId: nativeId || row.draft_native_id || randomUUID(), resume:Boolean(file), file, offset:file ? fs.statSync(file).size : 0 };
+ }
+diff --git a/server/modules/websocket/tests/round-restart.test.js b/server/modules/websocket/tests/round-restart.test.js
+new file mode 100644
+index 0000000..01e1dca
+--- /dev/null
++++ b/server/modules/websocket/tests/round-restart.test.js
+@@ -0,0 +1,119 @@
++import assert from 'node:assert/strict';
++import { randomUUID } from 'node:crypto';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { after, test } from 'node:test';
++
++const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ig-restart-')));
++const config = path.join(home, '.claude-igemini');
++const project = path.join(home, 'project');
++const library = path.join(config, 'projects', 'fixture');
++fs.mkdirSync(library, {recursive:true});
++fs.mkdirSync(project);
++Object.assign(process.env, {HOME:home, USERPROFILE:home, DATABASE_PATH:path.join(home,'db.sqlite'), CLAUDE_CONFIG_DIR:config});
++delete process.env.IGEMINI_MIGRATE_CODEX_PROJECT;
++const {initializeDatabase, getConnection, closeConnection, sessionsDb, projectsDb} = await import('../../database/index.js');
++const {initializeSessionCopies} = await import('../../session-copies/index.js');
++const {startRound, finishRound} = await import('../services/session-rounds.js');
++const {runnable, bindNative, syncTranscript} = await import('../services/round-transcript.js');
++after(() => {
++  closeConnection();
++  fs.rmSync(home, {recursive:true, force:true});
++});
++await initializeDatabase();
++initializeSessionCopies();
++projectsDb.createProjectPath(project);
++const db = getConnection();
++
++async function failedStart(side, draft = true) {
++  const id = draft ? sessionsDb.reserveAppSession(randomUUID(), project)
++    : sessionsDb.createAppSession(randomUUID(), 'claude', project);
++  const scope = runnable(id);
++  const run = startRound(id, 'test', randomUUID(), side, randomUUID(), scope);
++  bindNative(scope);
++  await finishRound(run, side === 'shell' ? 'stopped' : 'error', () => syncTranscript(scope));
++  assert.equal(sessionsDb.getSessionById(id).provider_session_id, null);
++  db.prepare('UPDATE sessions SET provider_session_id=session_id WHERE session_id=?').run(id);
++  return id;
++}
++
++test('retry a proven empty first turn without modifying its mapping on inspection', async () => {
++  for (const [side,draft] of [['chat',true],['shell',true],['chat',false]]) {
++    const id = await failedStart(side, draft);
++    sessionsDb.updateSessionCustomName(id, 'Keep this title');
++    await initializeDatabase();
++    const scope = runnable(id);
++    assert.equal(scope.resume, false);
++    assert.notEqual(scope.nativeId, id);
++    assert.equal(sessionsDb.getSessionById(id).provider_session_id, id);
++    const run = startRound(id, 'test', randomUUID(), side, randomUUID(), scope);
++    bindNative(scope);
++    const file = path.join(library,scope.nativeId+'.jsonl');
++    const body = JSON.stringify({type:'user',sessionId:scope.nativeId,message:{role:'user',content:'partial'}})+'\n';
++    fs.writeFileSync(file, body);
++    await finishRound(run, 'stopped', () => syncTranscript(scope));
++    await initializeDatabase();
++    assert.equal(runnable(id).resume, true);
++    assert.equal(runnable(id).file, file);
++    assert.equal(sessionsDb.getSessionById(id).custom_name, 'Keep this title');
++    assert.equal(fs.readFileSync(file,'utf8'), body);
++    fs.unlinkSync(file);
++    assert.throws(() => runnable(id));
++  }
++});
++
++test('an earlier attempt with a surviving transcript prevents blank retry', async () => {
++  const id = await failedStart('chat', false);
++  const earlier = db.prepare(`SELECT native FROM ig_session_rounds JOIN ig_round_boundaries USING(revision)
++    WHERE session=?`).get(id).native;
++  const file = path.join(library, earlier+'.jsonl');
++  fs.writeFileSync(file, 'retained partial answer\n');
++  assert.throws(() => runnable(id), /transcript unavailable/);
++  assert.equal(fs.readFileSync(file,'utf8'), 'retained partial answer\n');
++});
++
++test('missing history, live work, ambiguous journals and ownership receipts never start blank', async () => {
++  const missing = randomUUID();
++  const empty = sessionsDb.createAppSession(randomUUID(), 'claude', project);
++  db.prepare('UPDATE sessions SET provider_session_id=session_id WHERE session_id=?').run(empty);
++  assert.throws(() => runnable(empty), /transcript unavailable/);
++  sessionsDb.createSession(missing, 'claude', project, 'Missing history');
++  assert.throws(() => runnable(missing), /transcript unavailable/);
++  const id = await failedStart('shell');
++  const revision = db.prepare('SELECT revision FROM ig_session_rounds WHERE session=?').get(id).revision;
++  for (const [statement,key] of [
++    ['UPDATE ig_session_rounds SET outcome=NULL WHERE revision=?',revision],
++    ['UPDATE ig_session_rounds SET pid=123 WHERE revision=?',revision],
++    ["UPDATE ig_session_rounds SET outcome='completed' WHERE revision=?",revision],
++    ['UPDATE ig_round_boundaries SET resume=1 WHERE revision=?',revision],
++    ['UPDATE ig_round_boundaries SET offset=8 WHERE revision=?',revision],
++    ['DELETE FROM ig_round_boundaries WHERE revision=?',revision],
++    ['DELETE FROM ig_shell_drafts WHERE session_id=?',id],
++    ['UPDATE sessions SET isArchived=1 WHERE session_id=?',id],
++    ["UPDATE sessions SET jsonl_path='lost' WHERE session_id=?",id],
++    ["UPDATE sessions SET provider_session_id=NULL, jsonl_path='lost' WHERE session_id=?",id],
++  ]) {
++    db.exec('SAVEPOINT guard');
++    db.prepare(statement).run(key);
++    assert.throws(() => runnable(id), undefined, statement);
++    db.exec('ROLLBACK TO guard; RELEASE guard');
++  }
++  const file = path.join(library,id+'.jsonl');
++  fs.writeFileSync(file, 'private history\n');
++  assert.equal(runnable(id).resume,true);
++  const {registerOwnedFile} = await import('../../session-copies/ownership.js');
++  registerOwnedFile(id,file);
++  fs.unlinkSync(file);
++  assert.throws(() => runnable(id), /transcript unavailable/);
++});
++
++test('personal migration does not claim an iGemini draft after a failed first turn', async () => {
++  const id = await failedStart('chat');
++  if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='ig_copy_policy'").get()) {
++    db.exec('DELETE FROM ig_copy_policy');
++    initializeSessionCopies();
++    assert.equal(db.prepare('SELECT 1 FROM ig_copies WHERE id=?').get(id), undefined);
++  }
++  assert.equal(runnable(id).resume, false);
++});

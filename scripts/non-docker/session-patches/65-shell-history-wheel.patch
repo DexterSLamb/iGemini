@@ -1,0 +1,97 @@
+diff --git a/src/components/shell/hooks/useShellTerminal.ts b/src/components/shell/hooks/useShellTerminal.ts
+--- a/src/components/shell/hooks/useShellTerminal.ts
++++ b/src/components/shell/hooks/useShellTerminal.ts
+@@ -19,6 +19,7 @@
+ } from '../utils/mobileTerminalSelection';
+ import { sendSocketMessage } from '../utils/socket';
+ import { ensureXtermFocusStyles } from '../utils/terminalStyles';
++import { installHistoryWheel } from '../utils/historyWheel';
+ 
+ // CLIs running inside the pty (e.g. `claude auth login`'s "press c to copy"
+ // device-flow prompt) write to the clipboard via an OSC 52 escape sequence,
+@@ -226,6 +227,7 @@
+     }
+ 
+     const nextTerminal = new Terminal(TERMINAL_OPTIONS);
++    installHistoryWheel(nextTerminal);
+     terminalRef.current = nextTerminal;
+ 
+     const nextFitAddon = new FitAddon();
+diff --git a/src/components/shell/utils/historyWheel.ts b/src/components/shell/utils/historyWheel.ts
+new file mode 100644
+--- /dev/null
++++ b/src/components/shell/utils/historyWheel.ts
+@@ -0,0 +1,29 @@
++import type { Terminal } from '@xterm/xterm';
++
++export function installHistoryWheel(terminal: Terminal) {
++  let remainder = 0;
++  let screen: HTMLElement | null = null;
++  terminal.attachCustomWheelEventHandler(event => {
++    const buffer = terminal.buffer.active;
++    if (buffer.type !== 'normal' || terminal.modes.mouseTrackingMode !== 'none' ||
++        event.deltaMode !== WheelEvent.DOM_DELTA_PIXEL || !event.deltaY ||
++        event.shiftKey || event.ctrlKey || event.altKey || event.metaKey ||
++        Math.abs(event.deltaX) > Math.abs(event.deltaY) ||
++        (event.deltaY < 0 ? buffer.viewportY === 0 : buffer.viewportY === buffer.baseY)) {
++      remainder = 0;
++      return true;
++    }
++    screen ??= terminal.element?.querySelector<HTMLElement>('.xterm-screen') ?? null;
++    const rowHeight = parseFloat(screen?.style.height ?? '') / terminal.rows;
++    if (!(rowHeight > 0)) return true;
++    const distance = remainder + event.deltaY * (terminal.options.scrollSensitivity ?? 1) / rowHeight;
++    const direction = Math.sign(event.deltaY);
++    let lines = direction * Math.max(0, Math.floor(direction * distance + 0.5));
++    if (!lines && event.deltaY < 0 && buffer.viewportY === buffer.baseY) lines = -1;
++    if (lines) terminal.scrollLines(lines);
++    const reachedEdge = (lines < 0 && buffer.viewportY === 0) || (lines > 0 && buffer.viewportY === buffer.baseY);
++    remainder = reachedEdge ? 0 : distance - lines;
++    if (event.cancelable) event.preventDefault();
++    return false;
++  });
++}
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -372,3 +372,40 @@
+   assert.equal(await editor(first.page).inputValue(), '');
+   assert(![first, second].some(app => app.requests.some(r => r.frame.type === 'chat.send')));
+ });
++
++test('Shell wheel leaves following on the first upward tick during output and resumes only at the bottom', async t => {
++  const { page, requests, send } = await openApp(t);
++  await page.getByRole('button', { name: 'Shell', exact: true }).click();
++  const peer = (await until(() => requests.find(item => item.frame.type === 'init'))).peer;
++  const output = data => send(peer, { type: 'output', data });
++  const viewport = page.locator('.xterm:visible .xterm-viewport');
++  const screen = page.locator('.xterm:visible .xterm-screen');
++  const metrics = () => viewport.evaluate(node => [node.scrollTop, node.scrollHeight - node.clientHeight]);
++  const wheel = (deltaY, count = 1) => screen.evaluate((node, args) => {
++    for (let index = 0; index < args.count; index++)
++      node.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: args.deltaY }));
++  }, { deltaY, count });
++  output(Array.from({ length: 200 }, (_, index) => 'initial row ' + index + '\r\n').join(''));
++  const start = await until(async () => { const [top, end] = await metrics(); return top > 300 && top === end && top; });
++  await wheel(-0.25);
++  output('arrived during scroll\r\n'.repeat(8));
++  await until(async () => (await metrics())[1] > start);
++  const [held, end] = await metrics();
++  assert(held < start, 'new output recaptured the viewport after the first upward tick');
++  await wheel(-0.25, 255);
++  await until(async () => Math.abs(start - (await metrics())[0] - 64) < 4);
++  await wheel(100000);
++  await until(async () => (await metrics())[0] === end);
++  output('only follow again at bottom\r\n'.repeat(8));
++  await until(async () => { const [top, bottom] = await metrics(); return top === bottom && top > end; });
++  await wheel(-100000);
++  await until(async () => (await metrics())[0] === 0);
++  await wheel(0.25, 256);
++  await until(async () => Math.abs((await metrics())[0] - 64) < 4);
++  assert(!requests.some(item => item.frame.type === 'input'));
++  output('\x1b[?1049h\x1b[?1000h\x1b[?1006h');
++  await until(async () => (await metrics())[1] === 0);
++  await screen.hover();
++  await page.mouse.wheel(0, -120);
++  await until(() => requests.some(item => item.frame.type === 'input' && /^\x1b\[<64;/.test(item.frame.data)));
++});

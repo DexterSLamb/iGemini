@@ -1,0 +1,159 @@
+diff --git a/src/index.css b/src/index.css
+index 504d041..dd42102 100644
+--- a/src/index.css
++++ b/src/index.css
+@@ -837,6 +837,12 @@
+   }
+   
+   /* Improved textarea styling */
++  .chat-composer-shell textarea[data-slot="prompt-input-textarea"] {
++    overflow-x: hidden;
++    overflow-wrap: anywhere;
++    transition-property: color, background-color, border-color, outline-offset, box-shadow;
++  }
++
+   .chat-input-placeholder {
+     display: block !important;
+     scrollbar-width: thin;
+diff --git a/src/components/chat/hooks/useChatComposerState.ts b/src/components/chat/hooks/useChatComposerState.ts
+index 6d28b69..4e967dc 100644
+--- a/src/components/chat/hooks/useChatComposerState.ts
++++ b/src/components/chat/hooks/useChatComposerState.ts
+@@ -224,7 +224,6 @@ export function useChatComposerState({
+     if (textareaRef.current) restoreSelection(textareaRef.current);
+   }, [restoreSelection]);
+   const inputHighlightRef = useRef<HTMLDivElement>(null);
+-  const textareaLineHeightRef = useRef<number | null>(null);
+   const lastAutosizedInputRef = useRef<string | null>(null);
+   const handleSubmitRef = useRef<
+     ((event: FormEvent<HTMLFormElement> | MouseEvent | TouchEvent | KeyboardEvent<HTMLTextAreaElement>) => Promise<void>) | null
+@@ -485,20 +484,53 @@ export function useChatComposerState({
+ 
+   const resizeTextarea = useCallback((target: HTMLTextAreaElement) => {
+     target.style.height = 'auto';
++    if (!target.value) {
++      setIsTextareaExpanded(false);
++      lastAutosizedInputRef.current = '';
++      return;
++    }
+     const nextHeight = Math.max(22, target.scrollHeight);
+     target.style.height = `${nextHeight}px`;
+ 
+-    let lineHeight = textareaLineHeightRef.current;
+-    if (!lineHeight) {
+-      lineHeight = parseInt(window.getComputedStyle(target).lineHeight);
+-      textareaLineHeightRef.current = Number.isFinite(lineHeight) ? lineHeight : 24;
+-    }
+-
+-    const expanded = nextHeight > (textareaLineHeightRef.current || 24) * 2;
++    const style = window.getComputedStyle(target);
++    const baseHeight = parseFloat(style.lineHeight) * target.rows +
++      parseFloat(style.paddingBlockStart) + parseFloat(style.paddingBlockEnd);
++    const expanded = nextHeight > baseHeight + 1;
+     setIsTextareaExpanded((previous) => previous === expanded ? previous : expanded);
+     lastAutosizedInputRef.current = target.value;
+   }, []);
+ 
++  useLayoutEffect(() => {
++    const target = textareaRef.current;
++    const body = target?.parentElement;
++    if (!target || !body) return;
++    let lastWidth = -1;
++    let lastHeight = -1;
++    const update = () => {
++      const width = body.clientWidth;
++      const height = window.innerHeight;
++      if (width === lastWidth && height === lastHeight) return;
++      lastWidth = width;
++      lastHeight = height;
++      if (!width) return;
++      const desktop = window.matchMedia('(min-width: 768px), (hover: hover) and (pointer: fine)').matches;
++      target.rows = desktop ? 3 : 2;
++      target.style.maxHeight = desktop ? Math.min(300, Math.floor(height * 0.4)) + 'px' : '';
++      const top = target.scrollTop;
++      resizeTextarea(target);
++      target.scrollTop = top;
++      syncInputOverlayScroll(target);
++    };
++    const observer = new ResizeObserver(update);
++    observer.observe(body);
++    window.addEventListener('resize', update);
++    update();
++    return () => {
++      observer.disconnect();
++      window.removeEventListener('resize', update);
++    };
++  }, [draftKey, resizeTextarea, syncInputOverlayScroll]);
++
+   const handleImageFiles = useCallback((files: File[]) => {
+     if (activeDraft.current !== draftKey || preparing.current.has(draftKey) || !round.canEditDraft()) return;
+     const validFiles = files.filter((file) => {
+@@ -868,14 +900,6 @@ export function useChatComposerState({
+     resizeTextarea(textareaRef.current);
+   }, [input, resizeTextarea]);
+ 
+-  useEffect(() => {
+-    if (!textareaRef.current || input.trim()) {
+-      return;
+-    }
+-    textareaRef.current.style.height = 'auto';
+-    setIsTextareaExpanded(false);
+-  }, [input]);
+-
+   const handleInputChange = useCallback(
+     (event: ChangeEvent<HTMLTextAreaElement>) => {
+       const newValue = event.target.value;
+@@ -886,8 +910,6 @@ export function useChatComposerState({
+       setCursorPosition(cursorPos);
+ 
+       if (!newValue.trim()) {
+-        event.target.style.height = 'auto';
+-        setIsTextareaExpanded(false);
+         resetCommandMenuState();
+         return;
+       }
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index 18c6966..ac1c00a 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -297,3 +297,40 @@ test('explicit Shell reload restores only that tab; stop and disconnect are dist
+   await page.locator('.chat-composer-shell textarea:visible').waitFor();
+   assert.equal(requests.filter(r => r.frame.type === 'init').length, before);
+ });
++
++test('chat input has three desktop rows, wraps and scrolls long drafts without sending', async t => {
++  const { page, requests } = await openApp(t);
++  const editor = page.locator('.chat-composer-shell textarea:visible');
++  await until(() => editor.isEditable());
++  const measure = () => editor.evaluate(node => ({
++    rows: node.rows, height: node.clientHeight, content: node.scrollHeight,
++    extraWidth: node.scrollWidth - node.clientWidth, gutter: node.offsetHeight - node.clientHeight,
++    limit: parseFloat(getComputedStyle(node).maxHeight),
++  }));
++  const empty = await measure();
++  assert.equal(empty.rows, 3);
++  assert.equal(empty.gutter, 0);
++  await editor.fill('One\nTwo\nThree');
++  assert.equal((await measure()).height, empty.height);
++  const text = '无空格路径/' + 'a'.repeat(4000);
++  await editor.fill(text);
++  const long = await measure();
++  assert(long.extraWidth <= 1 && long.height > empty.height && long.content > long.height);
++  assert(Math.abs(long.height - long.limit) <= 1);
++  assert(await editor.evaluate(node => { node.scrollTop = node.scrollHeight; return node.scrollTop > 0; }));
++  await page.setViewportSize({ width: 830, height: 520 });
++  await until(async () => (await measure()).height <= 209);
++  assert.equal(await editor.inputValue(), text);
++  await editor.fill('');
++  assert.equal((await measure()).height, empty.height);
++  assert(!requests.some(({ frame }) => frame.type === 'chat.send'));
++});
++
++test('narrow touch layout retains the existing two-row chat input', async t => {
++  const shared = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
++  t.after(() => shared.close());
++  const { page } = await openApp(t, { shared });
++  const editor = page.locator('.chat-composer-shell textarea:visible');
++  await until(() => editor.isEditable());
++  assert.equal(await editor.evaluate(node => node.rows), 2);
++});

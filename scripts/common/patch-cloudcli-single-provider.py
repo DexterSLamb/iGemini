@@ -13,6 +13,7 @@ iGemini-owned release links and read-only product information.
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import sys
 
 
@@ -55,17 +56,73 @@ def remove_once(path: Path, old: str) -> None:
     path.write_text(text.replace(old, "", 1), encoding="utf-8")
 
 
-def rewrite_file(path: Path, required_markers: tuple[str, ...], done_marker: str, content: str) -> None:
+def rewrite_file(path: Path, required_markers: tuple[str, ...], done_marker: str, content: str,
+                 legacy_markers: tuple[str, ...] = ()) -> None:
     text = path.read_text(encoding="utf-8")
     if done_marker in text:
         return
     missing = [marker for marker in required_markers if marker not in text]
-    if missing:
+    if missing and not (legacy_markers and all(marker in text for marker in legacy_markers)):
         raise AssertionError(
             f"product-surface rewrite anchor mismatch: {path} "
             f"(missing {missing})"
         )
     path.write_text(content, encoding="utf-8")
+
+
+def patch_product_translations(root: Path) -> None:
+    # Add only iGemini-owned keys to the existing namespaces; do not replace
+    # upstream dictionaries or change global language selection/fallback rules.
+    copy = {
+        "en": {
+            "tagline": "Your local-first AI work partner",
+            "star": "Star on GitHub",
+            "releases": "Releases",
+            "documentation": "Documentation",
+            "openSourceTitle": "Open source and local-first",
+            "openSourceDescription": "Your keys, configuration, and sessions stay in your iGemini environment. Source code and release notes are published on GitHub.",
+            "builtIn": "Built into iGemini",
+            "workspaceTitle": "Local workspace",
+            "workspaceDescription": "Work with your own projects and keep product state under your control.",
+            "releasesTitle": "Verified releases",
+            "releasesDescription": "Platform installers are built from pinned and integrity-checked inputs.",
+            "license": "Licensed under AGPL-3.0",
+            "repositoryDescription": "Source code, release notes, and verified installers are available from the iGemini repository.",
+        },
+        "zh-CN": {
+            "tagline": "本地优先的 AI 工作伙伴",
+            "star": "在 GitHub 上加星",
+            "releases": "版本发布",
+            "documentation": "使用文档",
+            "openSourceTitle": "开源，本地优先",
+            "openSourceDescription": "密钥、配置和会话保存在你的 iGemini 环境中，源码和版本说明发布在 GitHub 上。",
+            "builtIn": "iGemini 内置能力",
+            "workspaceTitle": "本地工作区",
+            "workspaceDescription": "处理你自己的项目，应用数据由你掌控。",
+            "releasesTitle": "经过校验的版本",
+            "releasesDescription": "各平台安装包均采用固定版本且经过完整性校验的构建材料。",
+            "license": "采用 AGPL-3.0 许可证",
+            "repositoryDescription": "iGemini 仓库提供源码、版本说明和经过校验的安装包。",
+        },
+    }
+    for locale, about in copy.items():
+        updates = {
+            "settings": {"igeminiAbout": about},
+            "common": {"versionUpdate": {
+                "igeminiInstallerHint": (
+                    "iGemini installers are platform-specific. Open Releases to review the notes and download the correct package for this device."
+                    if locale == "en" else "iGemini 为不同平台提供独立安装包。请前往版本发布页查看更新说明，并下载适合当前设备的安装包。"
+                ),
+                "igeminiReleases": "Open iGemini Releases" if locale == "en" else "前往 iGemini 版本发布页",
+            }},
+            "sidebar": {"version": {"igeminiUpdate": "iGemini update" if locale == "en" else "iGemini 更新"}},
+        }
+        for namespace, groups in updates.items():
+            path = root / f"src/i18n/locales/{locale}/{namespace}.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for group, values in groups.items():
+                data.setdefault(group, {}).update(values)
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def patch_product_surface(root: Path) -> None:
@@ -145,7 +202,8 @@ def patch_product_surface(root: Path) -> None:
         "return { updateAvailable, latestVersion, currentVersion: IGEMINI_VERSION, releaseInfo, installMode, runningVersion, restartRequired };",
     )
 
-    about_tab = """import { ExternalLink, HardDrive, PackageCheck, ShieldCheck, Star } from 'lucide-react';
+    about_tab = """// [iGemini] localized product information
+import { ExternalLink, HardDrive, PackageCheck, ShieldCheck, Star } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { CLOUDCLI_WORDMARK_FONT_FAMILY } from '../../../../constants/branding';
@@ -199,7 +257,7 @@ export default function AboutTab() {
             )}
           </div>
           <p className="mt-0.5 text-sm text-muted-foreground">
-            Your local-first AI work partner
+            {t('igeminiAbout.tagline')}
           </p>
         </div>
       </div>
@@ -212,7 +270,7 @@ export default function AboutTab() {
       >
         <GitHubIcon className="h-4 w-4" />
         <Star className="h-3.5 w-3.5" />
-        <span>Star on GitHub</span>
+        <span>{t('igeminiAbout.star')}</span>
       </a>
 
       <div className="flex flex-wrap gap-4 text-sm">
@@ -232,7 +290,7 @@ export default function AboutTab() {
           className="flex items-center gap-1.5 text-muted-foreground transition-colors hover:text-foreground"
         >
           <ExternalLink className="h-3.5 w-3.5" />
-          Releases
+          {t('igeminiAbout.releases')}
         </a>
         <a
           href={README_URL}
@@ -241,7 +299,7 @@ export default function AboutTab() {
           className="flex items-center gap-1.5 text-muted-foreground transition-colors hover:text-foreground"
         >
           <ExternalLink className="h-3.5 w-3.5" />
-          Documentation
+          {t('igeminiAbout.documentation')}
         </a>
       </div>
 
@@ -249,16 +307,16 @@ export default function AboutTab() {
         <div className="flex items-start gap-3">
           <ShieldCheck className="mt-0.5 h-5 w-5 flex-shrink-0 text-primary" />
           <div>
-            <h4 className="text-sm font-medium text-foreground">Open source and local-first</h4>
+            <h4 className="text-sm font-medium text-foreground">{t('igeminiAbout.openSourceTitle')}</h4>
             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-              Your keys, configuration, and sessions stay in your iGemini environment. Source code and release notes are published on GitHub.
+              {t('igeminiAbout.openSourceDescription')}
             </p>
           </div>
         </div>
       </div>
 
       <div className="space-y-3 border-t border-border/50 pt-6">
-        <h3 className="text-sm font-medium text-foreground">Built into iGemini</h3>
+        <h3 className="text-sm font-medium text-foreground">{t('igeminiAbout.builtIn')}</h3>
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="rounded-xl border border-border/60 bg-muted/20 p-4">
             <div className="flex items-start gap-3">
@@ -266,9 +324,9 @@ export default function AboutTab() {
                 <HardDrive className="h-5 w-5" />
               </div>
               <div>
-                <h4 className="text-sm font-medium text-foreground">Local workspace</h4>
+                <h4 className="text-sm font-medium text-foreground">{t('igeminiAbout.workspaceTitle')}</h4>
                 <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                  Work with your own projects and keep product state under your control.
+                  {t('igeminiAbout.workspaceDescription')}
                 </p>
               </div>
             </div>
@@ -279,9 +337,9 @@ export default function AboutTab() {
                 <PackageCheck className="h-5 w-5" />
               </div>
               <div>
-                <h4 className="text-sm font-medium text-foreground">Verified releases</h4>
+                <h4 className="text-sm font-medium text-foreground">{t('igeminiAbout.releasesTitle')}</h4>
                 <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                  Platform installers are built from pinned and integrity-checked inputs.
+                  {t('igeminiAbout.releasesDescription')}
                 </p>
               </div>
             </div>
@@ -296,7 +354,7 @@ export default function AboutTab() {
           rel="noopener noreferrer"
           className="text-xs text-muted-foreground/60 transition-colors hover:text-muted-foreground"
         >
-          Licensed under AGPL-3.0
+          {t('igeminiAbout.license')}
         </a>
       </div>
     </div>
@@ -306,11 +364,13 @@ export default function AboutTab() {
     rewrite_file(
         root / "src/components/settings/view/tabs/AboutTab.tsx",
         ("Try iGemini Hosted", "iGemini Pro Features", "siteboon/claudecodeui"),
-        "Open source and local-first",
+        "// [iGemini] localized product information",
         about_tab,
+        legacy_markers=("Open source and local-first", "Built into iGemini", github_repo),
     )
 
-    version_section = """import { ExternalLink, ShieldCheck, Star } from 'lucide-react';
+    version_section = """// [iGemini] localized version information
+import { ExternalLink, ShieldCheck, Star } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { CLOUDCLI_WORDMARK_FONT_FAMILY } from '../../../../../../constants/branding';
@@ -374,7 +434,7 @@ export default function VersionInfoSection({
                 </a>
               )}
             </div>
-            <p className="mt-0.5 text-xs text-muted-foreground">Your local-first AI work partner</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">{t('igeminiAbout.tagline')}</p>
           </div>
         </div>
 
@@ -395,7 +455,7 @@ export default function VersionInfoSection({
             className="flex items-center gap-1 text-muted-foreground transition-colors hover:text-foreground"
           >
             <ExternalLink className="h-3 w-3" />
-            Releases
+            {t('igeminiAbout.releases')}
           </a>
           <a
             href={README_URL}
@@ -404,7 +464,7 @@ export default function VersionInfoSection({
             className="flex items-center gap-1 text-muted-foreground transition-colors hover:text-foreground"
           >
             <ExternalLink className="h-3 w-3" />
-            Documentation
+            {t('igeminiAbout.documentation')}
           </a>
         </div>
 
@@ -412,9 +472,9 @@ export default function VersionInfoSection({
           <div className="flex items-start gap-3">
             <ShieldCheck className="mt-0.5 h-4 w-4 flex-shrink-0 text-primary" />
             <div>
-              <h4 className="text-sm font-medium text-foreground">Open source and local-first</h4>
+              <h4 className="text-sm font-medium text-foreground">{t('igeminiAbout.openSourceTitle')}</h4>
               <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                Source code, release notes, and verified installers are available from the iGemini repository.
+                {t('igeminiAbout.repositoryDescription')}
               </p>
             </div>
           </div>
@@ -428,7 +488,7 @@ export default function VersionInfoSection({
         >
           <GitHubIcon className="h-4 w-4" />
           <Star className="h-3.5 w-3.5" />
-          <span>Star on GitHub</span>
+          <span>{t('igeminiAbout.star')}</span>
         </a>
       </div>
     </div>
@@ -438,11 +498,13 @@ export default function VersionInfoSection({
     rewrite_file(
         root / "src/components/settings/view/tabs/api-settings/sections/VersionInfoSection.tsx",
         ("Try iGemini Hosted", "siteboon/claudecodeui", "cloudcli.ai"),
-        "Source code, release notes, and verified installers",
+        "// [iGemini] localized version information",
         version_section,
+        legacy_markers=("Source code, release notes, and verified installers", github_repo),
     )
 
-    sidebar_footer = """import { AlertTriangle, ArrowUpCircle, Settings } from 'lucide-react';
+    sidebar_footer = """// [iGemini] localized update status
+import { AlertTriangle, ArrowUpCircle, Settings } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import type { ReleaseInfo } from '../../../../types/sharedTypes';
 
@@ -497,7 +559,7 @@ export default function SidebarFooter({
               </div>
               <div className="min-w-0 flex-1">
                 <span className="block truncate text-sm font-normal text-blue-600 dark:text-blue-300">
-                  {releaseInfo?.title || (latestVersion ? `iGemini v${latestVersion}` : 'iGemini update')}
+                  {releaseInfo?.title || (latestVersion ? `iGemini v${latestVersion}` : t('version.igeminiUpdate'))}
                 </span>
                 <span className="text-[10px] text-blue-500/70 dark:text-blue-400/60">
                   {t('version.updateAvailable')}
@@ -517,7 +579,7 @@ export default function SidebarFooter({
               </div>
               <div className="min-w-0 flex-1 text-left">
                 <span className="block truncate text-sm font-normal text-blue-600 dark:text-blue-300">
-                  {releaseInfo?.title || (latestVersion ? `iGemini v${latestVersion}` : 'iGemini update')}
+                  {releaseInfo?.title || (latestVersion ? `iGemini v${latestVersion}` : t('version.igeminiUpdate'))}
                 </span>
                 <span className="text-xs text-blue-500/70 dark:text-blue-400/60">
                   {t('version.updateAvailable')}
@@ -561,8 +623,9 @@ export default function SidebarFooter({
             "{/* Desktop settings */}",
             "{/* Mobile settings */}",
         ),
-        "[iGemini] Product update status",
+        "// [iGemini] localized update status",
         sidebar_footer,
+        legacy_markers=("[iGemini] Product update status", "'iGemini update'"),
     )
 
     neutral_feature_card = """import type { ReactNode } from 'react';
@@ -600,7 +663,8 @@ export default function ProductFeatureCard({
         neutral_feature_card,
     )
 
-    upgrade_modal = """import type { ReactNode } from 'react';
+    upgrade_modal = """// [iGemini] localized installer update
+import type { ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useTranslation } from 'react-i18next';
@@ -691,7 +755,7 @@ export function VersionUpgradeModal({
         )}
 
         <p className="text-xs leading-relaxed text-muted-foreground">
-          iGemini installers are platform-specific. Open Releases to review the notes and download the correct package for this device.
+          {t('versionUpdate.igeminiInstallerHint')}
         </p>
 
         <div className="flex flex-col gap-2 pt-1 sm:flex-row sm:justify-end">
@@ -707,7 +771,7 @@ export function VersionUpgradeModal({
             rel="noopener noreferrer"
             className="inline-flex items-center justify-center gap-2 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90"
           >
-            Open iGemini Releases
+            {t('versionUpdate.igeminiReleases')}
             <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14 5h5m0 0v5m0-5L10 14M19 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V7a2 2 0 012-2h6" />
             </svg>
@@ -741,9 +805,12 @@ const cleanChangelog = (body: string) => {
     rewrite_file(
         root / "src/components/version-upgrade/view/VersionUpgradeModal.tsx",
         ("authenticatedFetch('/api/system/update'", "git checkout main && git pull", "handleUpdateNow"),
-        "Open iGemini Releases",
+        "// [iGemini] localized installer update",
         upgrade_modal,
+        legacy_markers=("Open iGemini Releases", "const IGEMINI_RELEASES_URL =", github_repo),
     )
+
+    patch_product_translations(root)
 
     server_index = root / "server/index.js"
     server_text = server_index.read_text(encoding="utf-8")

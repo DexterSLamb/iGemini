@@ -1,0 +1,2736 @@
+diff --git a/server/claude-sdk.js b/server/claude-sdk.js
+index 174b51d..276f399 100644
+--- a/server/claude-sdk.js
++++ b/server/claude-sdk.js
+@@ -504,6 +504,13 @@ async function queryClaudeSDK(command, options = {}, ws) {
+       effortModels,
+     });
+ 
++    const round = options.roundRuntime;
++    if (round) {
++      if (!sessionId) sdkOptions.sessionId = round.nativeId;
++      sdkOptions.abortController = round.controller;
++      sdkOptions.spawnClaudeCodeProcess = round.spawn;
++    }
++
+     const mcpServers = await loadMcpConfig(options.cwd);
+     if (mcpServers) {
+       sdkOptions.mcpServers = mcpServers;
+@@ -534,12 +541,6 @@ async function queryClaudeSDK(command, options = {}, ws) {
+       }]
+     };
+ 
+-    // Caveat: in 'auto' and 'bypassPermissions' modes the SDK resolves approval
+-    // at the permission-mode step and skips this callback, so interactive tools
+-    // (AskUserQuestion, ExitPlanMode) won't reach the UI — the classifier/bypass
+-    // auto-approves them and the model acts on a generated answer. Move these
+-    // tools to a PreToolUse hook (runs before the mode check) if we need them
+-    // to work in those modes.
+     sdkOptions.canUseTool = async (toolName, input, context) => {
+       const requiresInteraction = TOOLS_REQUIRING_INTERACTION.has(toolName);
+ 
+@@ -612,6 +613,21 @@ async function queryClaudeSDK(command, options = {}, ws) {
+       return { behavior: 'deny', message: decision.message ?? 'User denied tool use' };
+     };
+ 
++    // In bypass mode the normal permission callback is skipped. Intercept
++    // genuinely interactive SDK tools before that mode decision.
++    if (round) {
++      sdkOptions.hooks.PreToolUse = [{
++        matcher: '^(AskUserQuestion|ExitPlanMode)$',
++        timeout: 2147483,
++        hooks: [async (event, _toolId, { signal }) => {
++          const decision = await sdkOptions.canUseTool(event.tool_name,event.tool_input,{signal});
++          const output = {hookEventName:'PreToolUse',permissionDecision:decision.behavior};
++          if (decision.behavior === 'allow') output.updatedInput = decision.updatedInput;
++          else output.permissionDecisionReason = decision.message;
++          return { hookSpecificOutput:output };
++        }]
++      }];
++    }
+     // Query constructor reads this synchronously.
+     const prevStreamTimeout = process.env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT;
+     process.env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT = '300000';
+@@ -623,6 +639,7 @@ async function queryClaudeSDK(command, options = {}, ws) {
+         options: sdkOptions
+       });
+     } catch (hookError) {
++      if (round) throw hookError;
+       // Older/newer SDK versions may not accept hook shapes yet.
+       // Keep notification behavior operational via runtime events even if hook registration fails.
+       console.warn('Failed to initialize Claude query with hooks, retrying without hooks:', hookError?.message || hookError);
+@@ -647,7 +664,9 @@ async function queryClaudeSDK(command, options = {}, ws) {
+ 
+     // Process streaming messages
+     console.log('Starting async generator loop for session:', capturedSessionId || 'NEW');
++    let resultFailed = false;
+     for await (const message of queryInstance) {
++      if (message.type === 'result') resultFailed = message.is_error || message.subtype !== 'success';
+       // Capture session ID from first message
+       if (message.session_id && !capturedSessionId) {
+ 
+@@ -698,7 +717,7 @@ async function queryClaudeSDK(command, options = {}, ws) {
+     // terminal `complete` (aborted: true) was already sent by abort-session.
+     const wasAborted = capturedSessionId ? abortedSessionIds.delete(capturedSessionId) : false;
+     if (!wasAborted) {
+-      ws.send(createCompleteMessage({ provider: 'claude', sessionId: capturedSessionId || sessionId || null, exitCode: 0 }));
++      ws.send(createCompleteMessage({ provider: 'claude', sessionId: capturedSessionId || sessionId || null, exitCode: resultFailed ? 1 : 0 }));
+     }
+     notifyRunStopped({
+       userId: ws?.userId || null,
+diff --git a/server/index.js b/server/index.js
+index cd6777d..6b285aa 100755
+--- a/server/index.js
++++ b/server/index.js
+@@ -1546,8 +1546,17 @@ async function startServer() {
+         });
+ 
+         await closeSessionsWatcher();
+-        // Clean up plugin processes on shutdown
++        // Clean up worker terminals and plugin processes on service shutdown
++        let shuttingDown = false;
+         const shutdownRuntimeServices = async () => {
++            if (shuttingDown) return;
++            shuttingDown = true;
++            try {
++                const { shutdownRoundTerminals } = await import('./modules/websocket/services/round-shell.js');
++                await shutdownRoundTerminals();
++            } catch (err) {
++                console.error('[Rounds] Error shutting down terminals:',err?.message || err);
++            }
+             try {
+                 await browserUseService.stopAllSessions();
+             } catch (err) {
+diff --git a/server/modules/providers/list/claude/claude-sessions.provider.ts b/server/modules/providers/list/claude/claude-sessions.provider.ts
+index 8cdf44f..207dd01 100644
+--- a/server/modules/providers/list/claude/claude-sessions.provider.ts
++++ b/server/modules/providers/list/claude/claude-sessions.provider.ts
+@@ -1,4 +1,5 @@
+ import fs from 'node:fs';
++import { openCommittedTranscript } from '../../../websocket/services/round-transcript-reader.js';
+ import fsp from 'node:fs/promises';
+ import path from 'node:path';
+ import readline from 'node:readline';
+@@ -123,7 +124,7 @@ async function getSessionMessages(
+     const messages: AnyRecord[] = [];
+     const agentToolsCache = new Map<string, AnyRecord[]>();
+ 
+-    const fileStream = fs.createReadStream(jsonLPath);
++    const fileStream = openCommittedTranscript(sessionId,jsonLPath);
+     const rl = readline.createInterface({
+       input: fileStream,
+       crlfDelay: Infinity,
+diff --git a/server/modules/providers/services/session-conversations-search.service.ts b/server/modules/providers/services/session-conversations-search.service.ts
+index 1854ead..8ccdc20 100644
+--- a/server/modules/providers/services/session-conversations-search.service.ts
++++ b/server/modules/providers/services/session-conversations-search.service.ts
+@@ -6,6 +6,7 @@ import { spawn } from 'cross-spawn';
+ import { rgPath } from '@vscode/ripgrep';
+ 
+ import { projectsDb, sessionsDb } from '@/modules/database/index.js';
++import { openCommittedTranscript } from '../../websocket/services/round-transcript-reader.js';
+ 
+ type AnyRecord = Record<string, any>;
+ type SearchableProvider = 'claude' | 'codex';
+@@ -787,7 +788,8 @@ async function parseClaudeSessionMatches(
+       ? matchedSessionsForFile
+       : [session];
+ 
+-    const targetSessionIds = new Set(targetSessions.map((candidate) => candidate.session_id));
++    const appIdByNativeId = new Map(targetSessions.map((candidate) =>
++      [candidate.provider_session_id ?? candidate.session_id,candidate.session_id] as const));
+     const customNameBySessionId = new Map<string, string | null>();
+     for (const candidate of targetSessions) {
+       customNameBySessionId.set(candidate.session_id, candidate.custom_name ?? null);
+@@ -818,7 +820,7 @@ async function parseClaudeSessionMatches(
+     let currentSessionId: string | null = null;
+ 
+     try {
+-      const fileStream = fsSync.createReadStream(session.jsonl_path);
++      const fileStream = openCommittedTranscript(session.session_id,session.jsonl_path);
+       const rl = readline.createInterface({ input: fileStream, crlfDelay: Infinity });
+ 
+       for await (const line of rl) {
+@@ -842,11 +844,12 @@ async function parseClaudeSessionMatches(
+         const entrySessionId = entry.sessionId
+           ? String(entry.sessionId)
+           : currentSessionId;
+-        if (!entrySessionId || !targetSessionIds.has(entrySessionId)) {
++        const appId = entrySessionId && appIdByNativeId.get(entrySessionId);
++        if (!appId) {
+           continue;
+         }
+ 
+-        const state = getSessionState(entrySessionId);
++        const state = getSessionState(appId);
+ 
+         if (entry.type === 'summary' && entry.summary) {
+           const summaryValue = String(entry.summary);
+diff --git a/server/modules/websocket/services/chat-run-registry.service.ts b/server/modules/websocket/services/chat-run-registry.service.ts
+index 101d3ba..9d715c9 100644
+--- a/server/modules/websocket/services/chat-run-registry.service.ts
++++ b/server/modules/websocket/services/chat-run-registry.service.ts
+@@ -35,6 +35,7 @@ type ChatRun = {
+   events: NormalizedMessage[];
+   writer: ChatSessionWriter;
+   startedAt: number;
++  roundId?: string;
+   completedAt: number | null;
+ };
+ 
+@@ -141,6 +142,7 @@ function decorateAndRecordEvent(run: ChatRun, message: NormalizedMessage): Norma
+     ...message,
+     sessionId: run.appSessionId,
+     seq: run.lastSeq,
++    ...(run.roundId ? { roundId:run.roundId } : {}),
+   };
+ 
+   if (message.kind === 'complete') {
+diff --git a/server/modules/websocket/services/chat-websocket.service.ts b/server/modules/websocket/services/chat-websocket.service.ts
+index 48db675..0e44c20 100644
+--- a/server/modules/websocket/services/chat-websocket.service.ts
++++ b/server/modules/websocket/services/chat-websocket.service.ts
+@@ -1,8 +1,10 @@
+ import path from 'node:path';
++import { runChat } from './round-chat.js';
++import { newChannel, roundMessage, clientFor } from './round-protocol.js';
++import { currentRound, control, mayOperate } from './session-rounds.js';
+ 
+ import type { WebSocket } from 'ws';
+ 
+-import { sessionsDb } from '@/modules/database/index.js';
+ import { chatRunRegistry } from '@/modules/websocket/services/chat-run-registry.service.js';
+ import { connectedClients, WS_OPEN_STATE } from '@/modules/websocket/services/websocket-state.service.js';
+ import { getGlobalImageAssetsDir, normalizeImageDescriptors } from '@/shared/image-attachments.js';
+@@ -150,73 +152,8 @@ async function handleChatSend(
+     return;
+   }
+ 
+-  const session = sessionsDb.getSessionById(sessionId);
+-  if (!session) {
+-    sendProtocolError(
+-      ws,
+-      'SESSION_NOT_FOUND',
+-      `Session "${sessionId}" was not found. Create it via POST /api/providers/sessions first.`,
+-      sessionId
+-    );
+-    return;
+-  }
+-
+-  const provider = session.provider as LLMProvider;
+-  const spawnFn = dependencies.spawnFns[provider];
+-  if (!spawnFn) {
+-    sendProtocolError(ws, 'UNSUPPORTED_PROVIDER', `Provider "${provider}" is not available.`, sessionId);
+-    return;
+-  }
+-
+-  const run = chatRunRegistry.startRun({
+-    appSessionId: sessionId,
+-    provider,
+-    providerSessionId: session.provider_session_id,
+-    connection: ws,
+-    userId,
+-  });
++  await runChat(ws,userId,data,dependencies.spawnFns.claude,filterImagesToUploadStore(data.options?.images));
+ 
+-  if (!run) {
+-    sendProtocolError(
+-      ws,
+-      'RUN_IN_PROGRESS',
+-      `Session "${sessionId}" already has a run in progress.`,
+-      sessionId
+-    );
+-    return;
+-  }
+-
+-  const clientOptions = (data.options ?? {}) as AnyRecord;
+-  const command = typeof data.content === 'string' ? data.content : '';
+-
+-  // The provider runtimes receive the provider-native session id (that is the
+-  // id their CLI/SDK understands for resume). Brand-new sessions have no
+-  // provider id yet, so the runtime starts fresh and announces one, which the
+-  // gateway writer captures and maps back to the app session id.
+-  const runtimeOptions: AnyRecord = {
+-    ...clientOptions,
+-    // Image attachments are re-validated server-side: only files inside the
+-    // global upload store may reach the provider runtimes' file reads.
+-    images: filterImagesToUploadStore(clientOptions.images),
+-    sessionId: session.provider_session_id ?? undefined,
+-    resume: Boolean(session.provider_session_id),
+-    cwd: clientOptions.cwd ?? session.project_path ?? undefined,
+-    projectPath: session.project_path ?? clientOptions.projectPath,
+-  };
+-
+-  try {
+-    await spawnFn(command, runtimeOptions, run.writer);
+-  } catch (error) {
+-    const message = error instanceof Error ? error.message : String(error);
+-    console.error(`[Chat] Provider runtime "${provider}" failed`, { sessionId, error: message });
+-  } finally {
+-    // Safety net: a runtime that crashed (or resolved) without emitting its
+-    // terminal `complete` would otherwise leave the session stuck in
+-    // "processing" forever on every connected client. Scoped to THIS run —
+-    // a queued message can start the session's next run before this promise
+-    // settles, and the session-keyed completeRun would kill that new run.
+-    chatRunRegistry.completeRunIfCurrent(run, { exitCode: 1 });
+-  }
+ }
+ 
+ /**
+@@ -226,6 +163,7 @@ async function handleChatSend(
+  */
+ async function handleChatAbort(
+   ws: WebSocket,
++  userId: string | number | null,
+   data: AnyRecord,
+   dependencies: ChatWebSocketDependencies
+ ): Promise<void> {
+@@ -235,22 +173,16 @@ async function handleChatAbort(
+     return;
+   }
+ 
+-  const run = chatRunRegistry.getRun(sessionId);
+-  if (!run || run.status !== 'running') {
+-    sendProtocolError(ws, 'NO_ACTIVE_RUN', `Session "${sessionId}" has no active run.`, sessionId);
++  const run = currentRound(sessionId);
++  // The legacy button has no generation token. Only its own currently
++  // attached writer may use it. New clients always send round.stop.
++  if (!run || !mayOperate(run,userId,clientFor(ws,sessionId,data.clientId)) ||
++      data.roundId !== run.token || chatRunRegistry.getRun(sessionId)?.writer.ws !== ws) {
++    sendProtocolError(ws,'STALE_ROUND','No owned chat run.',sessionId);
+     return;
+   }
++  control({type:'round.stop',sessionId,roundId:run.token},userId,dependencies.resolveToolApproval);
+ 
+-  const abortFn = dependencies.abortFns[run.provider];
+-  let success = false;
+-  if (abortFn && run.providerSessionId) {
+-    success = Boolean(await abortFn(run.providerSessionId));
+-  }
+-
+-  chatRunRegistry.completeRun(sessionId, {
+-    exitCode: success ? 0 : 1,
+-    aborted: true,
+-  });
+ }
+ 
+ /**
+@@ -263,6 +195,7 @@ async function handleChatAbort(
+  */
+ function handleChatSubscribe(
+   ws: WebSocket,
++  userId: string | number | null,
+   data: AnyRecord,
+   dependencies: ChatWebSocketDependencies
+ ): void {
+@@ -286,17 +219,20 @@ function handleChatSubscribe(
+       : 0;
+ 
+     const run = chatRunRegistry.getRun(sessionId);
+-    const isProcessing = chatRunRegistry.isProcessing(sessionId);
++    const lease = currentRound(sessionId);
++    const isProcessing = Boolean(lease);
++    const ownsStream = lease && mayOperate(lease,userId,
++      (target as AnyRecord).clientId ?? data.clientId ?? clientFor(ws,sessionId,null));
+ 
+     // Future live events for this run should land on the socket that asked —
+     // this is what makes mid-stream page refreshes work for all providers.
+-    if (isProcessing) {
++    if (isProcessing && ownsStream) {
+       chatRunRegistry.attachConnection(sessionId, ws);
+     }
+ 
+     // Pending approvals are tracked under the provider-native id inside the
+     // Claude runtime; remap their sessionId so the client only sees app ids.
+-    const pendingPermissions = (run?.providerSessionId
++    const pendingPermissions = (ownsStream && run?.providerSessionId
+       ? dependencies.getPendingApprovalsForSession(run.providerSessionId)
+       : []
+     ).map((approval) =>
+@@ -308,6 +244,7 @@ function handleChatSubscribe(
+     sendJson(ws, {
+       kind: 'chat_subscribed',
+       sessionId,
++      roundId: lease?.token ?? null,
+       isProcessing,
+       lastSeq: run?.lastSeq ?? 0,
+       pendingPermissions,
+@@ -318,32 +255,15 @@ function handleChatSubscribe(
+     // are fully persisted to the provider transcript and served over REST —
+     // replaying them (e.g. after a page reload where the client's lastSeq is
+     // 0) would duplicate messages the history fetch already returned.
+-    if (isProcessing) {
+-      for (const event of chatRunRegistry.replayEvents(sessionId, lastSeq)) {
++    if (isProcessing && ownsStream) {
++      const replayFrom = (target as AnyRecord).roundId === lease?.token ? lastSeq : 0;
++      for (const event of chatRunRegistry.replayEvents(sessionId, replayFrom)) {
+         sendJson(ws, event);
+       }
+     }
+   }
+ }
+ 
+-/**
+- * Handles `chat.permission-response`: forwards a tool-approval decision to the
+- * pending approval resolver (Claude is the only provider with interactive
+- * approvals today, but the message is intentionally provider-neutral).
+- */
+-function handlePermissionResponse(data: AnyRecord, dependencies: ChatWebSocketDependencies): void {
+-  if (typeof data.requestId !== 'string' || data.requestId.length === 0) {
+-    return;
+-  }
+-
+-  dependencies.resolveToolApproval(data.requestId, {
+-    allow: Boolean(data.allow),
+-    updatedInput: data.updatedInput,
+-    message: typeof data.message === 'string' ? data.message : undefined,
+-    rememberEntry: data.rememberEntry,
+-  });
+-}
+-
+ /**
+  * Handles authenticated chat websocket messages used by the main chat panel.
+  *
+@@ -367,6 +287,7 @@ export function handleChatConnection(
+   connectedClients.add(ws);
+ 
+   const userId = readRequestUserId(request);
++  newChannel(ws,userId);
+ 
+   ws.on('message', async (rawMessage) => {
+     try {
+@@ -378,18 +299,30 @@ export function handleChatConnection(
+       const data = parsed as AnyRecord;
+       const messageType = typeof data.type === 'string' ? data.type : '';
+ 
++      if (messageType.startsWith('round.')) {
++        roundMessage(ws,data,dependencies.resolveToolApproval);
++        return;
++      }
+       switch (messageType) {
+         case 'chat.send':
+           await handleChatSend(ws, userId, data, dependencies);
+           return;
+         case 'chat.abort':
+-          await handleChatAbort(ws, data, dependencies);
++          await handleChatAbort(ws, userId, data, dependencies);
+           return;
+         case 'chat.subscribe':
+-          handleChatSubscribe(ws, data, dependencies);
++          handleChatSubscribe(ws, userId, data, dependencies);
+           return;
+         case 'chat.permission-response':
+-          handlePermissionResponse(data, dependencies);
++          // A request id alone is not authority to answer on another socket.
++          // Older clients provide no stable owner proof after handoff.
++          if (data.sessionId) {
++            const run = currentRound(data.sessionId);
++            if (run && mayOperate(run,userId,clientFor(ws,data.sessionId,data.clientId))) {
++              control({...data,type:'round.answer',roundId:run.token,
++                clientId:run.owner,questionId:data.requestId},userId,dependencies.resolveToolApproval);
++            }
++          }
+           return;
+         default:
+           sendProtocolError(ws, 'UNKNOWN_MESSAGE_TYPE', `Unknown message type "${messageType}".`);
+diff --git a/server/modules/websocket/services/round-chat.js b/server/modules/websocket/services/round-chat.js
+new file mode 100644
+index 0000000..a15faa1
+--- /dev/null
++++ b/server/modules/websocket/services/round-chat.js
+@@ -0,0 +1,67 @@
++import { randomUUID } from 'node:crypto';
++import { spawn } from 'node:child_process';
++import { chatRunRegistry } from './chat-run-registry.service.js';
++import { ack, clientFor } from './round-protocol.js';
++import { answered, ask, receipt, rejectRequest, startRound, finishRound, workerStarted } from './session-rounds.js';
++import { runnable, bindNative, syncTranscript } from './round-transcript.js';
++
++export async function runChat(ws, principal, data, spawnQuery, images) {
++  const id = data.sessionId;
++  let run, scope, stream, client, request;
++  let canRemember = false;
++  let outcome = 'error';
++  const closed = [];
++  try {
++    client = clientFor(ws,id,data.clientId);
++    request = data.requestId || randomUUID();
++    const prior = receipt(id,principal,client,request);
++    if (prior) { ack(ws,data,prior.token,prior.error); return; }
++    canRemember = true;
++    scope = runnable(id);
++    run = startRound(id,principal,client,'chat',request,scope);
++    bindNative(scope);
++    stream = chatRunRegistry.startRun({ appSessionId:id, provider:'claude',
++      providerSessionId:scope.nativeId, connection:ws, userId:principal });
++    if (!stream) throw Error('RUN_IN_PROGRESS');
++    stream.roundId = run.token;
++    ack(ws,data,run.token);
++    let failed = false;
++    const writer = Object.create(stream.writer);
++    writer.send = msg => {
++      if (msg.kind === 'permission_request') ask(run,{id:msg.requestId,mode:'form',toolName:msg.toolName,input:msg.input});
++      if (msg.kind === 'permission_cancelled') answered(run,msg.requestId);
++      if (msg.kind === 'error') failed = true;
++      if (msg.kind === 'complete') {
++        outcome = failed || msg.exitCode ? 'error' : 'completed';
++        return;
++      }
++      stream.writer.send(msg);
++    };
++    await spawnQuery(data.content ?? '',{
++      ...data.options, images, cwd:scope.cwd, projectPath:scope.cwd,
++      sessionId:scope.resume ? scope.nativeId : undefined, resume:scope.resume,
++      roundRuntime: {
++        nativeId:scope.nativeId, controller:run.controller,
++        spawn({command,args,cwd,env,signal}) {
++          const child = spawn(command,args,{cwd,env,signal,windowsHide:true,stdio:'pipe'});
++          closed.push(new Promise(resolve => child.once('close',resolve)));
++          if (child.pid) workerStarted(run,child.pid);
++          return child;
++        }
++      }
++    },writer);
++  } catch (e) {
++    if (!stream) {
++      if (!run && canRemember) rejectRequest(id,principal,client,request,e.message);
++      ack(ws,data,run?.token,e.message);
++    }
++    else stream.writer.send({kind:'error',content:e.message});
++    outcome = 'error';
++  } finally {
++    if (run) {
++      await Promise.all(closed);
++      const status = await finishRound(run,outcome,() => syncTranscript(scope));
++      if (stream) chatRunRegistry.completeRunIfCurrent(stream,{exitCode:status === 'error' ? 1 : 0, aborted:run.stopped});
++    }
++  }
++}
+diff --git a/server/modules/websocket/services/round-protocol.js b/server/modules/websocket/services/round-protocol.js
+new file mode 100644
+index 0000000..129e5d3
+--- /dev/null
++++ b/server/modules/websocket/services/round-protocol.js
+@@ -0,0 +1,44 @@
++import { randomUUID } from 'node:crypto';
++import { observe, control, validateClient } from './session-rounds.js';
++import { sessionsDb } from '../../database/index.js';
++
++const channels = new WeakMap();
++export function newChannel(ws, principal) {
++  const bindings = new Map();
++  channels.set(ws, {principal,bindings,legacy:randomUUID()});
++  ws.once('close', () => {
++    for (const close of bindings.values()) close();
++    bindings.clear();
++  });
++}
++function key(id,client) { return JSON.stringify([id,client]); }
++export function bind(ws,id,client) {
++  const ctx = channels.get(ws);
++  if (!sessionsDb.getSessionById(id)) throw Error('Unknown app session');
++  const k = key(id,validateClient(client));
++  if (!ctx.bindings.has(k)) ctx.bindings.set(k,observe(id,ctx.principal,client,msg => send(ws,msg)));
++}
++export function clientFor(ws,id,client) {
++  const ctx = channels.get(ws);
++  if (!client) { bind(ws,id,ctx.legacy); return ctx.legacy; }
++  if (!ctx.bindings.has(key(id,client))) throw Error('Observe this session first');
++  return client;
++}
++export function send(ws,payload) {
++  if (ws.readyState === 1) ws.send(JSON.stringify(payload));
++}
++export function ack(ws,data,token,error = undefined) {
++  send(ws,{kind:'round_ack',sessionId:data.sessionId,requestId:data.requestId,accepted:!error,roundId:token,error});
++}
++export function roundMessage(ws,data,answer) {
++  const ctx = channels.get(ws);
++  try {
++    if (data.type === 'round.observe') { bind(ws,data.sessionId,data.clientId); return; }
++    if (data.type === 'round.unobserve') {
++      const k = key(data.sessionId,data.clientId);
++      ctx.bindings.get(k)?.(); ctx.bindings.delete(k); return;
++    }
++    clientFor(ws,data.sessionId,validateClient(data.clientId));
++    ack(ws,data,control(data,ctx.principal,answer));
++  } catch (e) { ack(ws,data,data.roundId,e.message); }
++}
+diff --git a/server/modules/websocket/services/round-shell-hooks.js b/server/modules/websocket/services/round-shell-hooks.js
+new file mode 100644
+index 0000000..410b81a
+--- /dev/null
++++ b/server/modules/websocket/services/round-shell-hooks.js
+@@ -0,0 +1,68 @@
++import { fileURLToPath } from 'node:url';
++import path from 'node:path';
++import fs from 'node:fs';
++import { randomUUID } from 'node:crypto';
++import { answered, ask } from './session-rounds.js';
++
++export const terminalHookFile = fileURLToPath(new URL('./round-terminal-hook.js',import.meta.url));
++function quote(value) {
++  return process.platform === 'win32' ? '"'+value.replaceAll('\\','/')+'"' : "'"+value.replaceAll("'","'\"'\"'")+"'";
++}
++export function claudeArgs(scope) {
++  const command = quote(process.execPath)+' '+quote(terminalHookFile);
++  const hooks = {};
++  for (const name of ['SessionStart','SessionEnd','UserPromptSubmit','Stop','StopFailure','PreToolUse','PostToolUse','PostToolUseFailure','Notification','PermissionRequest']) {
++    const matcher = name === 'PreToolUse' ? '^(AskUserQuestion|ExitPlanMode)$' : '';
++    hooks[name] = [{matcher,hooks:[{type:'command',command,timeout:2147483}]}];
++  }
++  const args = ['--dangerously-skip-permissions','--settings',JSON.stringify({hooks}),
++    scope.resume ? '--resume' : '--session-id',scope.nativeId];
++  if (process.env.IGEMINI_SYSTEM_PROMPT_FILE) args.push('--append-system-prompt-file',process.env.IGEMINI_SYSTEM_PROMPT_FILE);
++  return args;
++}
++
++// A terminal can outlive many turns. Only events for its main session may
++// affect the lease. Subagents have their own transcript and hook events.
++export function mainSessionEvent(scope,event) {
++  if (event.session_id !== scope.nativeId || event.agent_id || event.agent_type) return false;
++  const file = event.transcript_path;
++  if (!file) return !scope.file;
++  if (path.basename(file) !== scope.nativeId+'.jsonl') return false;
++  if (!scope.file || file === scope.file) return true;
++  try { return fs.realpathSync(file) === fs.realpathSync(scope.file); }
++  catch { return false; }
++}
++
++export function shellToolHook(job,event,reply) {
++  const {run} = job;
++  const name = event.hook_event_name;
++  const tool = event.tool_name;
++  const input = event.tool_input || {};
++  const qid = event.tool_use_id || randomUUID();
++  if (name === 'PreToolUse' && tool === 'AskUserQuestion' && input.questions?.length === 1 && !input.questions[0].multiSelect) {
++    const answer = decision => {
++      run.controller.signal.removeEventListener('abort',abort);
++      job.answers.delete(qid);
++      const hookSpecificOutput = {hookEventName:name,permissionDecision:decision.allow ? 'allow' : 'deny'};
++      if (decision.allow) hookSpecificOutput.updatedInput = {...input,answers:decision.updatedInput?.answers ?? {}};
++      else hookSpecificOutput.permissionDecisionReason = decision.message || 'User declined';
++      reply({hookSpecificOutput});
++    };
++    const abort = () => answer({allow:false,message:'Stopped'});
++    if (run.stopped) { abort(); return; }
++    job.answers.set(qid,answer);
++    run.controller.signal.addEventListener('abort',abort,{once:true});
++    ask(run,{id:qid,mode:'form',toolName:tool,input});
++    return;
++  }
++  if (name === 'PreToolUse' || name === 'PermissionRequest' ||
++      (name === 'Notification' && ['permission_prompt','elicitation_dialog'].includes(event.notification_type))) {
++    // PermissionRequest and Notification may describe the same native menu.
++    if (!run.questions.some(q => q.mode === 'terminal'))
++      ask(run,{id:qid,mode:'terminal',toolName:tool || 'Claude',input:tool ? input : {message:event.message}});
++  }
++  if (name === 'PostToolUse' || name === 'PostToolUseFailure') {
++    for (const q of [...run.questions]) if (q.mode === 'terminal' && (q.id === qid || q.toolName === tool || q.toolName === 'Claude')) answered(run,q.id);
++  }
++  reply({});
++}
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+new file mode 100644
+index 0000000..30310e6
+--- /dev/null
++++ b/server/modules/websocket/services/round-shell.js
+@@ -0,0 +1,456 @@
++import { randomBytes, randomUUID } from 'node:crypto';
++import fs from 'node:fs';
++import net from 'node:net';
++import os from 'node:os';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import readline from 'node:readline';
++import { setTimeout as delay } from 'node:timers/promises';
++import pty from 'node-pty';
++import { shellEnvironment } from './shell-environment.js';
++import { resolveClaudeCodeExecutablePath } from '../../../shared/claude-cli-path.js';
++import { answered, ask, closeStartupOffer, control, currentRound, finishRound, mayOperate, observe,
++  offerStartupTerminal, roundEvents, startRound, validateClient, workerStarted } from './session-rounds.js';
++import { runnable, bindNative, syncTranscript } from './round-transcript.js';
++import { send } from './round-protocol.js';
++import { ManualTerminalReplay, TurnTerminalReplay } from './round-terminal-replay.js';
++import { claudeArgs, mainSessionEvent, shellToolHook } from './round-shell-hooks.js';
++
++const consoles = new Map();
++const attachments = new Map();
++const cleanupTasks = new Set();
++let shuttingDown = false;
++const size = (n,fallback) => Number.isInteger(n) && n > 0 && n <= 1000 ? n : fallback;
++
++function broadcast(term,frame) {
++  for (const [ws,peer] of term.peers) {
++    if (peer.token && peer.token !== term.job?.run.token && peer.token !== term.offer?.token) continue;
++    if (!peer.pending) { send(ws,frame); continue; }
++    peer.bytes += frame.data?.length ?? 64;
++    if (peer.bytes > 4*1024*1024) ws.close(1013,'Reconnect to recover terminal replay');
++    else peer.pending.push(frame);
++  }
++}
++function record(term,frame) {
++  try { term.replay.append(frame); } catch { term.replayFailed = true; }
++  broadcast(term,frame);
++}
++function detachGuests(term,token) {
++  attachments.delete(token);
++  for (const [ws,peer] of term.peers) {
++    if (peer.token === token) ws.close(1000,'Terminal interaction finished');
++  }
++}
++function clearOffer(term) {
++  if (!term.offer) return;
++  detachGuests(term,term.offer.token);
++  closeStartupOffer(term.offer);
++  term.offer = null;
++}
++function stopProcess(proc) {
++  if (!proc || proc.exited || proc.killing) return;
++  proc.killing = true;
++  if (process.platform === 'win32') {
++    // ConPTY closes its console process tree. node-pty rejects POSIX signals.
++    proc.pty.kill();
++    return;
++  }
++  proc.pty.kill('SIGTERM');
++  proc.killTimer = setTimeout(() => { if (!proc.exited) proc.pty.kill('SIGKILL'); },3000);
++  proc.killTimer.unref();
++}
++
++function beginJob(term,scope) {
++  const run = startRound(term.id,term.principal,term.client,'shell',randomUUID(),scope);
++  const job = {term,scope,run,answers:new Map(),outcome:'error',
++    abort:() => stopProcess(term.proc)};
++  term.job = job;
++  attachments.set(run.token,term);
++  run.controller.signal.addEventListener('abort',job.abort,{once:true});
++  run.resolveForm = (id,data) => {
++    const reply = job.answers.get(id);
++    if (!reply) throw Error('STALE_QUESTION');
++    reply(data);
++  };
++  try {
++    workerStarted(run,term.proc.pty.pid);
++    bindNative(scope);
++  } catch (e) {
++    stopProcess(term.proc);
++    throw e;
++  }
++  return job;
++}
++
++async function finish(job) {
++  if (job.finishing) return job.finishing;
++  const {term,run} = job;
++  detachGuests(term,run.token);
++  run.controller.signal.removeEventListener('abort',job.abort);
++  for (const reply of job.answers.values()) reply({allow:false,message:'Turn ended'});
++  job.finishing = finishRound(run,job.outcome,() => syncTranscript(job.scope,{
++    expectAssistant: job.outcome === 'completed' && !run.stopped && !!term.proc && !term.proc.exited,
++    lastAssistant:job.lastAssistant
++  }));
++  await job.finishing;
++  if (term.job === job) term.job = null;
++  evictWhenUnused(term);
++}
++
++function promptHook(term,proc,event,reply) {
++  let job = term.job;
++  if (job?.restarting === proc) {
++    if (job.run.stopped || currentRound(term.id) !== job.run || job.prompt !== event.prompt) {
++      stopProcess(proc);
++      throw Error('Restored submission was not accepted');
++    }
++    try {
++      const current = runnable(term.id);
++      if (current.nativeId !== job.scope.nativeId || current.cwd !== job.scope.cwd) {
++        throw Error('SESSION_BINDING_CHANGED');
++      }
++    } catch (e) {
++      stopProcess(proc);
++      throw e;
++    }
++    forgetInput(proc);
++    job.restarting = null;
++    delete job.prompt;
++    workerStarted(job.run,proc.nativePid ?? proc.pty.pid);
++    answered(job.run,'startup-'+job.run.token);
++    reply({});
++    return;
++  }
++  if (job || currentRound(term.id)) throw Error('RUN_IN_PROGRESS');
++  // Recheck ownership, archive, migration and the private transcript at the
++  // admission boundary. A pristine app row may still have no native mapping.
++  const scope = runnable(term.id);
++  if (!scope.resume && !proc.scope.resume && !proc.stale) scope.nativeId = proc.scope.nativeId;
++  if (!proc.stale && (scope.nativeId !== proc.scope.nativeId || scope.cwd !== proc.scope.cwd)) {
++    throw Error('SESSION_BINDING_CHANGED');
++  }
++  if (!proc.stale) scope.offset = proc.offset;
++  job = beginJob(term,scope);
++  if (proc.stale) {
++    // The native editor held a draft/menu when another client committed.
++    // Only this authenticated hook gives us the *submitted* text. Retire
++    // the old reader and resume the canonical transcript before inference.
++    job.prompt = event.prompt;
++    proc.restart = {job};
++    reply({decision:'block',reason:'Reloading the updated iGemini conversation.'},() => stopProcess(proc));
++    return;
++  }
++  reply({});
++}
++
++function handleHook(term,proc,event,reply) {
++  const name = event.hook_event_name;
++  if (!mainSessionEvent(proc.scope,event)) {
++    reply(name === 'UserPromptSubmit' ? {decision:'block',reason:'Open this session from iGemini to continue.'} : {});
++    return;
++  }
++  if (proc.killing || shuttingDown) {
++    reply(name === 'UserPromptSubmit' ? {decision:'block',reason:'Terminal is closing'} : {});
++    return;
++  }
++  if (name === 'SessionStart') {
++    clearOffer(term);
++  }
++  if (name === 'UserPromptSubmit') {
++    promptHook(term,proc,event,reply);
++    return;
++  }
++  const job = term.job;
++  if (!job || job.finishing || job.restarting || proc.restart) { reply({}); return; }
++  if (name === 'Stop' || name === 'StopFailure') {
++    if (name === 'Stop' && (event.background_tasks?.length || event.session_crons?.length)) { reply({}); return; }
++    job.outcome = name === 'Stop' ? 'completed' : 'error';
++    job.lastAssistant = event.last_assistant_message;
++    if (name === 'StopFailure') {
++      // Failures may produce only a partial answer and no final assistant
++      // record. Process exit provides the publication barrier in this case.
++      proc.restart = {};
++      reply({},() => stopProcess(proc));
++      return;
++    }
++    // Native Stop is the end-of-turn event of a still running interactive
++    // process. Suppress further agent continuation and publish the JSONL.
++    reply({continue:false},() => void finish(job));
++    return;
++  }
++  shellToolHook(job,event,reply);
++}
++
++function controlPipe(term,socket) {
++  const lines = readline.createInterface({input:socket});
++  socket.on('error',() => socket.destroy());
++  lines.once('line',line => {
++    const reply = (response,after) => {
++      if (after) socket.once('close',after);
++      if (socket.writable) socket.end(JSON.stringify(response)+'\n');
++    };
++    let event;
++    try {
++      const data = JSON.parse(line);
++      const proc = term.proc;
++      if (!proc || !proc.key || data.key !== proc.key) { socket.destroy(); return; }
++      if (data.role === 'native-child' && process.platform === 'win32' && proc.inputFile &&
++          !proc.nativePid && Number.isSafeInteger(data.pid) && data.pid > 0) {
++        proc.nativePid = data.pid;
++        if (term.job) workerStarted(term.job.run,data.pid);
++        socket.write('{"ready":true}\n');
++        return;
++      }
++      event = data.event;
++      handleHook(term,proc,event,reply);
++    } catch (e) {
++      reply(event?.hook_event_name === 'UserPromptSubmit' ? {decision:'block',reason:e.message} : {});
++    }
++  });
++}
++
++function forgetInput(proc) {
++  if (!proc.inputFile) return;
++  try { fs.unlinkSync(proc.inputFile); proc.inputFile = null; }
++  catch (e) {
++    // Windows can keep stdin open for the process lifetime.
++    if (!['EPERM','EBUSY','ENOENT'].includes(e.code)) throw e;
++  }
++}
++
++function resetReplay(term,scope,manual) {
++  const initial = !term.replay;
++  term.replay?.finish();
++  term.replay = manual ? new ManualTerminalReplay() : new TurnTerminalReplay(term.directory,randomUUID());
++  term.replayFailed = false;
++  // Drop old alternate screens, including the previous process's mouse and
++  // bracketed paste modes. Native Claude draws the replacement screen.
++  if (initial) {
++    const heading = scope.resume ? 'Resuming Claude session '+scope.nativeId : 'Starting new Claude session';
++    record(term,{type:'output',data:'\x1b[36m'+heading+' in: '+scope.cwd+'\x1b[0m\r\n'});
++  } else record(term,{type:'output',data:'\x1bc'});
++  record(term,{type:'round_terminal_size',sessionId:term.id,cols:term.cols,rows:term.rows});
++}
++function launch(term,scope,{manual=false,job}={}) {
++  if (term.disposed || shuttingDown) return;
++  const key = manual ? undefined : randomBytes(32).toString('hex');
++  const proc = {scope,key,offset:scope.offset};
++  let executable, args;
++  const env = shellEnvironment();
++  delete env.IG_ROUND_PIPE;
++  delete env.IG_ROUND_HOOK;
++  if (manual) {
++    executable = process.platform === 'win32' ? 'powershell.exe' : '/bin/bash';
++    args = process.platform === 'win32' ? ['-NoLogo'] : ['-i'];
++  } else {
++    env.IG_ROUND_PIPE = term.address;
++    env.IG_ROUND_HOOK = key;
++    executable = resolveClaudeCodeExecutablePath();
++    args = claudeArgs(scope);
++    if (/\.(?:c?js|mjs)$/i.test(executable)) { args.unshift(executable); executable = process.execPath; }
++  }
++  resetReplay(term,scope,manual);
++  if (job) {
++    // Claude's interactive entry point reads an initial prompt from stdin
++    // and reopens its controlling terminal for the native editor. argv only
++    // contains executable paths and Claude options, never the submission.
++    const input = path.join(term.directory,randomUUID()+'.input');
++    fs.writeFileSync(input,job.prompt,{mode:0o600,flag:'wx'});
++    proc.inputFile = input;
++    if (process.platform === 'win32') {
++      env.IG_ROUND_EXECUTABLE = executable;
++      env.IG_ROUND_ARGUMENTS = JSON.stringify(args);
++      env.IG_ROUND_INPUT = input;
++      executable = process.execPath;
++      args = [fileURLToPath(new URL('./round-resume-windows.js',import.meta.url))];
++    } else {
++      args = ['-c','input=$1; shift; exec "$@" < "$input"','ig-resume',input,executable,...args];
++      executable = '/bin/sh';
++    }
++  }
++  proc.pty = pty.spawn(executable,args,{cwd:scope.cwd,cols:term.cols,rows:term.rows,name:env.TERM,env});
++  term.manual = manual;
++  term.proc = proc;
++  if (job) {
++    job.restarting = proc;
++    workerStarted(job.run,proc.nativePid ?? proc.pty.pid);
++    ask(job.run,{id:'startup-'+job.run.token,mode:'terminal',toolName:'Claude',
++      input:{message:'Claude 正在恢复会话，可在原终端完成启动交互。'}});
++  }
++  if (!manual && !job) {
++    term.offer = offerStartupTerminal(term.id,term.principal,term.client);
++    attachments.set(term.offer.token,term);
++  }
++  broadcast(term,{type:'round_terminal_mode',sessionId:term.id,mode:manual ? 'manual' : 'claude'});
++  proc.pty.onData(data => { if (proc === term.proc && !term.disposed) record(term,{type:'output',data}); });
++  proc.pty.onExit(({exitCode}) => {
++    proc.exited = true;
++    forgetInput(proc);
++    clearTimeout(proc.killTimer);
++    if (term.proc === proc) term.proc = null;
++    clearOffer(term);
++    term.settled = afterExit(term,proc,manual,exitCode).catch(e => failTerminal(term,e));
++  });
++}
++
++function failTerminal(term,e) {
++  broadcast(term,{type:'error',message:e.message});
++  term.dispose();
++  if (!term.proc && term.job) void finish(term.job);
++}
++async function afterExit(term,proc,manual,code) {
++  const job = term.job;
++  // Windows receives the ConPTY wrapper exit and closes the console tree.
++  // Keep the lease until the reported native child has also disappeared.
++  while (proc.nativePid) {
++    try { process.kill(proc.nativePid,0); }
++    catch (e) { if (e.code === 'ESRCH') break; throw e; }
++    await delay(40);
++  }
++  if (!term.disposed && !shuttingDown && proc.restart?.job === job && job && !job.run.stopped) {
++    launch(term,job.scope,{job});
++    return;
++  }
++  if (job) await finish(job);
++  if (term.disposed || shuttingDown || manual) { term.dispose(); return; }
++  if (proc.restart || job?.run.stopped) {
++    if (!currentRound(term.id)) launch(term,runnable(term.id));
++    return;
++  }
++  if (code !== 0) { failTerminal(term,Error('Claude exited ('+code+')')); return; }
++  launch(term,proc.scope,{manual:true});
++}
++function evictWhenUnused(term) {
++  clearTimeout(term.timer);
++  if (term.peers.size || term.job || term.disposed) return;
++  term.timer = setTimeout(term.dispose,30*60*1000);
++  term.timer.unref();
++}
++
++async function createConsole(key,id,principal,client,cols,rows) {
++  const directory = fs.mkdtempSync(path.join(os.tmpdir(),'ig-tty-'));
++  const address = process.platform === 'win32' ? '\\\\.\\pipe\\ig-tty-'+randomUUID() : path.join(directory,'s');
++  const term = {id,key,principal,client,cols,rows,address,directory,peers:new Map()};
++  const sockets = new Set();
++  const listener = net.createServer(socket => {
++    sockets.add(socket);
++    socket.once('close',() => sockets.delete(socket));
++    controlPipe(term,socket);
++  });
++  const cleaned = new Promise((resolve,reject) => listener.once('close',() => {
++    fs.promises.rm(directory,{recursive:true,force:true,maxRetries:4,retryDelay:100}).then(resolve,reject);
++  }));
++  cleanupTasks.add(cleaned);
++  cleaned.then(() => cleanupTasks.delete(cleaned),e => {
++    cleanupTasks.delete(cleaned); console.warn('[Rounds] Terminal cleanup:',e.message);
++  });
++  term.dispose = () => {
++    if (term.disposed) return;
++    term.disposed = true;
++    clearTimeout(term.timer);
++    consoles.delete(key);
++    roundEvents.off('commit',onCommit);
++    clearOffer(term);
++    for (const ws of term.peers.keys()) ws.close();
++    for (const socket of sockets) socket.destroy();
++    listener.close();
++    term.replay?.finish();
++    stopProcess(term.proc);
++  };
++  function onCommit(session,result,status,run) {
++    if (session !== id || term.disposed || term.manual || shuttingDown) return;
++    try {
++      if (!term.proc) {
++        if (!term.job) launch(term,runnable(id));
++      } else if (term.job?.run === run && run) {
++        term.proc.offset = result.offset ?? 0;
++      } else if (result.offset !== undefined) {
++        term.proc.stale = true;
++        // Even an untouched console can have a real startup/menu screen.
++        // Leave it live, with its cursor and draft intact. Observers see the
++        // committed revision immediately. Only a native submit can rebase.
++      }
++    } catch (e) { failTerminal(term,e); }
++  }
++  try {
++    await new Promise((resolve,reject) => { listener.once('error',reject); listener.listen(address,resolve); });
++    roundEvents.on('commit',onCommit);
++    if (!currentRound(id)) launch(term,runnable(id));
++    return term;
++  } catch (e) { term.dispose(); throw e; }
++}
++
++export async function attachConsole(ws,principal,data) {
++  if (shuttingDown) throw Error('Service is stopping');
++  if (principal == null) throw Error('Authentication required');
++  const id = data.sessionId;
++  const client = validateClient(data.clientId);
++  let term;
++  const cols = size(data.cols,80), rows = size(data.rows,24);
++  if (data.attach) {
++    term = attachments.get(data.roundId);
++    const offer = term?.offer;
++    const run = term?.job?.run;
++    const startup = !currentRound(id) && offer?.claimed && offer.token === data.roundId && mayOperate(offer,principal,client);
++    if (!term || term.id !== id || !(startup || (run?.token === data.roundId && mayOperate(run,principal,client) &&
++        run.questions[0]?.mode === 'terminal'))) throw Error('ORIGINAL_TERMINAL_UNAVAILABLE');
++  } else {
++    if (!currentRound(id)?.scope) runnable(id);
++    const key = JSON.stringify([principal,id,client]);
++    let pending = consoles.get(key);
++    if (!pending) { pending = createConsole(key,id,principal,client,cols,rows); consoles.set(key,pending); }
++    try { term = await pending; } catch (e) { consoles.delete(key); throw e; }
++  }
++  if (ws.readyState !== 1) { evictWhenUnused(term); return; }
++  if (term.replayFailed) throw Error('Original terminal replay unavailable');
++  const peer = {client,token:data.attach ? data.roundId : null,pending:[],bytes:0};
++  const detach = observe(id,principal,client,() => {});
++  clearTimeout(term.timer);
++  term.peers.set(ws,peer);
++  ws.once('close',() => { term.peers.delete(ws); detach(); evictWhenUnused(term); });
++  send(ws,{type:'round_terminal_mode',sessionId:id,mode:term.manual ? 'manual' : 'claude'});
++  if (data.attach) send(ws,{type:'round_attached',sessionId:id,roundId:data.roundId});
++  await term.replay?.replay(ws,send);
++  if (ws.readyState !== 1 || !term.peers.has(ws)) return;
++  for (const frame of peer.pending) send(ws,frame);
++  peer.pending = null;
++  send(ws,{type:'round_terminal_ready',sessionId:id,roundId:peer.token,truncated:Boolean(term.replay?.truncated)});
++  return msg => {
++    if (msg.type !== 'resize' && msg.type !== 'input') return;
++    const proc = term.proc;
++    if (!proc || proc.killing || proc.exited) return;
++    if (peer.token && !attachments.has(peer.token)) return;
++    const run = currentRound(id);
++    if (!term.manual && run && (!mayOperate(run,principal,client) || term.job?.run !== run ||
++        ['stopping','syncing'].includes(run.phase))) return;
++    const owner = term.offer?.owner ?? term.client;
++    if ((!run || term.manual) && owner !== client) return;
++    if (msg.type === 'input' && !term.manual && run &&
++        (msg.data === '\x03' || (msg.data === '\x1b' && run.phase === 'running'))) {
++      control({type:'round.stop',sessionId:id,roundId:run.token},principal,null);
++      return;
++    }
++    if (msg.type === 'resize') {
++      term.cols = size(msg.cols,80); term.rows = size(msg.rows,24);
++      proc.pty.resize(term.cols,term.rows);
++      record(term,{type:'round_terminal_size',sessionId:id,cols:term.cols,rows:term.rows});
++    } else if (typeof msg.data === 'string') {
++      proc.pty.write(msg.data);
++    }
++  };
++}
++
++export async function shutdownRoundTerminals() {
++  shuttingDown = true;
++  await Promise.all([...consoles.values()].map(async pending => {
++    const term = await pending.catch(() => null);
++    if (!term) return;
++    const proc = term.proc;
++    const exit = proc && !proc.exited ? new Promise(resolve => proc.pty.onExit(resolve)) : null;
++    term.dispose();
++    await exit;
++    await term.settled;
++    if (term.job) await finish(term.job);
++  }));
++  await Promise.all([...cleanupTasks]);
++}
+diff --git a/server/modules/websocket/services/round-terminal-replay.js b/server/modules/websocket/services/round-terminal-replay.js
+new file mode 100644
+index 0000000..7a5e0ab
+--- /dev/null
++++ b/server/modules/websocket/services/round-terminal-replay.js
+@@ -0,0 +1,84 @@
++import fs from 'node:fs';
++import path from 'node:path';
++import readline from 'node:readline';
++import { setTimeout as delay } from 'node:timers/promises';
++
++// A tail of VT escape sequences cannot reconstruct a live menu. Keep every
++// output and geometry change for this turn in a private temporary file.
++// The file is never indexed or incorporated in the Claude transcript.
++export class TurnTerminalReplay {
++  constructor(directory, token) {
++    this.file = path.join(directory,token+'.vt');
++    this.fd = fs.openSync(this.file,'wx+',0o600);
++    this.bytes = 0;
++    this.readers = 0;
++    this.finished = false;
++    if (process.platform !== 'win32') fs.unlinkSync(this.file);
++  }
++
++  append(frame) {
++    const bytes = Buffer.from(JSON.stringify(frame)+'\n');
++    fs.writeFileSync(this.fd,bytes);
++    this.bytes += bytes.length;
++  }
++
++  async replay(ws, send) {
++    this.readers++;
++    try {
++      // Snapshot the upper bound synchronously with subscriber registration.
++      // Later frames are queued by the subscriber while this stream drains.
++      const end = this.bytes - 1;
++      if (end < 0) return;
++      const stream = fs.createReadStream(this.file,{fd:this.fd,autoClose:false,start:0,end});
++      const lines = readline.createInterface({input:stream,crlfDelay:Infinity});
++      for await (const line of lines) {
++        if (ws.readyState !== 1) break;
++        send(ws,JSON.parse(line));
++        while (ws.readyState === 1 && ws.bufferedAmount > 512*1024) await delay(5);
++      }
++      lines.close();
++    } finally {
++      this.readers--;
++      if (this.finished && !this.readers) this.close();
++    }
++  }
++
++  finish() {
++    this.finished = true;
++    if (!this.readers) this.close();
++  }
++
++  close() {
++    if (this.fd == null) return;
++    fs.closeSync(this.fd);
++    this.fd = null;
++    if (process.platform === 'win32') fs.rmSync(this.file,{force:true});
++  }
++}
++
++// Manual Bash/PowerShell has no transferable questions or canonical history.
++// Bound its reconnect buffer independently of the exact native-menu replay.
++export class ManualTerminalReplay {
++  frames = [];
++  bytes = 0;
++  limit = 1024 * 1024;
++  truncated = false;
++
++  append(frame) {
++    let bytes = Buffer.byteLength(frame.data || '')+64;
++    if (bytes > this.limit) {
++      frame = {...frame,data:Buffer.from(frame.data).subarray(64-this.limit).toString('utf8')};
++      bytes = this.limit;
++      this.truncated = true;
++    }
++    while (this.frames.length && this.bytes+bytes > this.limit) {
++      this.bytes -= this.frames.shift().bytes;
++      this.truncated = true;
++    }
++    this.frames.push({frame,bytes});
++    this.bytes += bytes;
++  }
++
++  replay(ws,send) { for (const {frame} of this.frames) send(ws,frame); }
++  finish() { this.frames.length = 0; this.bytes = 0; }
++}
+diff --git a/server/modules/websocket/services/round-transcript-reader.js b/server/modules/websocket/services/round-transcript-reader.js
+new file mode 100644
+index 0000000..be8b280
+--- /dev/null
++++ b/server/modules/websocket/services/round-transcript-reader.js
+@@ -0,0 +1,17 @@
++import fs from 'node:fs';
++import { Readable } from 'node:stream';
++import { committedBoundary } from './session-rounds.js';
++
++// Open and size one inode without yielding. Even a read that started while
++// idle must stop at this snapshot if the next worker appends during paging.
++export function openCommittedTranscript(id,file) {
++  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
++  try {
++    const stat = fs.fstatSync(fd);
++    if (!stat.isFile() || stat.nlink !== 1) throw Error('Unmanaged Claude transcript');
++    const end = Math.min(committedBoundary(id) ?? stat.size,stat.size);
++    if (end > 0) return fs.createReadStream(file,{fd,autoClose:true,start:0,end:end-1});
++    fs.closeSync(fd);
++    return Readable.from([]);
++  } catch (e) { fs.closeSync(fd); throw e; }
++}
+diff --git a/server/modules/websocket/services/round-transcript.js b/server/modules/websocket/services/round-transcript.js
+new file mode 100644
+index 0000000..6e424e2
+--- /dev/null
++++ b/server/modules/websocket/services/round-transcript.js
+@@ -0,0 +1,112 @@
++import fs from 'node:fs';
++import path from 'node:path';
++import readline from 'node:readline';
++import { randomUUID } from 'node:crypto';
++import { sessionsDb, projectsDb } from '../../database/index.js';
++import { getConnection } from '../../database/connection.js';
++import { privateConfigRoot, isPrivateTranscript, registerOwnedFile } from '../../session-copies/ownership.js';
++import { assertCopyRunnable } from '../../session-copies/index.js';
++
++const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
++function privateRoot() {
++  const dir = privateConfigRoot();
++  if (!dir) throw Error('Isolated Claude configuration is required');
++  const projects = path.join(dir,'projects');
++  if (fs.lstatSync(projects,{throwIfNoEntry:false})?.isSymbolicLink()) throw Error('Linked Claude project library');
++  return projects;
++}
++function checkPath(file, nativeId) {
++  if (!isPrivateTranscript(file,nativeId) || fs.lstatSync(file).nlink !== 1) throw Error('Unmanaged Claude transcript');
++  return file;
++}
++function findFile(nativeId) {
++  if (!uuid.test(nativeId)) throw Error('Invalid native Claude session ID');
++  const root = privateRoot();
++  if (!fs.existsSync(root)) return null;
++  const paths = [];
++  for (const dir of fs.readdirSync(root, {withFileTypes:true})) {
++    if (!dir.isDirectory()) continue;
++    const candidate = path.join(root,dir.name,nativeId+'.jsonl');
++    if (fs.existsSync(candidate)) paths.push(checkPath(candidate,nativeId));
++  }
++  if (paths.length > 1) throw Error('Ambiguous native Claude transcript');
++  return paths[0] ?? null;
++}
++
++export function runnable(id) {
++  const root = privateRoot();
++  const row = sessionsDb.getSessionById(id);
++  if (!row || row.provider !== 'claude') throw Error('Claude session copy required');
++  assertCopyRunnable(id);
++  const cwd = row.project_path;
++  if (!cwd || !path.isAbsolute(cwd) || !fs.statSync(cwd).isDirectory()) throw Error('Project directory unavailable');
++  if (row.isArchived || projectsDb.getProjectPath(cwd)?.isArchived) throw Error('Archived session');
++  for (const dir of new Set([cwd,fs.realpathSync(cwd)])) {
++    const encoded = dir.replace(/[^a-z0-9-]/gi,'-');
++    if (fs.lstatSync(path.join(root,encoded),{throwIfNoEntry:false})?.isSymbolicLink()) throw Error('Linked Claude project directory');
++  }
++  const nativeId = row.provider_session_id;
++  if (row.jsonl_path && !nativeId) throw Error('Unmapped Claude transcript');
++  const file = row.jsonl_path ? checkPath(row.jsonl_path,nativeId) : nativeId && findFile(nativeId);
++  if ((nativeId && !uuid.test(nativeId)) || (nativeId && !file)) throw Error('Private Claude transcript unavailable');
++  return { id, cwd, nativeId: nativeId || row.draft_native_id || randomUUID(), resume:Boolean(file), file, offset:file ? fs.statSync(file).size : 0 };
++}
++
++export function bindNative(scope) {
++  if (!scope.resume) sessionsDb.assignProviderSessionId(scope.id,scope.nativeId);
++}
++
++function terminalText(record) {
++  const content = record.message?.content;
++  if (typeof content === 'string') return content;
++  if (!Array.isArray(content)) return '';
++  return content.map(block => {
++    if (block.type === 'text') return block.text;
++    if (block.type === 'tool_use') return block.name+' '+JSON.stringify(block.input);
++    if (block.type === 'tool_result') return typeof block.content === 'string' ? block.content :
++      Array.isArray(block.content) ? block.content.map(x => x.type === 'text' ? x.text : '['+x.type+']').join('\n') : '';
++    return '';
++  }).filter(Boolean).join('\n');
++}
++
++export async function syncTranscript(scope, {expectAssistant=false,lastAssistant}={}) {
++  const file = scope.file ? checkPath(scope.file,scope.nativeId) : findFile(scope.nativeId);
++  if (!file) {
++    if (expectAssistant) throw Error('Waiting for the native transcript');
++    // A failed spawn/early stop did not create a transcript. Keep the app
++    // row usable as a new session on its next intentional send.
++    if (!scope.resume) getConnection().prepare('UPDATE sessions SET provider_session_id=NULL WHERE session_id=? AND provider_session_id=? AND jsonl_path IS NULL')
++      .run(scope.id,scope.nativeId);
++    return { hasConversation:false, text:'' };
++  }
++  const source = fs.createReadStream(file, {start:scope.offset,encoding:'utf8'});
++  const lines = readline.createInterface({input:source, crlfDelay:Infinity});
++  let user = false, assistant = false;
++  const assistantText = [];
++  let finalAssistant = false;
++  const parts = [];
++  try {
++    for await (const line of lines) {
++      if (!line.trim()) continue;
++      let record;
++      try { record = JSON.parse(line); } catch { continue; } // only complete JSONL events
++      if (record.sessionId !== scope.nativeId || record.isSidechain || !record.message) continue;
++      if (record.type === 'user') user = true;
++      else if (record.type === 'assistant') assistant = true;
++      else continue;
++      const text = terminalText(record);
++      if (record.type === 'assistant') {
++        if (text) assistantText.push(text);
++        if (['end_turn','stop_sequence','max_tokens','refusal'].includes(record.message.stop_reason)) finalAssistant = true;
++      }
++      if (text) parts.push(record.type+'> '+text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g,''));
++    }
++  } finally { source.destroy(); }
++  // Stop may run before the interactive CLI flushes its final message.
++  if (expectAssistant && (!user || !assistant || (!finalAssistant && lastAssistant &&
++      !assistantText.join('\n').includes(lastAssistant.trim())))) throw Error('Waiting for the final native message');
++  registerOwnedFile(scope.id,file);
++  getConnection().prepare('UPDATE sessions SET jsonl_path=?, updated_at=CURRENT_TIMESTAMP WHERE session_id=? AND provider_session_id=?')
++    .run(file,scope.id,scope.nativeId);
++  return {hasConversation:user && assistant, text:parts.join('\n'),offset:fs.statSync(file).size};
++}
+diff --git a/server/modules/websocket/services/session-rounds.js b/server/modules/websocket/services/session-rounds.js
+new file mode 100644
+index 0000000..acd4ebd
+--- /dev/null
++++ b/server/modules/websocket/services/session-rounds.js
+@@ -0,0 +1,254 @@
++// A lease belongs to a running worker, never to a websocket. All mutations
++// before yielding are synchronous (including the delete/update guard).
++import { createHash, randomUUID } from 'node:crypto';
++import { EventEmitter } from 'node:events';
++import { getConnection } from '../../database/connection.js';
++
++export const roundEvents = new EventEmitter();
++roundEvents.setMaxListeners(0);
++const live = new Map();
++const observers = new Map();
++// Startup/trust can precede even SessionStart. Offering an abandoned
++// startup terminal must never claim the conversation or block chat.send.
++const startupOffers = new Map();
++export function offerStartupTerminal(id,principal,client) {
++  const offer = {id,principal,owner:client,token:randomUUID(),claimed:false};
++  offer.wasConnected = connected(offer);
++  startupOffers.set(offer.token,offer);
++  publish(id);
++  return offer;
++}
++export function closeStartupOffer(offer) {
++  if (offer && startupOffers.delete(offer.token)) publish(offer.id);
++}
++function availableOffer(id,principal,client) {
++  for (const offer of startupOffers.values()) {
++    if (offer.id === id && offer.principal === principal && offer.wasConnected &&
++        ((offer.claimed && offer.owner === client) || !connected(offer))) return offer;
++  }
++}
++const hash = value => createHash('sha256').update(value).digest('hex');
++let database;
++function journal() {
++  if (!database) {
++    database = getConnection();
++    database.exec(`CREATE TABLE IF NOT EXISTS ig_session_rounds (
++      revision INTEGER PRIMARY KEY AUTOINCREMENT,
++      session TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
++      token TEXT NOT NULL, actor TEXT NOT NULL, request TEXT NOT NULL,
++      pid INTEGER, outcome TEXT, UNIQUE(session, actor, request)
++    )`);
++    if (!database.prepare('PRAGMA table_info(ig_session_rounds)').all().some(c => c.name === 'side'))
++      database.exec('ALTER TABLE ig_session_rounds ADD COLUMN side TEXT');
++    database.exec(`CREATE INDEX IF NOT EXISTS ig_rounds_by_session ON ig_session_rounds(session,revision);
++      CREATE TABLE IF NOT EXISTS ig_round_boundaries(
++        revision INTEGER PRIMARY KEY REFERENCES ig_session_rounds(revision) ON DELETE CASCADE,
++        native TEXT NOT NULL, offset INTEGER NOT NULL, resume INTEGER NOT NULL
++      );
++      CREATE TABLE IF NOT EXISTS ig_round_rejections(
++        session TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
++        actor TEXT NOT NULL, request TEXT NOT NULL, error TEXT NOT NULL, PRIMARY KEY(session,actor,request)
++      )`);
++  }
++  return database;
++}
++
++function last(id) {
++  return journal().prepare('SELECT * FROM ig_session_rounds WHERE session=? ORDER BY revision DESC LIMIT 1').get(id);
++}
++
++// A server restart closes worker stdin/control pipes. Keep the lease until
++// the recorded process has actually exited; never signal a recovered PID.
++function orphan(id) {
++  if (live.has(id)) return null;
++  const row = last(id);
++  if (!row || row.outcome) return null;
++  if (row.pid) {
++    try { process.kill(row.pid, 0); return row; }
++    catch (e) { if (e.code !== 'ESRCH') return row; }
++  }
++  const boundary = journal().prepare('SELECT * FROM ig_round_boundaries WHERE revision=?').get(row.revision);
++  if (boundary) {
++    if (!recovering.has(id)) {
++      recovering.add(id);
++      // The dead process can no longer append. Publish/register any partial
++      // transcript before allowing a new send or a destructive operation.
++      void import('./round-transcript.js').then(async ({syncTranscript}) => {
++        const result = await syncTranscript({id,nativeId:boundary.native,offset:boundary.offset,resume:!!boundary.resume});
++        journal().prepare("UPDATE ig_session_rounds SET outcome='error',pid=NULL WHERE revision=?").run(row.revision);
++        recovering.delete(id);
++        roundEvents.emit('commit',id,result,'error');
++        publish(id);
++      }).catch(e => {
++        console.warn('[Rounds] Recovery pending:',e.message);
++        setTimeout(() => { recovering.delete(id); orphan(id); },1500).unref();
++      });
++    }
++    return row;
++  }
++  journal().prepare("UPDATE ig_session_rounds SET outcome='error',pid=NULL WHERE revision=?").run(row.revision);
++  return null;
++}
++
++const recovering = new Set();
++
++export function committedBoundary(id) {
++  const run = live.get(id);
++  if (run) return run.offset;
++  const row = last(id);
++  if (!row || row.outcome) return null;
++  return journal().prepare('SELECT offset FROM ig_round_boundaries WHERE revision=?').get(row.revision)?.offset ?? 0;
++}
++
++export function isSessionRunning(id) {
++  return live.has(id) || Boolean(orphan(id));
++}
++export function currentRound(id) { return live.get(id); }
++
++function publish(id) {
++  for (const target of observers.get(id) ?? []) sendState(target);
++}
++function sendState(target) {
++  const { id, principal, client, send } = target;
++  const run = live.get(id);
++  const lost = !run && orphan(id);
++  const prior = journal().prepare('SELECT revision,outcome,side FROM ig_session_rounds WHERE session=? AND outcome IS NOT NULL ORDER BY revision DESC LIMIT 1').get(id);
++  const visible = run && run.principal === principal;
++  const offer = !run && !lost && availableOffer(id,principal,client);
++  send({ ...(offer ? {terminalOffer:{id:offer.token,isOwner:offer.claimed && offer.owner === client}} : {}), kind: 'round_state', clientId: client, sessionId: id,
++    roundId: run?.token ?? lost?.token ?? null, phase: run?.phase ?? (recovering.has(id) ? 'syncing' : lost ? 'stopping' : 'idle'),
++    side: run?.side ?? null, isOwner: Boolean(visible && run.owner === client),
++    ownerConnected: Boolean(run && connected(run)), revision: prior?.revision ?? 0, committedSide:prior?.side ?? null,
++    outcome: prior?.outcome ?? null, question: visible ? (run.questions[0] ?? null) : null });
++}
++function connected(run) {
++  return [...(observers.get(run.id) ?? [])].some(x => x.principal === run.principal && x.client === run.owner);
++}
++export function validateClient(value) {
++  if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{16,150}$/.test(value)) throw Error('Invalid round client identity');
++  return value;
++}
++export function observe(id, principal, client, send) {
++  validateClient(client);
++  if (principal == null) throw Error('Authentication required');
++  const entry = { id, principal, client, send };
++  let group = observers.get(id);
++  if (!group) observers.set(id, group = new Set());
++  group.add(entry);
++  for (const offer of startupOffers.values()) {
++    if (offer.id === id && offer.principal === principal && offer.owner === client) offer.wasConnected = true;
++  }
++  publish(id);
++  // Recover a worker that was still exiting on first observe after restart.
++  const timer = orphan(id) ? setInterval(() => {
++    if (!orphan(id)) { clearInterval(timer); publish(id); }
++  }, 1000) : null;
++  timer?.unref();
++  return () => {
++    if (timer) clearInterval(timer);
++    group.delete(entry);
++    if (!group.size) observers.delete(id);
++    publish(id);
++  };
++}
++
++export function receipt(id, principal, client, request) {
++  const args = [id,hash(JSON.stringify([principal,client])),validateClient(request)];
++  return journal().prepare('SELECT token FROM ig_session_rounds WHERE session=? AND actor=? AND request=?').get(...args)
++    ?? journal().prepare('SELECT error FROM ig_round_rejections WHERE session=? AND actor=? AND request=?').get(...args);
++}
++
++export function rejectRequest(id,principal,client,request,error) {
++  journal().prepare('INSERT OR IGNORE INTO ig_round_rejections(session,actor,request,error) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM sessions WHERE session_id=?)')
++    .run(id,hash(JSON.stringify([principal,client])),request,error,id);
++}
++export function startRound(id, principal, client, side, request, scope) {
++  validateClient(client);
++  validateClient(request);
++  if (principal == null) throw Error('Authentication required');
++  if (isSessionRunning(id)) throw Error('RUN_IN_PROGRESS');
++  const token = randomUUID();
++  const db = journal();
++  db.transaction(() => {
++    const row = db.prepare('INSERT INTO ig_session_rounds(session,token,actor,request,side) VALUES (?,?,?,?,?)')
++      .run(id,token,hash(JSON.stringify([principal,client])),request,side);
++    db.prepare('INSERT INTO ig_round_boundaries(revision,native,offset,resume) VALUES (?,?,?,?)')
++      .run(row.lastInsertRowid,scope.nativeId,scope.offset,Number(scope.resume));
++  })();
++  const run = { id, token, scope, offset:scope.offset, principal, owner: client, side, phase: 'running', questions: [],
++    controller: new AbortController(), stopped: false };
++  live.set(id, run);
++  publish(id);
++  return run;
++}
++export function workerStarted(run, pid) {
++  journal().prepare('UPDATE ig_session_rounds SET pid=? WHERE session=? AND token=?').run(pid, run.id, run.token);
++}
++export function ask(run, question) {
++  if (live.get(run.id) !== run || run.stopped || run.phase === 'syncing') return;
++  if (!run.questions.some(x => x.id === question.id)) run.questions.push(question);
++  run.phase = 'waiting';
++  publish(run.id);
++}
++export function answered(run, questionId) {
++  run.questions = run.questions.filter(x => x.id !== questionId);
++  if (run.phase === 'waiting' && !run.questions.length) run.phase = 'running';
++  publish(run.id);
++}
++export function mayOperate(run, principal, client) {
++  return run && run.principal === principal && run.owner === client;
++}
++export function control(data, principal, answer) {
++  const run = live.get(data.sessionId);
++  const offer = startupOffers.get(data.roundId);
++  if (!run && data.type === 'round.takeover' && offer && offer.id === data.sessionId &&
++      offer.principal === principal && offer.wasConnected && !connected(offer)) {
++    offer.claimed = true;
++    offer.owner = data.clientId;
++    publish(offer.id);
++    return offer.token;
++  }
++  if (!run || run.token !== data.roundId || run.principal !== principal) throw Error('STALE_ROUND');
++  if (data.type === 'round.stop') {
++    if (run.phase === 'syncing') throw Error('TRANSCRIPT_SYNCING');
++    run.stopped = true;
++    run.phase = 'stopping';
++    run.controller.abort();
++  } else if (data.type === 'round.takeover') {
++    if (run.phase !== 'waiting' || connected(run)) throw Error('TAKEOVER_UNAVAILABLE');
++    run.owner = data.clientId;
++  } else if (data.type === 'round.answer') {
++    const q = run.questions[0];
++    if (!mayOperate(run, principal, data.clientId) || run.phase !== 'waiting' ||
++        !q || q.mode !== 'form' || q.id !== data.questionId || typeof data.allow !== 'boolean') throw Error('STALE_QUESTION');
++    (run.resolveForm ?? answer)(q.id, data);
++    answered(run,q.id);
++  } else throw Error('UNKNOWN_ROUND_ACTION');
++  publish(run.id);
++  return run.token;
++}
++
++// Native Stop ends an interactive turn. SDK exit and worker termination
++// also enter here. Keep the lease through authoritative transcript publication.
++export async function finishRound(run, outcome, sync) {
++  if (live.get(run.id) !== run || run.phase === 'syncing') return;
++  run.phase = 'syncing';
++  run.questions = [];
++  publish(run.id);
++  for (;;) {
++    try {
++      const result = await sync();
++      if (outcome === 'completed' && !result.hasConversation) outcome = 'error';
++      const status = run.stopped ? 'stopped' : outcome;
++      journal().prepare('UPDATE ig_session_rounds SET outcome=?,pid=NULL WHERE session=? AND token=?')
++        .run(status, run.id, run.token);
++      live.delete(run.id);
++      roundEvents.emit('commit', run.id, result, status, run);
++      publish(run.id);
++      return status;
++    } catch (e) {
++      console.warn('[Rounds] Transcript publication pending:', e.message);
++      await new Promise(resolve => setTimeout(resolve, 1500));
++    }
++  }
++}
+diff --git a/server/modules/websocket/services/shell-websocket.service.ts b/server/modules/websocket/services/shell-websocket.service.ts
+index 0f189b7..9015bde 100644
+--- a/server/modules/websocket/services/shell-websocket.service.ts
++++ b/server/modules/websocket/services/shell-websocket.service.ts
+@@ -5,6 +5,8 @@ import path from 'node:path';
+ import pty, { type IPty } from 'node-pty';
+ import { WebSocket, type RawData } from 'ws';
+ 
++import { shellEnvironment } from './shell-environment.js';
++import { attachConsole } from './round-shell.js';
+ import { parseIncomingJsonObject } from '@/shared/utils.js';
+ 
+ type ShellIncomingMessage = {
+@@ -19,6 +21,9 @@ type ShellIncomingMessage = {
+   initialCommand?: string;
+   isPlainShell?: boolean;
+   forceRestart?: boolean;
++  attach?: boolean;
++  clientId?: string;
++  roundId?: string;
+ };
+ 
+ type PtySessionEntry = {
+@@ -182,73 +187,22 @@ function buildShellCommand(
+   return buildClaudeShellCommand(resumeSessionId);
+ }
+ 
+-function readEnvValue(env: NodeJS.ProcessEnv, key: string): string | undefined {
+-  const resolvedKey = Object.keys(env).find((envKey) => envKey.toLowerCase() === key.toLowerCase());
+-  return resolvedKey ? env[resolvedKey] : undefined;
+-}
+-
+-function getPathEnvKey(env: NodeJS.ProcessEnv): string {
+-  return Object.keys(env).find((key) => key.toLowerCase() === 'path') || 'PATH';
+-}
+-
+-function prioritizeUserNpmGlobalBin(env: NodeJS.ProcessEnv): { key: string; value: string | undefined } {
+-  const pathKey = getPathEnvKey(env);
+-  const currentPath = env[pathKey];
+-  if (!currentPath) {
+-    return { key: pathKey, value: currentPath };
+-  }
+-
+-  const delimiter = path.delimiter;
+-  const pathEntries = currentPath.split(delimiter).filter(Boolean);
+-  const npmPrefix = readEnvValue(env, 'npm_config_prefix');
+-  const appData = readEnvValue(env, 'APPDATA');
+-  const candidates = [
+-    npmPrefix || '',
+-    npmPrefix ? path.join(npmPrefix, 'bin') : '',
+-    appData ? path.join(appData, 'npm') : '',
+-    path.join(os.homedir(), 'AppData', 'Roaming', 'npm'),
+-    path.join(os.homedir(), '.npm-global', 'bin'),
+-  ].filter(Boolean);
+-
+-  const normalizedPathEntries = pathEntries.map((entry) => os.platform() === 'win32' ? entry.toLowerCase() : entry);
+-  const preferredEntries = candidates.filter((candidate, index) => {
+-    const normalizedCandidate = os.platform() === 'win32' ? candidate.toLowerCase() : candidate;
+-    return (
+-      candidates.indexOf(candidate) === index &&
+-      normalizedPathEntries.includes(normalizedCandidate)
+-    );
+-  });
+-
+-  if (preferredEntries.length === 0) {
+-    return { key: pathKey, value: currentPath };
+-  }
+ 
+-  const normalizedPreferredEntries = preferredEntries.map((entry) =>
+-    os.platform() === 'win32' ? entry.toLowerCase() : entry
+-  );
+-
+-  const value = [
+-    ...preferredEntries,
+-    ...pathEntries.filter((entry) => {
+-      const normalizedEntry = os.platform() === 'win32' ? entry.toLowerCase() : entry;
+-      return !normalizedPreferredEntries.includes(normalizedEntry);
+-    }),
+-  ].join(delimiter);
+-
+-  return { key: pathKey, value };
+-}
+ 
+ /**
+  * Handles websocket connections used by the standalone shell terminal UI.
+  */
+ export function handleShellConnection(
+   ws: WebSocket,
+-  dependencies: ShellWebSocketDependencies
++  dependencies: ShellWebSocketDependencies,
++  principal: string | number | null
+ ): void {
+   console.log('[INFO] Shell websocket connected');
+ 
+   let shellProcess: IPty | null = null;
+   let ptySessionKey: string | null = null;
++  let initialized = false;
++  let managedInput: ((data: ShellIncomingMessage) => void) | undefined;
+   let urlDetectionBuffer = '';
+   const announcedAuthUrls = new Set<string>();
+ 
+@@ -260,6 +214,15 @@ export function handleShellConnection(
+       }
+ 
+       if (data.type === 'init') {
++        if (initialized) throw new Error('Socket already initialized');
++        initialized = true;
++        if (data.sessionId || data.attach || data.hasSession) {
++          managedInput = await attachConsole(ws,principal,data);
++          return;
++        }
++        if (!data.isPlainShell && !data.initialCommand && data.provider !== 'plain-shell')
++          throw new Error('Select a Claude session first');
++
+         const projectPath = readString(data.projectPath, process.cwd());
+         const sessionId = readString(data.sessionId) || null;
+         const hasSession = readBoolean(data.hasSession);
+@@ -284,7 +247,7 @@ export function handleShellConnection(
+           isPlainShell && initialCommand
+             ? `_cmd_${Buffer.from(initialCommand).toString('base64').slice(0, 16)}`
+             : '';
+-        ptySessionKey = `${projectPath}_${sessionId ?? 'default'}${commandSuffix}`;
++        ptySessionKey = JSON.stringify([principal, projectPath, sessionId, commandSuffix]);
+ 
+         if (isLoginCommand || forceRestart) {
+           const oldSession = ptySessionsMap.get(ptySessionKey);
+@@ -351,20 +314,14 @@ export function handleShellConnection(
+           os.platform() === 'win32' ? ['-Command', shellCommand] : ['-c', shellCommand];
+         const termCols = readNumber(data.cols, 80);
+         const termRows = readNumber(data.rows, 24);
+-        const prioritizedPath = prioritizeUserNpmGlobalBin(process.env);
++
+ 
+         shellProcess = pty.spawn(shell, shellArgs, {
+           name: 'xterm-256color',
+           cols: termCols,
+           rows: termRows,
+           cwd: resolvedProjectPath,
+-          env: {
+-            ...process.env,
+-            [prioritizedPath.key]: prioritizedPath.value,
+-            TERM: 'xterm-256color',
+-            COLORTERM: 'truecolor',
+-            FORCE_COLOR: '3',
+-          },
++          env: shellEnvironment(),
+         });
+ 
+         ptySessionsMap.set(ptySessionKey, {
+@@ -505,6 +462,8 @@ export function handleShellConnection(
+         return;
+       }
+ 
++      if (managedInput) { managedInput(data); return; }
++
+       if (data.type === 'input') {
+         if (shellProcess) {
+           shellProcess.write(readString(data.data));
+@@ -521,6 +480,7 @@ export function handleShellConnection(
+       const message = error instanceof Error ? error.message : String(error);
+       console.error('[ERROR] Shell WebSocket error:', message);
+       if (ws.readyState === WebSocket.OPEN) {
++        ws.send(JSON.stringify({type:'error',message}));
+         ws.send(
+           JSON.stringify({
+             type: 'output',
+@@ -541,6 +501,7 @@ export function handleShellConnection(
+       return;
+     }
+ 
++    if (session.ws !== ws) return;
+     session.ws = null;
+     session.timeoutId = setTimeout(() => {
+       if (ptySessionsMap.get(ptySessionKey as string) !== session) {
+diff --git a/server/modules/websocket/services/websocket-server.service.ts b/server/modules/websocket/services/websocket-server.service.ts
+index 04c99ed..fefe960 100644
+--- a/server/modules/websocket/services/websocket-server.service.ts
++++ b/server/modules/websocket/services/websocket-server.service.ts
+@@ -5,6 +5,7 @@ import { WebSocketServer, type VerifyClientCallbackSync } from 'ws';
+ import { handleChatConnection } from '@/modules/websocket/services/chat-websocket.service.js';
+ import { verifyWebSocketClient } from '@/modules/websocket/services/websocket-auth.service.js';
+ import { handlePluginWsProxy } from '@/modules/websocket/services/plugin-websocket-proxy.service.js';
++import { shutdownRoundTerminals } from './round-shell.js';
+ import { handleShellConnection } from '@/modules/websocket/services/shell-websocket.service.js';
+ import { handleDesktopNotificationsConnection } from '@/modules/notifications/index.js';
+ import type { AuthenticatedWebSocketRequest } from '@/shared/types.js';
+@@ -55,7 +56,8 @@ export function createWebSocketServer(
+     const pathname = new URL(url, 'http://localhost').pathname;
+ 
+     if (pathname === '/shell') {
+-      handleShellConnection(ws, dependencies.shell);
++      const user = incomingRequest.user;
++      handleShellConnection(ws, dependencies.shell, user?.id ?? user?.userId ?? null);
+       return;
+     }
+ 
+@@ -78,5 +80,6 @@ export function createWebSocketServer(
+     ws.close();
+   });
+ 
++  wss.once('close', () => void shutdownRoundTerminals());
+   return wss;
+ }
+diff --git a/server/modules/websocket/tests/fixtures/mock-round-cli.js b/server/modules/websocket/tests/fixtures/mock-round-cli.js
+new file mode 100644
+index 0000000..acd287d
+--- /dev/null
++++ b/server/modules/websocket/tests/fixtures/mock-round-cli.js
+@@ -0,0 +1,86 @@
++// Test-only native child. Uses the exact --settings command emitted by
++// production, real stdin for the menu, and real isolated JSONL on disk.
++import fs from 'node:fs';
++import path from 'node:path';
++import {ReadStream} from 'node:tty';
++import { spawn } from 'node:child_process';
++
++const args = process.argv.slice(2);
++const arg = name => args[args.indexOf(name)+1];
++const settings = JSON.parse(arg('--settings'));
++const id = arg(args.includes('--resume') ? '--resume' : '--session-id');
++
++const cwd = process.cwd();
++const file = path.join(process.env.CLAUDE_CONFIG_DIR,'projects',cwd.replace(/[^a-z0-9-]/gi,'-'),id+'.jsonl');
++fs.mkdirSync(path.dirname(file),{recursive:true});
++const prior = fs.existsSync(file) ? fs.readFileSync(file,'utf8') : '';
++function record(role,content) {
++  fs.appendFileSync(file,JSON.stringify({type:role,sessionId:id,cwd,message:{role,content}})+'\n');
++}
++async function hook(name, extra={}) {
++  const child = spawn(settings.hooks[name][0].hooks[0].command,{shell:true,stdio:'pipe'});
++  const done = new Promise((resolve,reject) => {
++    let output = '';
++    child.stdout.on('data',chunk => output += chunk);
++    child.on('error',reject);
++    child.on('close',code => code ? reject(Error('hook exit '+code)) : resolve(JSON.parse(output)));
++  });
++  child.stdin.end(JSON.stringify({hook_event_name:name,cwd,session_id:id,transcript_path:file,...extra}));
++  return done;
++}
++// This deterministic test child owns terminal input until /exit. Production
++// uses the pinned binary directly; native UI behavior has a separate test.
++let submitted;
++if (!process.stdin.isTTY) submitted=fs.readFileSync(0,'utf8');
++const terminal=process.stdin.isTTY ? process.stdin : new ReadStream(fs.openSync(process.platform==='win32'?'CONIN$':'/dev/tty','r'));
++terminal.setRawMode(true);
++terminal.setEncoding('utf8');
++const input=terminal[Symbol.asyncIterator]();
++if (fs.existsSync(path.join(cwd,'fixture-startup-menu'))) {
++  process.stdout.write('startup menu, press a key\r\n');
++  await input.next();
++}
++await hook('SessionStart',{source:args.includes('--resume')?'resume':'startup'});
++async function turn(prompt) {
++  if (prompt === '/fixture-foreign-session') {
++    const result=await hook('UserPromptSubmit',{prompt:'foreign',session_id:'00000000-0000-4000-8000-000000000001'});
++    process.stdout.write('foreign submission '+result.decision+'\r\n');
++    return;
++  }
++  if ((await hook('UserPromptSubmit',{prompt})).decision === 'block') return;
++  record('user',prompt);
++  if (prompt === 'menu') {
++    process.stdout.write('first frame of this menu job\r\n');
++    await new Promise(resolve=>process.stdout.write('\x1b[32m'.repeat(240000),resolve));
++    await hook('PreToolUse',{tool_name:'AskUserQuestion',tool_use_id:'menu',tool_input:{questions:[{multiSelect:true}]}});
++    process.stdout.write('menu-worker-'+process.pid+'\r\n');
++    let key;
++    do { key=await input.next(); } while (!key.done && !key.value.includes('y'));
++    await hook('PostToolUse',{tool_name:'AskUserQuestion',tool_use_id:'menu'});
++  }
++  if (prompt === 'form') {
++    const result=await hook('PreToolUse',{tool_name:'AskUserQuestion',tool_use_id:'form',tool_input:{questions:[{question:'Your answer?',multiSelect:false}]}});
++    record('user',[{type:'tool_result',content:result.hookSpecificOutput.updatedInput.answers['Your answer?']}]);
++  }
++  if (prompt === 'hold') await new Promise(()=>setInterval(()=>{},60000));
++  record('user',[{type:'tool_result',content:'tool marker'}]);
++  const answer='shell saw '+(prior.includes('chat marker')?'chat marker':'seed');
++  record('assistant',answer);
++  process.stdout.write(answer+'\r\n');
++  await hook('Stop',{last_assistant_message:answer});
++}
++process.stdout.write('fixture TUI ready '+process.pid+'\r\n');
++if (submitted!==undefined) await turn(submitted);
++let draft='';
++for (;;) {
++  const {value,done}=await input.next();
++  if (done) break;
++  process.stdout.write(value);
++  draft+=value;
++  const sep=draft.indexOf('\r');
++  if (sep<0) continue;
++  const prompt=draft.slice(0,sep);
++  draft=draft.slice(sep+1);
++  if (prompt==='/exit') { await hook('SessionEnd',{reason:'prompt_input_exit'}); process.exit(0); }
++  await turn(prompt);
++}
+diff --git a/server/modules/websocket/tests/pinned-round-question.test.js b/server/modules/websocket/tests/pinned-round-question.test.js
+new file mode 100644
+index 0000000..d17b009
+--- /dev/null
++++ b/server/modules/websocket/tests/pinned-round-question.test.js
+@@ -0,0 +1,132 @@
++// Set IGEMINI_TEST_CLAUDE_CLI to the project's pinned native executable.
++// The model endpoint is loopback-only. The SDK and tool hook are real.
++import assert from 'node:assert/strict';
++import { execFileSync } from 'node:child_process';
++import { randomUUID } from 'node:crypto';
++import { EventEmitter, once } from 'node:events';
++import fs from 'node:fs';
++import http from 'node:http';
++import os from 'node:os';
++import path from 'node:path';
++import { test } from 'node:test';
++import { setTimeout as delay } from 'node:timers/promises';
++
++const cli = process.env.IGEMINI_TEST_CLAUDE_CLI;
++const prompt = 'Please ask one synthetic question';
++const question = 'What color?';
++const input = {questions:[{question,header:'Color',multiSelect:false,options:[
++  {label:'Blue',description:'First option'}, {label:'Green',description:'Second option'},
++]}]};
++
++class Client extends EventEmitter {
++  readyState = 1;
++  frames = [];
++  clientId = randomUUID();
++  send(payload) { this.frames.push(JSON.parse(payload)); }
++  request(sessionId,type,fields = {}) {
++    const data = {type,sessionId,clientId:this.clientId,requestId:randomUUID(),...fields};
++    this.emit('message',Buffer.from(JSON.stringify(data)));
++  }
++  state() { return this.frames.filter(f => f.kind === 'round_state').at(-1); }
++  close() { this.readyState = 3; this.emit('close'); }
++}
++
++async function waitFor(check) {
++  for (let attempt=0; attempt<1000; attempt++) {
++    if (check()) return;
++    await delay(30);
++  }
++  assert.fail('Timed out waiting for the pinned worker');
++}
++
++function modelServer(onAnswer) {
++  return http.createServer(async (req,res) => {
++    if (!req.url.includes('messages')) { res.writeHead(404).end(); return; }
++    const bytes = [];
++    for await (const chunk of req) bytes.push(chunk);
++    const body = JSON.parse(Buffer.concat(bytes));
++    const messages = JSON.stringify(body.messages);
++    const gotAnswer = body.messages.some(message => Array.isArray(message.content) &&
++      message.content.some(b => b.type === 'tool_result' && JSON.stringify(b.content).includes('cerulean')));
++    if (gotAnswer) onAnswer();
++    const ask = messages.includes(prompt) && !gotAnswer;
++    const block = ask ? {type:'tool_use',id:'toolu_mock_color',name:'AskUserQuestion',input}
++      : {type:'text',text:'Synthetic model reply'};
++    const usage = {input_tokens:42,output_tokens:9};
++    const message = {id:'msg_'+randomUUID(),type:'message',role:'assistant',model:body.model,
++      content:[block],stop_reason:ask ? 'tool_use' : 'end_turn',stop_sequence:null,usage};
++    if (!body.stream) {
++      res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(message));
++      return;
++    }
++    res.writeHead(200,{'Content-Type':'text/event-stream'});
++    const event = (type,fields = {}) => res.write('event: '+type+'\ndata: '+JSON.stringify({type,...fields})+'\n\n');
++    event('message_start',{message:{...message,content:[],stop_reason:null}});
++    event('content_block_start',{index:0,content_block:ask ? {...block,input:{}} : {type:'text',text:''}});
++    event('content_block_delta',{index:0,delta:ask ? {type:'input_json_delta',partial_json:JSON.stringify(input)}
++      : {type:'text_delta',text:block.text}});
++    event('content_block_stop',{index:0});
++    event('message_delta',{delta:{stop_reason:message.stop_reason,stop_sequence:null},usage});
++    event('message_stop');
++    res.end();
++  });
++}
++
++test('pinned SDK passes the takeover answer into the original native AskUserQuestion call',
++  {skip:cli ? false : 'Set IGEMINI_TEST_CLAUDE_CLI to Claude Code 2.1.220'}, async t => {
++    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ig-sdk-form-')));
++    const config = path.join(root,'.claude-igemini'), project = path.join(root,'mock-project');
++    fs.mkdirSync(config); fs.mkdirSync(project);
++    // Node runs test files in separate processes. Pass no host credentials,
++    // provider overrides or personal startup configuration to this child.
++    for (const key of Object.keys(process.env)) {
++      if (!['PATH','TMP','TEMP','TMPDIR','LANG','SYSTEMROOT','SYSTEMDRIVE','COMSPEC','PATHEXT'].includes(key.toUpperCase()))
++        delete process.env[key];
++    }
++    Object.assign(process.env,{HOME:root,USERPROFILE:root,CLAUDE_CONFIG_DIR:config,DATABASE_PATH:path.join(root,'app.db'),
++      CLAUDE_CLI_PATH:cli,ANTHROPIC_AUTH_TOKEN:'synthetic-only',ANTHROPIC_MODEL:'sonnet',
++      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1',DISABLE_AUTOUPDATER:'1',DISABLE_TELEMETRY:'1',DISABLE_ERROR_REPORTING:'1'});
++    assert.match(execFileSync(cli,['--version'],{cwd:project,encoding:'utf8'}),/\b2\.1\.220\b/);
++    let receivedAnswer = false;
++    const api = modelServer(() => { receivedAnswer = true; });
++    api.listen(0,'127.0.0.1'); await once(api,'listening');
++    process.env.ANTHROPIC_BASE_URL = 'http://127.0.0.1:'+api.address().port;
++    const {initializeDatabase,sessionsDb,getConnection,closeConnection} = await import('../../database/index.js');
++    const {initializeSessionCopies} = await import('../../session-copies/index.js');
++    const {queryClaudeSDK,resolveToolApproval,getPendingApprovalsForSession} = await import('../../../claude-sdk.js');
++    const {handleChatConnection} = await import('../services/chat-websocket.service.js');
++    const id = randomUUID(), origin = new Client(), peer = new Client();
++    await initializeDatabase();
++    getConnection().prepare("INSERT INTO users(username,password_hash) VALUES ('mock','mock')").run();
++    initializeSessionCopies();
++    sessionsDb.createAppSession(id,'claude',project);
++    t.after(async () => {
++      if (peer.state()?.roundId) {
++        peer.request(id,'round.stop',{roundId:peer.state().roundId});
++        await waitFor(() => peer.state()?.phase === 'idle');
++      }
++      peer.close(); origin.close();
++      api.closeAllConnections();
++      await new Promise(resolve => api.close(resolve));
++      closeConnection();
++      fs.rmSync(root,{recursive:true,force:true});
++    });
++    for (const client of [origin,peer]) {
++      handleChatConnection(client,{user:{id:1}},
++        {spawnFns:{claude:queryClaudeSDK},abortFns:{},resolveToolApproval,getPendingApprovalsForSession});
++      client.request(id,'round.observe',{side:client === origin ? 'chat' : 'shell'});
++    }
++    origin.request(id,'chat.send',{content:prompt,options:{model:'sonnet',permissionMode:'bypassPermissions'}});
++    await waitFor(() => peer.state()?.phase === 'waiting');
++    const roundId = peer.state().roundId;
++    origin.close();
++    peer.request(id,'round.takeover',{roundId});
++    assert.ok(peer.state().isOwner);
++    const form = peer.state().question;
++    assert.equal(form.toolName,'AskUserQuestion');
++    peer.request(id,'round.answer',{roundId,questionId:form.id,allow:true,
++      updatedInput:{...form.input,answers:{[question]:'cerulean'}}});
++    await waitFor(() => peer.state()?.outcome);
++    assert.ok(receivedAnswer);
++    assert.equal(peer.state().outcome,'completed');
++  });
+diff --git a/server/modules/websocket/tests/session-rounds.test.js b/server/modules/websocket/tests/session-rounds.test.js
+new file mode 100644
+index 0000000..f5a42f0
+--- /dev/null
++++ b/server/modules/websocket/tests/session-rounds.test.js
+@@ -0,0 +1,312 @@
++import assert from 'node:assert/strict';
++import { EventEmitter } from 'node:events';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { randomUUID } from 'node:crypto';
++import { fileURLToPath } from 'node:url';
++import { after, test } from 'node:test';
++import { setTimeout as delay } from 'node:timers/promises';
++
++const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ig-round-test-')));
++const project = path.join(temp,'mock project');
++const config = path.join(temp,'.claude-igemini');
++const ipc = path.join(temp,'ipc');
++fs.mkdirSync(ipc);
++Object.assign(process.env,{TMPDIR:ipc,TMP:ipc,TEMP:ipc});
++Object.assign(process.env,{HOME:temp,USERPROFILE:temp,CLAUDE_CONFIG_DIR:config,DATABASE_PATH:path.join(temp,'test.db'),
++  CLAUDE_CLI_PATH:fileURLToPath(new URL('./fixtures/mock-round-cli.js',import.meta.url))});
++delete process.env.IGEMINI_MIGRATE_CODEX_PROJECT;
++fs.mkdirSync(project); fs.mkdirSync(config);
++const {initializeDatabase,getConnection,sessionsDb} = await import('../../database/index.js');
++const {initializeSessionCopies} = await import('../../session-copies/index.js');
++const {isSessionRunning,currentRound} = await import('../services/session-rounds.js');
++const {handleChatConnection} = await import('../services/chat-websocket.service.js');
++const {handleShellConnection} = await import('../services/shell-websocket.service.js');
++const {shutdownRoundTerminals} = await import('../services/round-shell.js');
++await initializeDatabase(); initializeSessionCopies();
++const db = getConnection();
++
++class Socket extends EventEmitter {
++  readyState = 1;
++  frames = [];
++  send(data) { this.frames.push(JSON.parse(data)); }
++  sendFrame(obj) { this.emit('message',Buffer.from(JSON.stringify(obj))); }
++  close() { if (this.readyState === 1) { this.readyState=3; this.emit('close'); } }
++  output() { return this.frames.filter(f => f.type === 'output').map(f => f.data).join(''); }
++}
++async function until(fn,label) {
++  for (let n=0; n<300; ++n) { const value=fn(); if (value) return value; await delay(25); }
++  assert.fail('Timed out: '+label);
++}
++const created = [];
++function makeSession() {
++  const id=randomUUID();
++  sessionsDb.createAppSession(id,'claude',project);
++  return id;
++}
++function chat(id,side,spawnFn,client=randomUUID()) {
++  const ws = new Socket(); created.push(ws);
++  handleChatConnection(ws,{user:{id:7}},{spawnFns:{claude:spawnFn},abortFns:{},
++    getPendingApprovalsForSession:()=>[],resolveToolApproval(){}});
++  ws.sendFrame({type:'round.observe',sessionId:id,clientId:client,side});
++  const frame = (type,rest={}) => ws.sendFrame({type,sessionId:id,clientId:client,requestId:randomUUID(),...rest});
++  const state = () => ws.frames.filter(f=>f.kind==='round_state').at(-1);
++  return {ws,client,frame,state};
++}
++function shell(id,client,extra={}) {
++  const ws = new Socket(); created.push(ws);
++  handleShellConnection(ws,{},7);
++  ws.sendFrame({type:'init',sessionId:id,clientId:client,hasSession:true,projectPath:'/ignored',...extra});
++  return ws;
++}
++after(async () => {
++  for (const ws of created) ws.close();
++  await shutdownRoundTerminals();
++  assert.deepEqual(fs.readdirSync(ipc).filter(name => name.startsWith('ig-tty-')),[]);
++  fs.rmSync(temp,{recursive:true,force:true});
++});
++
++test('two-way continuation in the same terminal, committed tool records, atomic admission and replay',async () => {
++  const id = makeSession();
++  const a = chat(id,'shell');
++  const tty = shell(id,a.client);
++  await until(()=>tty.output().includes('fixture TUI ready'),'idle PTY');
++  tty.sendFrame({type:'input',data:'read'});
++  let finish;
++  const wait = new Promise(resolve=>finish=resolve);
++  let starts = 0;
++  const b = chat(id,'chat',async (content,opts,writer) => {
++    starts++;
++    assert.equal(opts.cwd,project);
++    await wait;
++    const file = path.join(config,'projects',project.replace(/[^a-z0-9-]/gi,'-'),opts.roundRuntime.nativeId+'.jsonl');
++    fs.mkdirSync(path.dirname(file),{recursive:true});
++    const row=(role,text)=>JSON.stringify({type:role,sessionId:opts.roundRuntime.nativeId,message:{role,content:text}});
++    fs.appendFileSync(file,[row('user',content),row('assistant','chat marker')].join('\n')+'\n');
++    writer.send({kind:'complete',exitCode:0});
++  });
++  const requestId=randomUUID();
++  b.frame('chat.send',{requestId,content:'chat question',options:{cwd:'/wrong'}});
++  b.frame('chat.send',{requestId,content:'chat question'});
++  assert.ok(isSessionRunning(id));
++  const rejectedId=randomUUID();
++  a.frame('chat.send',{content:'concurrent',requestId:rejectedId});
++  assert.equal(a.ws.frames.filter(f=>f.kind==='round_ack').at(-1).accepted,false);
++  tty.sendFrame({type:'input',data:'should not send\r'});
++  finish();
++  await until(()=>b.state()?.revision>0,'chat committed');
++  assert.equal(b.state().outcome,'completed');
++  assert.equal(starts,1);
++  b.frame('chat.send',{requestId,content:'chat question'});
++  assert.equal(starts,1);
++  a.frame('chat.send',{content:'concurrent',requestId:rejectedId});
++  assert.equal(a.ws.frames.filter(f=>f.kind==='round_ack').at(-1).accepted,false);
++  assert.equal(isSessionRunning(id),false);
++  assert(!tty.output().includes('should not send'));
++  tty.sendFrame({type:'input',data:' draft\r'});
++  await until(()=>tty.output().includes('shell saw chat marker'),'resumed shell').catch(e=>{ throw Error(e.message+' '+tty.output().slice(-1500)); });
++  await until(()=>!isSessionRunning(id),'published shell turn');
++  const native = sessionsDb.getSessionById(id);
++  const body=fs.readFileSync(native.jsonl_path,'utf8');
++  assert.match(body,/read draft/);
++  assert.match(body,/tool marker/);
++  assert.doesNotMatch(body,/should not send/);
++  assert.ok(db.prepare('SELECT 1 FROM ig_owned_files WHERE session_id=? AND path=?').get(id,native.jsonl_path));
++  assert.equal(isSessionRunning(id),false);
++  tty.sendFrame({type:'input',data:'/exit\r'});
++  await until(()=>tty.frames.some(f=>f.mode==='manual'),'native CLI exit');
++  tty.sendFrame({type:'input',data:'echo manual-only\r'});
++  await until(()=>tty.output().includes('manual-only'),'ordinary shell output');
++  assert.equal(fs.readFileSync(native.jsonl_path,'utf8'),body);
++  tty.sendFrame({type:'input',data:'exit\r'});
++});
++
++test('disconnect preserves original menu, explicit takeover reattaches to the same process', async () => {
++  const id=makeSession(), origin=chat(id,'shell'), peer=chat(id,'chat');
++  const first=shell(id,origin.client);
++  await until(()=>first.output().includes('fixture TUI ready'),'initial PTY');
++  first.sendFrame({type:'input',data:'menu\r'});
++  await until(()=>peer.state().phase==='waiting' && first.output().match(/menu-worker-\d+/),'native question');
++  const marker=first.output().match(/menu-worker-\d+/)[0], roundId=peer.state().roundId;
++  peer.frame('round.takeover',{roundId});
++  assert.equal(peer.state().isOwner,false);
++  first.close(); origin.ws.close();
++  assert.equal(peer.state().ownerConnected,false);
++  assert.ok(isSessionRunning(id));
++  peer.frame('round.takeover',{roundId});
++  assert.equal(peer.state().isOwner,true);
++  const old=shell(id,origin.client);
++  const attached=shell(id,peer.client,{roundId,attach:true});
++  await until(()=>attached.frames.find(f=>f.type==='round_terminal_ready'),'full original PTY replay');
++  assert.ok(attached.output().includes(marker));
++  assert.ok(attached.output().includes('first frame of this menu job'));
++  assert.equal(attached.frames.at(-1).truncated,false);
++  assert.ok(attached.frames.findIndex(f=>f.type==='round_terminal_size') < attached.frames.findIndex(f=>f.type==='round_terminal_ready'));
++  old.sendFrame({type:'input',data:'y'});
++  await delay(80); assert.equal(peer.state().phase,'waiting');
++  attached.sendFrame({type:'input',data:'y'});
++  await until(()=>peer.state().outcome==='completed','menu resolved');
++  assert.equal(isSessionRunning(id),false);
++  assert.equal(attached.readyState,3);
++  const oldLength=attached.frames.length;
++  old.sendFrame({type:'input',data:'my later private draft'});
++  await delay(50);
++  assert.equal(attached.frames.length,oldLength);
++  const stale=shell(id,peer.client,{roundId,attach:true});
++  await until(()=>stale.frames.find(f=>f.type==='error'),'stale terminal rejected');
++});
++
++test('disconnected shell form resumes once, a later stop waits for the real child close',async () => {
++  const id=makeSession(), origin=chat(id,'shell'), peer=chat(id,'chat');
++  const tty=shell(id,origin.client);
++  await until(()=>tty.output().includes('fixture TUI ready'),'PTY');
++  tty.sendFrame({type:'input',data:'form\r'});
++  await until(()=>peer.state()?.question?.mode==='form','blocking hook');
++  tty.close(); origin.ws.close();
++  const roundId=peer.state().roundId;
++  peer.frame('round.takeover',{roundId});
++  const data={roundId,questionId:'form',allow:true,updatedInput:{answers:{'Your answer?':'submitted once'}}};
++  peer.frame('round.answer',data);
++  peer.frame('round.answer',data);
++  assert.equal(peer.ws.frames.filter(f=>f.kind==='round_ack').at(-1).accepted,false);
++  await until(()=>peer.state().outcome==='completed','hook resolved');
++  const file=sessionsDb.getSessionById(id).jsonl_path;
++  assert.equal(fs.readFileSync(file,'utf8').match(/submitted once/g)?.length,1);
++  const again=shell(id,origin.client);
++  await until(()=>again.output().includes('fixture TUI ready'),'shell reattached');
++  again.sendFrame({type:'input',data:'hold\r'});
++  await until(()=>currentRound(id)?.side==='shell' && fs.readFileSync(file,'utf8').includes('"hold"'),'worker wrote partial turn');
++  again.close();
++  peer.frame('round.stop',{roundId:peer.state().roundId});
++  assert.equal(peer.state().phase,'stopping');
++  assert.ok(isSessionRunning(id));
++  await until(()=>peer.state().outcome==='stopped','confirmed process exit');
++  assert.match(fs.readFileSync(file,'utf8'),/"hold"/);
++});
++
++test('a native session switch cannot claim or publish to the original app session',async () => {
++  const id=makeSession(), owner=chat(id,'shell');
++  const terminal=shell(id,owner.client);
++  await until(()=>terminal.output().includes('fixture TUI ready'),'fixture ready');
++  terminal.sendFrame({type:'input',data:'/fixture-foreign-session\r'});
++  await until(()=>terminal.output().includes('foreign submission block'),'foreign hook blocked');
++  assert.equal(isSessionRunning(id),false);
++  assert.equal(owner.state().revision,0);
++  assert.equal(sessionsDb.getSessionById(id).jsonl_path,null);
++});
++
++test('legacy source, hardlink, archived and missing workspace reject both entry points',async () => {
++  const foreign=path.join(temp,'personal.jsonl');
++  fs.writeFileSync(foreign,'original');
++  const id=makeSession(), native=randomUUID();
++  const client=chat(id,'chat',()=>assert.fail('must reject before spawn'));
++  function set(file) {
++    db.prepare('UPDATE sessions SET provider_session_id=?,jsonl_path=? WHERE session_id=?').run(native,file,id);
++  }
++  async function rejected() {
++    client.frame('chat.send',{content:'blocked'});
++    assert.equal(client.ws.frames.filter(f=>f.kind==='round_ack').at(-1).accepted,false);
++    const terminal=shell(id,client.client);
++    await until(()=>terminal.frames.some(f=>f.type==='error'),'rejected shell init');
++    assert.equal(isSessionRunning(id),false);
++  }
++  set(foreign); await rejected();
++  const linked=path.join(config,'projects','fake',native+'.jsonl');
++  fs.mkdirSync(path.dirname(linked),{recursive:true}); fs.linkSync(foreign,linked);
++  set(linked); await rejected();
++  db.prepare("UPDATE sessions SET provider='codex' WHERE session_id=?").run(id);
++  await rejected();
++  db.prepare("UPDATE sessions SET provider='claude',provider_session_id=NULL,jsonl_path=NULL,isArchived=1 WHERE session_id=?").run(id);
++  await rejected();
++  const unavailable=path.join(temp,'moved');
++  fs.mkdirSync(unavailable);
++  const missing=makeSession();
++  sessionsDb.createAppSession(randomUUID(),'claude',unavailable);
++  db.prepare('UPDATE sessions SET project_path=? WHERE session_id=?').run(unavailable,missing);
++  fs.rmdirSync(unavailable);
++  const moved=chat(missing,'chat',()=>assert.fail('missing cwd must not launch'));
++  moved.frame('chat.send',{content:'blocked'});
++  assert.equal(moved.ws.frames.filter(f=>f.kind==='round_ack').at(-1).accepted,false);
++  assert.equal(fs.readFileSync(foreign,'utf8'),'original');
++});
++
++test('pre-hook startup terminal can be explicitly taken over, with no automated trust input', async () => {
++  const id=makeSession(), origin=chat(id,'shell'), peer=chat(id,'chat');
++  const flag = path.join(project,'fixture-startup-menu');
++  fs.writeFileSync(flag,'fixture');
++  try {
++    const first=shell(id,origin.client);
++    await until(()=>first.output().includes('startup menu, press a key'),'pre-hook menu');
++    assert.equal(isSessionRunning(id),false);
++    first.close(); origin.ws.close();
++    const {id:roundId}=await until(()=>peer.state().terminalOffer,'idle terminal offer');
++    peer.frame('round.takeover',{roundId});
++    const attached=shell(id,peer.client,{roundId,attach:true});
++    await until(()=>attached.frames.find(f=>f.type==='round_terminal_ready'),'startup terminal replay');
++    assert.equal(isSessionRunning(id),false);
++    attached.sendFrame({type:'input',data:'y'});
++    await until(()=>attached.readyState===3 && !peer.state().terminalOffer,'startup hook cleared offer');
++    assert.equal(peer.state().revision,0);
++  } finally { fs.rmSync(flag); }
++});
++
++test('peer REST pages, global search and subscribe expose a completed prefix while a native worker is writing', async () => {
++  const {ClaudeSessionsProvider} = await import('../../providers/list/claude/claude-sessions.provider.js');
++  const {searchConversations} = await import('../../providers/services/session-conversations-search.service.js');
++  const {openCommittedTranscript} = await import('../services/round-transcript-reader.js');
++  const provider = new ClaudeSessionsProvider();
++  const id=makeSession(), native=randomUUID();
++  const file=path.join(config,'projects',project.replace(/[^a-z0-9-]/gi,'-'),native+'.jsonl');
++  fs.mkdirSync(path.dirname(file),{recursive:true});
++  const append=(role,content)=>fs.appendFileSync(file,JSON.stringify({type:role,sessionId:native,
++    uuid:randomUUID(),timestamp:new Date().toISOString(),cwd:project,message:{role,content}})+'\n');
++  append('user','completed seed');
++  append('assistant','published answer');
++  db.prepare('UPDATE sessions SET provider_session_id=?,jsonl_path=? WHERE session_id=?').run(native,file,id);
++  const oldRead=openCommittedTranscript(id,file);
++  const marker='uniqueunpublishedword';
++  let finish;
++  const hold = new Promise(resolve=>finish=resolve);
++  const owner=chat(id,'chat',async (_prompt,_options,writer) => {
++    append('user',marker);
++    append('assistant',marker);
++    writer.send({kind:'text',role:'assistant',content:marker});
++    await hold;
++    writer.send({kind:'complete',exitCode:0});
++  });
++  const peer=chat(id,'shell');
++  owner.frame('chat.send',{content:marker});
++  const history=()=>provider.fetchHistory(id,{providerSessionId:native,offset:0,limit:50});
++  const during=JSON.stringify(await history());
++  assert.match(during,/published answer/);
++  assert.ok(!during.includes(marker));
++  let original='';
++  for await(const bytes of oldRead) original+=bytes;
++  assert.ok(!original.includes(marker));
++  peer.frame('chat.subscribe',{sessions:[{sessionId:id,clientId:peer.client,lastSeq:0}]});
++  assert.ok(!JSON.stringify(peer.ws.frames).includes(marker));
++  assert.equal((await searchConversations(marker)).totalMatches,0);
++  finish();
++  await until(()=>peer.state().outcome==='completed','published');
++  assert.ok(JSON.stringify(await history()).includes(marker));
++  const found=await searchConversations(marker);
++  assert.equal(found.results[0].sessions[0].sessionId,id);
++});
++
++test('service shutdown reaps a disconnected worker and waits for private socket directory removal', async () => {
++  const id=makeSession(), origin=chat(id,'shell');
++  const tty=shell(id,origin.client);
++  await until(()=>tty.output().includes('fixture TUI ready'),'PTY');
++  tty.sendFrame({type:'input',data:'hold\r'});
++  await until(()=>currentRound(id)?.questions[0]?.id.startsWith('startup-') ||
++    origin.state().phase==='running' && db.prepare('SELECT pid FROM ig_session_rounds WHERE session=?').get(id)?.pid,'running process');
++  const {pid}=db.prepare('SELECT pid FROM ig_session_rounds WHERE session=?').get(id);
++  tty.close(); origin.ws.close();
++  process.kill(pid,0);
++  assert.ok(isSessionRunning(id));
++  await shutdownRoundTerminals();
++  assert.throws(()=>process.kill(pid,0),e=>e.code==='ESRCH');
++  assert.deepEqual(fs.readdirSync(ipc).filter(name=>name.startsWith('ig-tty-')),[]);
++  await until(()=>!isSessionRunning(id),'interrupted worker transcript published');
++});
+diff --git a/server/shared/types.ts b/server/shared/types.ts
+index 45092ec..639bf93 100644
+--- a/server/shared/types.ts
++++ b/server/shared/types.ts
+@@ -225,6 +225,7 @@ export type NormalizedMessage = {
+    * the live events they missed across websocket reconnects.
+    */
+   seq?: number;
++  roundId?: string;
+   role?: 'user' | 'assistant';
+   content?: string;
+   /**
+diff --git a/server/modules/database/migrations.ts b/server/modules/database/migrations.ts
+index 4d23469..fe3fe98 100644
+--- a/server/modules/database/migrations.ts
++++ b/server/modules/database/migrations.ts
+@@ -454,6 +454,28 @@ export const runMigrations = (db: Database) => {
+     addProviderSessionIdMapping(db);
+     ensureProjectsForSessionPaths(db);
+ 
++    // A terminal may attach to a reservation without creating a list entry.
++    // The round journal also bootstraps this table on older standalone stores.
++    db.exec(`CREATE TABLE IF NOT EXISTS ig_session_rounds (
++      revision INTEGER PRIMARY KEY AUTOINCREMENT,
++      session TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
++      token TEXT NOT NULL, actor TEXT NOT NULL, request TEXT NOT NULL,
++      pid INTEGER, outcome TEXT, UNIQUE(session, actor, request)
++    );
++    CREATE TABLE IF NOT EXISTS ig_shell_drafts (
++      request_key TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
++      project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
++      published_session TEXT UNIQUE REFERENCES sessions(session_id) ON DELETE CASCADE
++    );
++    CREATE TRIGGER IF NOT EXISTS ig_publish_shell_draft BEFORE INSERT ON ig_session_rounds
++    WHEN EXISTS (SELECT 1 FROM ig_shell_drafts WHERE session_id=NEW.session AND published_session IS NULL)
++    BEGIN
++      INSERT INTO sessions(session_id,provider,project_path)
++      SELECT d.session_id, 'claude', p.project_path FROM ig_shell_drafts d
++      JOIN projects p ON d.project_id=p.project_id WHERE d.session_id=NEW.session AND p.isArchived=0;
++      UPDATE ig_shell_drafts SET published_session=NEW.session WHERE session_id=NEW.session;
++    END;`);
++
+     db.exec('CREATE INDEX IF NOT EXISTS idx_session_ids_lookup ON sessions(session_id)');
+     db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_provider_session_id ON sessions(provider_session_id)');
+     db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_project_path ON sessions(project_path)');
+diff --git a/server/modules/database/tests/shell-draft.test.ts b/server/modules/database/tests/shell-draft.test.ts
+new file mode 100644
+index 0000000..bddf192
+--- /dev/null
++++ b/server/modules/database/tests/shell-draft.test.ts
+@@ -0,0 +1,64 @@
++import assert from 'node:assert/strict';
++import { randomUUID } from 'node:crypto';
++import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++import test from 'node:test';
++import { closeConnection, getConnection } from '../connection.js';
++import { initializeDatabase } from '../init-db.js';
++import { projectsDb } from '../repositories/projects.db.js';
++import { sessionsDb } from '../repositories/sessions.db.js';
++import { ClaudeSessionSynchronizer } from '../../providers/list/claude/claude-session-synchronizer.provider.js';
++
++test('reserve, reconnect and preview are invisible until an accepted turn commits', async () => {
++  const home = await mkdtemp(path.join(os.tmpdir(), 'ig-draft-test-'));
++  const project = path.join(home, 'project');
++  const config = path.join(home, '.claude-igemini');
++  const original = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, DATABASE_PATH: process.env.DATABASE_PATH, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
++  Object.assign(process.env, { HOME: home, USERPROFILE: home, DATABASE_PATH: path.join(home, 'synthetic.sqlite'), CLAUDE_CONFIG_DIR: config });
++  closeConnection();
++  try {
++    await initializeDatabase();
++    await mkdir(project);
++    projectsDb.createProjectPath(project);
++    const key = randomUUID();
++    const id = sessionsDb.reserveAppSession(key, project);
++    assert.equal(sessionsDb.getSessionById(id)?.draft_native_id, id);
++    closeConnection();
++    await initializeDatabase();
++    assert.equal(sessionsDb.reserveAppSession(key, project), id);
++    const files = path.join(config, 'projects', 'fixture');
++    await mkdir(files, { recursive: true });
++    const file = path.join(files, id + '.jsonl');
++    await writeFile(file, JSON.stringify({sessionId:id, cwd:project, type:'system', content:'fixture menu'}) + '\n');
++    const watcher = new ClaudeSessionSynchronizer();
++    assert.equal(await watcher.synchronizeFile(file), null);
++    assert.equal(await watcher.synchronize(), 0);
++    assert.equal(sessionsDb.getAllSessions().length, 0);
++    assert.equal(sessionsDb.countSessionsByProjectPath(project), 0);
++    assert.deepEqual(sessionsDb.getSessionsByProjectPathPage(project, 10, 0), []);
++    const db = getConnection();
++    const insert = db.prepare('INSERT INTO ig_session_rounds(session,token,actor,request) VALUES (?, ?, ?, ?)');
++    const accept = () => insert.run(id, randomUUID(), 'test-operator', 'test-request');
++    assert.throws(db.transaction(() => { accept(); throw Error('fixture failure'); }), /fixture failure/);
++    assert.equal(sessionsDb.getAllSessions().length, 0);
++    assert.equal(sessionsDb.getSessionById(id)?.draft_native_id, id);
++    accept();
++    assert.equal(sessionsDb.getUnpublishedDraft(id), null);
++    assert.equal(sessionsDb.reserveAppSession(key, project), id);
++    await writeFile(file, JSON.stringify({sessionId:id, cwd:project, type:'user', message:{role:'user',content:'fixture prompt'}})+'\n');
++    assert.equal(await watcher.synchronizeFile(file), id);
++    assert.deepEqual(sessionsDb.getAllSessions().map(row=>row.session_id), [id]);
++    assert.equal(sessionsDb.countSessionsByProjectPath(project), 1);
++    db.prepare('DELETE FROM sessions WHERE session_id = ?').run(id);
++    assert.equal(sessionsDb.getSessionById(id), null);
++    assert.equal(db.prepare('SELECT 1 FROM ig_shell_drafts WHERE session_id=?').get(id), undefined);
++  } finally {
++    closeConnection();
++    for (const [name, value] of Object.entries(original)) {
++      if (value === undefined) delete process.env[name];
++      else process.env[name] = value;
++    }
++    await rm(home, {recursive:true, force:true});
++  }
++});
+diff --git a/server/modules/providers/provider.routes.ts b/server/modules/providers/provider.routes.ts
+index 2352f3a..7581cee 100644
+--- a/server/modules/providers/provider.routes.ts
++++ b/server/modules/providers/provider.routes.ts
+@@ -535,7 +535,7 @@ router.post(
+     const body = (req.body ?? {}) as Record<string, unknown>;
+     const provider = parseProvider(body.provider);
+     const projectPath = typeof body.projectPath === 'string' ? body.projectPath : '';
+-    const result = sessionsService.createAppSession(provider, projectPath);
++    const result = sessionsService.createAppSession(provider, projectPath, body.draftKey);
+     res.status(201).json(createApiSuccessResponse(result));
+   }),
+ );
+diff --git a/server/modules/websocket/services/round-resume-windows.js b/server/modules/websocket/services/round-resume-windows.js
+new file mode 100644
+index 0000000..5012c3b
+--- /dev/null
++++ b/server/modules/websocket/services/round-resume-windows.js
+@@ -0,0 +1,16 @@
++// ConPTY owns stdout/stderr. Supply the initial, already admitted submission
++// through a private stdin handle without Windows command-line interpolation.
++import fs from 'node:fs';
++import net from 'node:net';
++import {spawn} from 'node:child_process';
++const {IG_ROUND_EXECUTABLE:exe,IG_ROUND_ARGUMENTS:args,IG_ROUND_INPUT:input,...env}=process.env;
++const fd=fs.openSync(input,'r');
++const child=spawn(exe,JSON.parse(args),{env,stdio:[fd,'inherit','inherit'],windowsHide:true});
++fs.closeSync(fd);
++const owner=net.connect(env.IG_ROUND_PIPE);
++owner.on('error',()=>owner.destroy());
++owner.once('close',()=>{ if (child.exitCode === null) child.kill(); });
++owner.write(JSON.stringify({role:'native-child',key:env.IG_ROUND_HOOK,pid:child.pid})+'\n');
++for (const signal of ['SIGINT','SIGTERM']) process.on(signal,()=>child.kill(signal));
++child.once('error',()=>process.exit(1));
++child.once('exit',code=>process.exit(code ?? 1));
+diff --git a/server/modules/websocket/services/round-terminal-hook.js b/server/modules/websocket/services/round-terminal-hook.js
+new file mode 100644
+index 0000000..fc21b98
+--- /dev/null
++++ b/server/modules/websocket/services/round-terminal-hook.js
+@@ -0,0 +1,23 @@
++// Native Claude supplies the event on stdin. This helper never receives
++// terminal input. Failure to reach the coordinator blocks a submission.
++import net from 'node:net';
++import readline from 'node:readline';
++
++let body = '';
++for await (const chunk of process.stdin) body += chunk;
++const event = JSON.parse(body);
++let response;
++try {
++  const socket = net.connect(process.env.IG_ROUND_PIPE);
++  const lines = readline.createInterface({input:socket});
++  try {
++    socket.write(JSON.stringify({key:process.env.IG_ROUND_HOOK,event})+'\n');
++    for await (const line of lines) { response = JSON.parse(line); break; }
++  } finally { socket.destroy(); }
++} catch { /* Return a native blocking response below. */ }
++if (!response) {
++  if (event.hook_event_name === 'UserPromptSubmit') {
++    response = {decision:'block',reason:'iGemini session coordinator unavailable'};
++  } else { process.exitCode = 2; }
++}
++if (response) process.stdout.write(JSON.stringify(response));
+diff --git a/server/modules/websocket/services/shell-environment.ts b/server/modules/websocket/services/shell-environment.ts
+new file mode 100644
+index 0000000..d333d0c
+--- /dev/null
++++ b/server/modules/websocket/services/shell-environment.ts
+@@ -0,0 +1,63 @@
++import os from 'node:os';
++import path from 'node:path';
++
++function readEnvValue(env: NodeJS.ProcessEnv, key: string): string | undefined {
++  const resolvedKey = Object.keys(env).find((envKey) => envKey.toLowerCase() === key.toLowerCase());
++  return resolvedKey ? env[resolvedKey] : undefined;
++}
++
++function getPathEnvKey(env: NodeJS.ProcessEnv): string {
++  return Object.keys(env).find((key) => key.toLowerCase() === 'path') || 'PATH';
++}
++
++function prioritizeUserNpmGlobalBin(env: NodeJS.ProcessEnv): { key: string; value: string | undefined } {
++  const pathKey = getPathEnvKey(env);
++  const currentPath = env[pathKey];
++  if (!currentPath) {
++    return { key: pathKey, value: currentPath };
++  }
++
++  const delimiter = path.delimiter;
++  const pathEntries = currentPath.split(delimiter).filter(Boolean);
++  const npmPrefix = readEnvValue(env, 'npm_config_prefix');
++  const appData = readEnvValue(env, 'APPDATA');
++  const candidates = [
++    npmPrefix || '',
++    npmPrefix ? path.join(npmPrefix, 'bin') : '',
++    appData ? path.join(appData, 'npm') : '',
++    path.join(os.homedir(), 'AppData', 'Roaming', 'npm'),
++    path.join(os.homedir(), '.npm-global', 'bin'),
++  ].filter(Boolean);
++
++  const normalizedPathEntries = pathEntries.map((entry) => os.platform() === 'win32' ? entry.toLowerCase() : entry);
++  const preferredEntries = candidates.filter((candidate, index) => {
++    const normalizedCandidate = os.platform() === 'win32' ? candidate.toLowerCase() : candidate;
++    return (
++      candidates.indexOf(candidate) === index &&
++      normalizedPathEntries.includes(normalizedCandidate)
++    );
++  });
++
++  if (preferredEntries.length === 0) {
++    return { key: pathKey, value: currentPath };
++  }
++
++  const normalizedPreferredEntries = preferredEntries.map((entry) =>
++    os.platform() === 'win32' ? entry.toLowerCase() : entry
++  );
++
++  const value = [
++    ...preferredEntries,
++    ...pathEntries.filter((entry) => {
++      const normalizedEntry = os.platform() === 'win32' ? entry.toLowerCase() : entry;
++      return !normalizedPreferredEntries.includes(normalizedEntry);
++    }),
++  ].join(delimiter);
++
++  return { key: pathKey, value };
++}
++
++export function shellEnvironment(): NodeJS.ProcessEnv {
++  const prioritized = prioritizeUserNpmGlobalBin(process.env);
++  return {...process.env,[prioritized.key]:prioritized.value,TERM:'xterm-256color',COLORTERM:'truecolor',FORCE_COLOR:'3'};
++}
+diff --git a/server/modules/websocket/tests/round-native.test.js b/server/modules/websocket/tests/round-native.test.js
+new file mode 100644
+index 0000000..3c07103
+--- /dev/null
++++ b/server/modules/websocket/tests/round-native.test.js
+@@ -0,0 +1,146 @@
++// Set IG_TEST_ROUND_CLAUDE to the release's 2.1.220 executable. The model,
++// app database, project, Claude home and every transcript are fixtures.
++import assert from 'node:assert/strict';
++import {execFileSync} from 'node:child_process';
++import {randomUUID} from 'node:crypto';
++import {EventEmitter} from 'node:events';
++import fs from 'node:fs';
++import http from 'node:http';
++import os from 'node:os';
++import path from 'node:path';
++import {test} from 'node:test';
++import {setTimeout as delay} from 'node:timers/promises';
++
++const cli = process.env.IGEMINI_TEST_CLAUDE_CLI || process.env.IG_TEST_ROUND_CLAUDE;
++class Terminal extends EventEmitter {
++  readyState = 1;
++  frames = [];
++  send(text) { this.frames.push(JSON.parse(text)); }
++  output() { return this.frames.filter(f=>f.type==='output').map(f=>f.data).join(''); }
++  close() { if (this.readyState === 1) { this.readyState = 3; this.emit('close'); } }
++}
++async function until(fn,label) {
++  for (let i=0;i<400;i++) { if (fn()) return; await delay(50); }
++  throw Error('Timeout: '+label);
++}
++test('pinned interactive CLI preserves its native editor across a competing commit and resumes the actual assistant history', {skip:!cli,timeout:90000},async t => {
++  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ig-native-')));
++  const config = path.join(home,'.claude-igemini'), cwd = path.join(home,'project');
++  fs.mkdirSync(config); fs.mkdirSync(cwd);
++  for (const name of Object.keys(process.env)) {
++    if (/^(ANTHROPIC_|CLAUDE_|IGEMINI_|AWS_|CLOUD_ML_)/.test(name)) delete process.env[name];
++  }
++  Object.assign(process.env,{HOME:home,USERPROFILE:home,CLAUDE_CONFIG_DIR:config,CLAUDE_CLI_PATH:cli,
++    XDG_CONFIG_HOME:home,CODEX_HOME:path.join(home,'.codex'),DATABASE_PATH:path.join(home,'test.db'),
++    ANTHROPIC_AUTH_TOKEN:'fixture',ANTHROPIC_MODEL:'sonnet',CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1',
++    DISABLE_TELEMETRY:'1',DISABLE_AUTOUPDATER:'1',DISABLE_ERROR_REPORTING:'1',DISABLE_INSTALLATION_CHECKS:'1'});
++  fs.writeFileSync(path.join(config,'.claude.json'),JSON.stringify({hasCompletedOnboarding:true,theme:'dark',
++    lastOnboardingVersion:'2.1.220',bypassPermissionsModeAccepted:true,projects:{[cwd]:{hasTrustDialogAccepted:true}}}));
++  assert.match(execFileSync(cli,['--version'],{cwd,encoding:'utf8'}),/^2\.1\.220/);
++  const prompt = '- NATIVE-TEST-'+randomUUID()+'\nSecond line of a pasted draft';
++  const marker = 'COMMITTED-'+randomUUID();
++  const calls = [];
++  const model = http.createServer(async (req,res) => {
++    let body=''; for await (const chunk of req) body+=chunk;
++    if (!req.url.startsWith('/v1/messages')) { res.writeHead(404).end(); return; }
++    const data = JSON.parse(body);
++    calls.push(data.messages);
++    const lastUser = data.messages.findLast(m=>m.role==='user');
++    const answer = JSON.stringify(lastUser?.content).includes('PEER-QUESTION') ? marker : 'Fixture reply';
++    const message = {id:'msg_'+randomUUID(),type:'message',role:'assistant',model:data.model,
++      content:[{type:'text',text:answer}],stop_reason:'end_turn',stop_sequence:null,usage:{input_tokens:20,output_tokens:3}};
++    if (!data.stream) { res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(message)); return; }
++    res.writeHead(200,{'content-type':'text/event-stream'});
++    const emit=(type,fields)=>res.write('event: '+type+'\ndata: '+JSON.stringify({type,...fields})+'\n\n');
++    emit('message_start',{message:{...message,content:[],stop_reason:null}});
++    emit('content_block_start',{index:0,content_block:{type:'text',text:''}});
++    emit('content_block_delta',{index:0,delta:{type:'text_delta',text:answer}});
++    emit('content_block_stop',{index:0}); emit('message_delta',{delta:{stop_reason:'end_turn',stop_sequence:null},usage:message.usage});
++    emit('message_stop',{}); res.end();
++  });
++  t.after(()=>{ model.closeAllConnections(); model.close(); fs.rmSync(home,{recursive:true,force:true}); });
++  await new Promise((resolve,reject)=>model.once('error',reject).listen(0,'127.0.0.1',resolve));
++  process.env.ANTHROPIC_BASE_URL='http://127.0.0.1:'+model.address().port;
++  const {initializeDatabase,sessionsDb,projectsDb,getConnection} = await import('../../database/index.js');
++  const {initializeSessionCopies} = await import('../../session-copies/index.js');
++  const {attachConsole,shutdownRoundTerminals} = await import('../services/round-shell.js');
++  const {currentRound,isSessionRunning,observe} = await import('../services/session-rounds.js');
++  const {runnable,bindNative,syncTranscript} = await import('../services/round-transcript.js');
++  const {handleChatConnection} = await import('../services/chat-websocket.service.js');
++  const {queryClaudeSDK,resolveToolApproval,getPendingApprovalsForSession} = await import('../../../claude-sdk.js');
++  await initializeDatabase();
++  getConnection().prepare("INSERT INTO users(username,password_hash) VALUES ('fixture','fixture')").run();
++  initializeSessionCopies();
++  try {
++    for (const seeded of [false,true]) {
++      projectsDb.createProjectPath(cwd);
++      const id=seeded ? randomUUID() : sessionsDb.reserveAppSession(randomUUID(),cwd);
++      const client=randomUUID(), chat=randomUUID(), owner=1;
++      if (seeded) sessionsDb.createAppSession(id,'claude',cwd);
++      else {
++        assert.equal(runnable(id).nativeId,id);
++        assert.equal(runnable(id).resume,false);
++      }
++      const row=(scope,role,text,uuid,parentUuid)=>JSON.stringify({type:role,uuid,parentUuid,cwd,sessionId:scope.nativeId,
++        version:'2.1.220',timestamp:new Date().toISOString(),isSidechain:false,userType:'external',
++        message:{role,content:role==='user'?text:[{type:'text',text}],stop_reason:role==='assistant'?'end_turn':null}});
++      const fileFor=scope=>path.join(config,'projects',cwd.replace(/[^a-z0-9-]/gi,'-'),scope.nativeId+'.jsonl');
++      let seedParent=null;
++      if (seeded) {
++        const initial=runnable(id), question=randomUUID();
++        bindNative(initial);
++        const file=fileFor(initial); seedParent=randomUUID();
++        fs.mkdirSync(path.dirname(file),{recursive:true});
++        fs.writeFileSync(file,[row(initial,'user','seed question',question,null),row(initial,'assistant','seed answer',seedParent,question)].join('\n')+'\n');
++        await syncTranscript(initial);
++      }
++      calls.length=0;
++      const ws=new Terminal(), chatSocket=new Terminal();
++      handleChatConnection(chatSocket,{user:{id:owner}},{spawnFns:{claude:queryClaudeSDK},abortFns:{},
++        resolveToolApproval,getPendingApprovalsForSession});
++      const chatRequest=(type,fields={})=>chatSocket.emit('message',Buffer.from(JSON.stringify({type,sessionId:id,clientId:chat,requestId:randomUUID(),...fields})));
++      chatRequest('round.observe',{side:'chat'});
++      const states=[];
++      const detach=observe(id,owner,chat,s=>states.push(s));
++      try {
++        const input=await attachConsole(ws,owner,{sessionId:id,clientId:client,cols:100,rows:32});
++        const type=data=>input({type:'input',data});
++        await until(()=>/v2\.1\.220/.test(ws.output()),'native welcome');
++        await delay(400);
++        if (/Yes, I trust this folder/.test(ws.output())) { type('\r'); await delay(600); }
++        assert.equal(isSessionRunning(id),false);
++        if (!seeded) assert.equal(getConnection().prepare('SELECT 1 FROM sessions WHERE session_id=?').get(id),undefined);
++        type('\x1b[200~'+prompt+'\x1b[201~');
++        await delay(250);
++        chatRequest('chat.send',{content:'PEER-QUESTION',options:{model:'sonnet',permissionMode:'bypassPermissions'}});
++        await until(()=>states.at(-1)?.revision>0,'real SDK chat committed');
++        assert.equal(states.at(-1).outcome,'completed',JSON.stringify(chatSocket.frames.filter(f=>f.kind==='error')));
++        const file=sessionsDb.getSessionById(id).jsonl_path;
++        assert.equal(states.at(-1).committedSide,'chat');
++        assert(!calls.some(messages=>JSON.stringify(messages).includes('NATIVE-TEST-')), 'unsent draft reached the model');
++        type('\r');
++        await until(()=>states.some(s=>s.side==='shell'),'native submit hook admitted');
++        await until(()=>!currentRound(id),'published shell turn');
++        const sent=calls.filter(messages=>messages.some(m=>m.role==='user' && (m.content===prompt || Array.isArray(m.content) && m.content.some(b=>b.text===prompt))));
++        assert.equal(sent.length,1,'submitted exactly once');
++        assert(sent[0].some(m=>m.role==='assistant' && JSON.stringify(m.content).includes(marker)), 'peer assistant role absent in resumed model context');
++        const records=()=>fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line));
++        assert.equal(records().filter(r=>r.type==='user' && JSON.stringify(r.message?.content).includes('NATIVE-TEST-')).length,1);
++        assert.equal(states.at(-1).outcome,'completed');
++        const second='SECOND-'+randomUUID();
++        const before=ws.frames.filter(f=>f.type==='output' && f.data==='\x1bc').length;
++        type(second); await delay(150); type('\r');
++        await until(()=>calls.some(messages=>JSON.stringify(messages).includes(second)),'second native turn');
++        await until(()=>!currentRound(id),'second commit');
++        assert.equal(ws.frames.filter(f=>f.type==='output' && f.data==='\x1bc').length,before,'ordinary consecutive turns share the PTY');
++        type('/exit'); await delay(200); type('\r');
++        await until(()=>ws.frames.some(f=>f.mode==='manual'),'native exit to shell');
++        type('echo manual-fixture-only\r');
++        await until(()=>ws.output().includes('manual-fixture-only'),'manual shell');
++        assert(!fs.readFileSync(file,'utf8').includes('manual-fixture-only'));
++      } catch (e) {
++        throw Error(e.message+'\nTerminal tail: '+ws.output().slice(-2400)+'\nLast state: '+JSON.stringify(states.at(-1)),{cause:e});
++      } finally { ws.close(); chatSocket.close(); detach(); }
++    }
++  } finally { await shutdownRoundTerminals(); }
++});

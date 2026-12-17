@@ -1,0 +1,66 @@
+"""Apply the session library to a pinned CloudCLI tree after the common patches."""
+import argparse
+import pathlib
+import subprocess
+
+
+PATCHES = (
+    "05-protection.patch",
+    "10-source.patch",
+    "20-store.patch",
+    "30-rounds.patch",
+    "40-import-ui.patch",
+    "45-round-ui.patch",
+    "50-workspace-ui.patch",
+    "55-chat-composer.patch",
+    "60-draft-recovery.patch",
+    "65-shell-history-wheel.patch",
+    "70-native-shell-escape.patch",
+    "75-shell-background-wake.patch",
+    "80-sidebar-removal.patch",
+    "85-native-shell-input.patch",
+    "90-early-escape-receipt.patch",
+    "95-terminal-replay-io.patch",
+    "96-session-mapping.patch",
+    "97-restart-recovery.patch",
+    "98-claude-input-pipe.patch",
+    "99-shell-hook-pipe.patch",
+)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source_tree", type=pathlib.Path)
+    parser.add_argument("--docker", type=pathlib.Path, metavar="NATIVE_PATCH")
+    args = parser.parse_args()
+    patch_dir = pathlib.Path(__file__).resolve().parent / "session-patches"
+    files = [patch_dir / name for name in PATCHES]
+    for patch in files:
+        if not patch.is_file() or not patch.stat().st_size:
+            parser.error(f"Missing session patch: {patch.name}")
+    # Later layers can refine a file introduced or edited by an earlier one.
+    # Feed Git one ordered stream so its dry run sees the same intermediate
+    # file contents as the actual application. Neither pass changes the index.
+    series = b"".join(patch.read_bytes() for patch in files)
+    command = ["git", "apply", "--binary", "--whitespace=nowarn"]
+    if args.docker:
+        if not args.docker.is_file() or not args.docker.stat().st_size:
+            parser.error("Missing Docker native session patch")
+        series += args.docker.read_bytes()
+        command.extend(["--exclude=src/components/session-copies/*", "--exclude=tests/session-copies-ui/*"])
+        for module in ("source.ts", "store.js", "router.js", "files.js", "history.js",
+                       "readable-history.js", "tests/source.test.ts", "tests/store.test.js"):
+            command.append("--exclude=server/modules/session-copies/" + module)
+    for options in (["--check"], []):
+        subprocess.run(command + options + ["-"], input=series, cwd=args.source_tree, check=True)
+    if args.docker:
+        library = args.source_tree / "server/modules/session-copies"
+        allowed = {"idle.ts", "ownership.ts", "index.js", "tests/protection.test.ts"}
+        if {file.relative_to(library).as_posix() for file in library.rglob("*") if file.is_file()} != allowed:
+            parser.error("Unexpected Docker session library contents")
+        if "CopyStore" in (library / "index.js").read_text(encoding="utf-8"):
+            parser.error("Docker must not initialize personal session storage")
+
+
+if __name__ == "__main__":
+    main()

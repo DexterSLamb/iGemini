@@ -49,6 +49,9 @@ if (-not (Test-Path $identityPrompt) -or (Get-Item $identityPrompt).Length -le 0
 $env:IGEMINI_SYSTEM_PROMPT_FILE     = $identityPrompt
 $env:CLAUDE_CODE_SUBAGENT_MODEL     = 'deepseek-v4-flash'
 $env:CLAUDE_CODE_EFFORT_LEVEL       = 'max'
+if (-not $env:CLAUDE_CODE_AUTO_COMPACT_WINDOW) {
+    $env:CLAUDE_CODE_AUTO_COMPACT_WINDOW = '786432'
+}
 $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
 $env:DISABLE_GROWTHBOOK             = '1'
 $env:DISABLE_TELEMETRY              = '1'

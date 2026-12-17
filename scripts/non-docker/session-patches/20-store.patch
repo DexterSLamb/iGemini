@@ -1,0 +1,1715 @@
+diff --git a/server/index.js b/server/index.js
+index cd6777d..ec7683e 100755
+--- a/server/index.js
++++ b/server/index.js
+@@ -51,6 +51,8 @@ import commandsRoutes from './routes/commands.js';
+ import settingsRoutes from './routes/settings.js';
+ import agentRoutes from './routes/agent.js';
+ import projectModuleRoutes from './modules/projects/projects.routes.js';
++import sessionCopyRoutes from './modules/session-copies/router.js';
++import { initializeSessionCopies } from './modules/session-copies/index.js';
+ import notificationRoutes from './modules/notifications/notifications.routes.js';
+ import userRoutes from './routes/user.js';
+ import pluginsRoutes from './routes/plugins.js';
+@@ -173,6 +175,7 @@ app.use('/api/auth', authRoutes);
+ 
+ // Projects API Routes (protected)
+ app.use('/api/projects', authenticateToken, projectModuleRoutes);
++app.use('/api/session-copies', authenticateToken, sessionCopyRoutes);
+ 
+ // Chat image asset upload/serving (global ~/.cloudcli/assets store, protected)
+ app.use('/api/assets', authenticateToken, assetsRoutes);
+@@ -1502,6 +1505,7 @@ async function startServer() {
+     try {
+         // Initialize authentication database
+         await initializeDatabase();
++        initializeSessionCopies();
+ 
+         // Configure Web Push (VAPID keys)
+         configureWebPush();
+diff --git a/server/modules/session-copies/files.js b/server/modules/session-copies/files.js
+new file mode 100644
+index 0000000..f048368
+--- /dev/null
++++ b/server/modules/session-copies/files.js
+@@ -0,0 +1,146 @@
++import fs from 'node:fs';
++import path from 'node:path';
++import {randomUUID} from 'node:crypto';
++import {CopyError, digest} from './history.js';
++
++const fail = () => { throw new CopyError('UNSAFE_STORAGE', 'The private session library changed or is unavailable.', 503); };
++const uuid = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
++export const within = (root, file) => {
++  const rel = path.relative(root, file);
++  return !rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel);
++};
++
++// Only privateConfigRoot() may grant a root. Walk existing components via
++// lstat, and create missing directories one component at a time.
++export function privateFile(root, file, create = false) {
++  if (!root || !fs.lstatSync(root).isDirectory() || !path.isAbsolute(file) || !within(root, file) || path.normalize(file) !== file) fail();
++  const parts = path.relative(root, file).split(path.sep);
++  if (!['projects', 'session-copies'].includes(parts[0]) || parts.length < 2) fail();
++  let dir = root;
++  for (const part of parts.slice(0,-1)) {
++    dir = path.join(dir, part);
++    if (create && !fs.existsSync(dir)) fs.mkdirSync(dir, {mode: 0o700});
++    if (!fs.lstatSync(dir).isDirectory()) fail();
++  }
++  const stat = fs.lstatSync(file, {throwIfNoEntry: false});
++  if (stat && !stat.isFile()) fail();
++  return file;
++}
++
++// Pinned Claude SDK's project key. Hash the original UTF-16 code units,
++// including separators, before shortening the encoded directory component.
++function projectKey(cwd) {
++  const encoded = cwd.replace(/[^a-zA-Z0-9]/g, '-');
++  if (encoded.length <= 200) return encoded;
++  let hash = 0;
++  for (let i = 0; i < cwd.length; i++) hash = (Math.imul(hash, 31) + cwd.charCodeAt(i)) | 0;
++  return encoded.slice(0,200) + '-' + Math.abs(hash).toString(36);
++}
++
++export function copyPaths(root, nativeId, cwd) {
++  if (!root || !uuid.test(nativeId)) fail();
++  const dir = path.join(root, 'session-copies', nativeId);
++  return {
++    index: path.join(dir, 'history.json'),
++    history: path.join(dir, 'manifest.json'),
++    text: path.join(dir, 'transcript.txt'),
++    native: path.join(root, 'projects', projectKey(cwd), nativeId + '.jsonl'),
++    blob(hash) {
++      if (!/^[0-9a-f]{64}$/.test(hash)) fail();
++      return path.join(dir, hash);
++    },
++  };
++}
++
++function syncParents(files) {
++  if (process.platform === 'win32') return; // Node cannot open directory handles on Windows.
++  for (const dir of new Set(files.map(f => path.dirname(f.target)))) {
++    const fd = fs.openSync(dir, 'r');
++    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
++  }
++}
++
++function statId(file) {
++  const st = fs.lstatSync(file, {bigint:true, throwIfNoEntry:false});
++  if (!st) return null;
++  if (!st.isFile()) fail();
++  return st.dev + '/' + st.ino;
++}
++
++// A crash between replacing a JSONL/manifest and the SQLite commit must
++// restore the previous *inode*, including its ownership-ledger identity.
++// Only generated siblings in the private tree ever appear in this journal.
++export class FilePublication {
++  constructor(db, root) { this.db = db; this.root = root; this.files = []; this.id = randomUUID(); }
++  remember(file) {
++    this.files.push(file);
++    this.db.prepare(`INSERT INTO ig_copy_undo VALUES (?,?,0) ON CONFLICT(id)
++      DO UPDATE SET files=excluded.files`).run(this.id,JSON.stringify(this.files));
++  }
++  stage(target, bytes, replace = false) {
++    privateFile(this.root, target, true);
++    const old = statId(target);
++    if (old && !replace) fail();
++    const stem = path.join(path.dirname(target), '.ig-' + randomUUID());
++    const staged = stem + '.stage', saved = stem + '.prior';
++    const fd = fs.openSync(staged, 'wx', 0o600);
++    try {
++      // Persist the inode identity before putting conversation bytes in the
++      // staging file. An exit before publication leaves only journaled bytes.
++      this.remember({target, staged, saved, old, next: statId(staged)});
++      if (old) fs.linkSync(target, saved);
++      fs.writeFileSync(fd, bytes);
++      fs.fsyncSync(fd);
++    } finally { fs.closeSync(fd); }
++    if (digest(fs.readFileSync(staged)) !== digest(bytes)) fail();
++  }
++  retire(target) {
++    privateFile(this.root,target);
++    const old = statId(target);
++    if (!old) fail();
++    const stem = path.join(path.dirname(target), '.ig-' + randomUUID());
++    const saved = stem + '.prior', staged = stem + '.stage';
++    this.remember({target, staged, saved, old, next: null});
++    fs.linkSync(target,saved);
++  }
++  commit(fn) {
++    const db = this.db;
++    syncParents(this.files);
++    try {
++      db.transaction(() => {
++        for (const f of this.files) {
++          if (statId(privateFile(this.root, f.target)) !== f.old) fail();
++          if (f.next) fs.renameSync(f.staged, f.target);
++          else fs.unlinkSync(f.target);
++        }
++        syncParents(this.files);
++        fn();
++        db.prepare('UPDATE ig_copy_undo SET committed=1 WHERE id=?').run(this.id);
++      })();
++    } finally { recoverPublications(db, this.root, this.id); }
++  }
++  discard() {
++    recoverPublications(this.db, this.root, this.id);
++  }
++}
++
++export function recoverPublications(db, root, onlyId) {
++  const rows = onlyId ? db.prepare('SELECT * FROM ig_copy_undo WHERE id=?').all(onlyId) :
++    db.prepare('SELECT * FROM ig_copy_undo').all();
++  for (const row of rows) {
++    for (const f of JSON.parse(row.files).reverse()) {
++      for (const file of [f.target, f.staged, f.saved]) privateFile(root, file);
++      const current = statId(f.target);
++      if (!row.committed && current === f.next) {
++        if (f.old) {
++          if (statId(f.saved) !== f.old) fail();
++          fs.renameSync(f.saved, f.target);
++        } else fs.unlinkSync(f.target);
++      }
++      if (f.next && statId(f.staged) === f.next) fs.unlinkSync(f.staged);
++      if (f.old && statId(f.saved) === f.old) fs.unlinkSync(f.saved);
++    }
++    syncParents(JSON.parse(row.files));
++    db.prepare('DELETE FROM ig_copy_undo WHERE id=?').run(row.id);
++  }
++}
+diff --git a/server/modules/session-copies/history.js b/server/modules/session-copies/history.js
+new file mode 100644
+index 0000000..78285c7
+--- /dev/null
++++ b/server/modules/session-copies/history.js
+@@ -0,0 +1,199 @@
++import { createHash } from 'node:crypto';
++
++export class CopyError extends Error {
++  constructor(code, message, status = 409) {
++    super(message);
++    this.code = code;
++    this.status = status;
++  }
++}
++
++export const digest = value => createHash('sha256').update(value).digest('hex');
++function canonical(value) {
++  if (Array.isArray(value)) return value.map(canonical);
++  if (value && typeof value === 'object') {
++    return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
++  }
++  return value;
++}
++const stable = value => JSON.stringify(canonical(value));
++const equal = (a, b) => stable(a) === stable(b);
++function conflict() {
++  throw new CopyError('BACKUP_CONFLICT', '备份的内容或分支边界与现有副本冲突');
++}
++
++// Replace bytes with content digests; bind the download ID to the sending
++// event, including its complete child lineage. No source path is dereferenced.
++export function capture(source) {
++  const blobs = new Map();
++  function visit(node, chain) {
++    const turns = node.turns.map(turn => ({
++      ...turn,
++      messages: turn.messages.map(message => ({
++        ...message,
++        attachments: message.attachments.map((item, index) => {
++          const {dataBase64, ...meta} = item;
++          const asset = {...meta, sourceAttachmentId: item.id,
++            id: digest(stable([chain, turn.id, message.id, item.id, index]))};
++          if (typeof dataBase64 === 'string' && !item.missing) {
++            const bytes = Buffer.from(dataBase64, 'base64');
++            asset.hash = digest(bytes);
++            blobs.set(asset.hash, bytes);
++            asset.missing = false;
++          } else {
++            asset.missing = true;
++          }
++          return asset;
++        }),
++      })),
++    }));
++    return {...node, turns, children: node.children.map(c => visit(c, [...chain, c.sourceId]))};
++  }
++  return {history: visit(source, [source.sourceId]), blobs};
++}
++
++export function* nodes(history, parentChildId) {
++  yield {node: history, childId: parentChildId};
++  for (const child of history.children) {
++    const id = digest(stable([parentChildId || '', child.sourceId]));
++    for (const entry of nodes(child, id)) {
++      yield entry.childId === id ? {...entry, parentChildId} : entry;
++    }
++  }
++}
++
++export function sourceVersion(history) {
++  function content(node) {
++    return [node.sourceId, node.turns, node.children.map(content).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
++      node.missing || false];
++  }
++  return digest(stable([history.lineage || null, content(history)]));
++}
++
++function byId(items) {
++  const map = new Map(items.map((item, index) => [item.id, index]));
++  if (map.size !== items.length) conflict();
++  return map;
++}
++
++// Two observations of one linear branch may have gaps. Every overlapping
++// native ID must agree and appear in the same order. An unmatched run on
++// *both* sides of an anchor is ambiguous (edit or replacement).
++function overlay(current, backup, merge, canJoin) {
++  if (!current.length) return backup;
++  if (!backup.length) return current;
++  const positions = byId(backup);
++  byId(current);
++  const anchors = current.flatMap((item, a) => positions.has(item.id) ? [[a, positions.get(item.id)]] : []);
++  if (!anchors.length) {
++    if (canJoin?.(current.at(-1), backup[0])) return [...current, ...backup];
++    if (canJoin?.(backup.at(-1), current[0])) return [...backup, ...current];
++    conflict();
++  }
++  const result = [];
++  let i = 0, j = 0;
++  for (const [a, b] of [...anchors, [current.length, backup.length]]) {
++    if (a < i || b < j || (a > i && b > j)) conflict();
++    result.push(...current.slice(i, a), ...backup.slice(j, b));
++    if (a < current.length) result.push(merge(current[a], backup[b]));
++    i = a + 1;
++    j = b + 1;
++  }
++  return result;
++}
++
++function mergeMessage(a, b) {
++  const {attachments: first, parentId: p1, ...m1} = a;
++  const {attachments: second, parentId: p2, ...m2} = b;
++  if (!equal(m1, m2) || (p1 && p2 && p1 !== p2) || first.length !== second.length) conflict();
++  const attachments = first.map((x, i) => {
++    const y = second[i];
++    if (x.id !== y.id || x.name !== y.name || (x.hash && y.hash && x.hash !== y.hash)) conflict();
++    return x.hash ? x : y;
++  });
++  return {...a, ...(p1 || p2 ? {parentId: p1 || p2} : {}), attachments};
++}
++
++const linked = (a, b) => !!b.parentId && a.id === b.parentId;
++function mergeTurn(a, b) {
++  if (a.status !== b.status) conflict();
++  return {...a, messages: overlay(a.messages, b.messages, mergeMessage, linked)};
++}
++
++export function repairHistory(current, backup) {
++  if (current.provider !== backup.provider || current.sourceId !== backup.sourceId ||
++      !equal(current.lineage || null, backup.lineage || null)) conflict();
++  function mergeNode(a, b) {
++    const turns = overlay(a.turns, b.turns, mergeTurn, (x, y) =>
++      y.messages[0]?.parentId && [x.id, x.messages.at(-1)?.id].includes(y.messages[0].parentId));
++    const incoming = new Map(b.children.map(c => [c.sourceId, c]));
++    const children = a.children.map(c => {
++      const other = incoming.get(c.sourceId);
++      incoming.delete(c.sourceId);
++      return other ? mergeNode(c, other) : c;
++    });
++    children.push(...incoming.values());
++    // A complete prefix backup can prove a previously missing beginning;
++    // later verified turns remain in place. Otherwise retain the warning.
++    const completePrefix = !b.incomplete && b.turns.length &&
++      (b.turns[0].id === turns[0]?.id) && (!a.turns.length || b.turns.some(t => t.id === a.turns[0].id));
++    return {...a, turns, children, incomplete: Boolean(a.incomplete && !completePrefix),
++      ...(a.missing !== undefined ? {missing: a.missing && b.missing} : {})};
++  }
++  return mergeNode(current, backup);
++}
++
++export function nativeSeed(history, nativeId, cwd, textPath, blobPath, blobBytes) {
++  let parentUuid = null;
++  const lines = [];
++  const add = (key, role, content, timestamp, extra = {}) => {
++    const hex = digest(stable([nativeId, key])).slice(0, 32);
++    const uuid = [hex.slice(0, 8), hex.slice(8, 12), '4' + hex.slice(13, 16),
++      '8' + hex.slice(17, 20), hex.slice(20)].join('-');
++    const message = role === 'assistant' ? {
++      id: 'msg_' + hex, type: 'message', model: 'imported-history', role, content,
++      stop_reason: content.some(block => block.type === 'tool_use') ? 'tool_use' : 'end_turn', stop_sequence: null, usage: {input_tokens: 0, output_tokens: 0},
++    } : {role, content};
++    if (extra.usage) { message.usage = extra.usage; delete extra.usage; }
++    lines.push(JSON.stringify({parentUuid, isSidechain: false, userType: 'external', cwd, sessionId: nativeId,
++      type: role, uuid, timestamp: timestamp || '1970-01-01T00:00:00.000Z', message, ...extra}));
++    parentUuid = uuid;
++  };
++  add(['archive'], 'user', 'For exact imported quotations and child records, Grep this transcript and Read nearby lines: ' + textPath,
++    history.turns[0]?.messages[0]?.timestamp, {isMeta: true});
++  for (const turn of history.turns) {
++    for (const [index,m] of turn.messages.entries()) {
++      const following = turn.messages[index+1];
++      if (m.kind === 'tool_use' && m.toolCallId && m.toolName &&
++          following?.kind === 'tool_result' && following.toolCallId === m.toolCallId) {
++        let input;
++        try { input = JSON.parse(m.text); } catch { input = {command:m.text}; }
++        add([turn.id,m.id],'assistant',[{type:'tool_use',id:m.toolCallId,name:m.toolName,
++          input:input && typeof input === 'object' && !Array.isArray(input) ? input : {value:input}}],m.timestamp);
++        continue;
++      }
++      const previous = turn.messages[index-1];
++      if (m.kind === 'tool_result' && previous?.kind === 'tool_use' && previous.toolName &&
++          m.toolCallId && previous.toolCallId === m.toolCallId) {
++        add([turn.id,m.id],'user',[{type:'tool_result',tool_use_id:m.toolCallId,content:m.text}],m.timestamp);
++        continue;
++      }
++      // Unpaired and interleaved foreign tool calls stay inert. Their
++      // verbatim output remains readable without replaying a pending tool.
++      const role = m.role === 'user' ? 'user' : 'assistant';
++      const label = m.kind === 'text' ? '' : '[' + m.kind + ' ' + (m.toolName || m.toolCallId || '') + ']\n';
++      const content = [{type: 'text', text: label + m.text}];
++      for (const attachment of m.attachments) {
++        if (role === 'user' && !attachment.missing && /^image\/(png|jpeg|gif|webp)$/.test(attachment.mimeType)) {
++          const bytes = blobBytes(attachment.hash);
++          if (digest(bytes) !== attachment.hash) throw new CopyError('CORRUPT_ATTACHMENT','附件校验失败',503);
++          content.push({type:'image',source:{type:'base64',media_type:attachment.mimeType,data:bytes.toString('base64')}});
++        }
++        content.push({type: 'text', text: attachment.missing ? '附件缺失: ' + attachment.name :
++          '附件 ' + attachment.name + ': ' + blobPath(attachment.hash)});
++      }
++      add([turn.id, m.id], role, content, m.timestamp);
++    }
++  }
++  return Buffer.from(lines.join('\n') + '\n');
++}
+diff --git a/server/modules/session-copies/index.js b/server/modules/session-copies/index.js
+new file mode 100644
+index 0000000..ba399ad
+--- /dev/null
++++ b/server/modules/session-copies/index.js
+@@ -0,0 +1,34 @@
++import {getConnection} from '../database/connection.js';
++import {isSessionRunning} from '../websocket/services/session-rounds.js';
++import {isPrivateTranscript, privateConfigRoot, registerOwnedFile} from './ownership.js';
++import {readSource, scanSource} from './source.js';
++import {CopyStore} from './store.js';
++
++let instance;
++export function sessionCopies() {
++  if (!instance) throw new Error('Session copy storage is not initialized');
++  return instance;
++}
++
++export function initializeSessionCopies() {
++  const store = new CopyStore({db:getConnection(), root:privateConfigRoot(), readSource, scanSource,
++    isPrivateTranscript, registerOwnedFile, isSessionRunning});
++  store.initialize();
++  instance = store;
++  // Retire direct source paths before listen. Then copy one old row at a
++  // time, allowing ready/native sessions to be used while migration runs.
++  const resume = async delay => {
++    if (instance !== store || !store.db.open) return;
++    try { await store.migrate(); }
++    catch (e) { console.warn('[session-copies] Migration retry:',e.message); }
++    if (!store.db.open) return;
++    const completed = store.db.prepare('SELECT finished FROM ig_copy_policy').get()?.finished;
++    if (completed && !store.db.prepare("SELECT 1 FROM ig_copies WHERE state='ready' AND textHash IS NULL LIMIT 1").get()) return;
++    const next = Math.min(delay * 2, 15 * 60_000);
++    setTimeout(() => void resume(next),delay).unref();
++  };
++  setImmediate(() => void resume(30_000));
++}
++
++export function assertCopyRunnable(appId) { sessionCopies().runnable(appId); }
++export function readCopyTokenUsage(appId) { return sessionCopies().usage(appId); }
+diff --git a/server/modules/session-copies/readable-history.js b/server/modules/session-copies/readable-history.js
+new file mode 100644
+index 0000000..b51ccf5
+--- /dev/null
++++ b/server/modules/session-copies/readable-history.js
+@@ -0,0 +1,91 @@
++import {nodes} from './history.js';
++
++// Short byte-bounded physical lines also work with multibyte scripts and
++// tools that truncate individual matches. Mark soft wraps separately from
++// original line endings so the complete source text can be reconstructed.
++const MAX_BYTES = 240;
++function field(lines, name, value) {
++  if (value === undefined || value === null) return;
++  let prefix = name + ': ';
++  let text = '', bytes = Buffer.byteLength(prefix), split = 0;
++  const flush = next => {
++    lines.push(prefix + text);
++    prefix = next;
++    text = '';
++    bytes = Buffer.byteLength(next);
++    split = 0;
++  };
++  const input = String(value);
++  for (let i = 0; i < input.length;) {
++    const cp = input.codePointAt(i);
++    const ch = String.fromCodePoint(cp);
++    i += ch.length;
++    if (ch === '\n') { flush('| '); continue; }
++    if (ch === '\r') {
++      const crlf = input[i] === '\n';
++      if (crlf) i++;
++      flush(crlf ? 'CRLF| ' : 'CR| ');
++      continue;
++    }
++    if ((cp < 32 && cp !== 9) || (cp >= 127 && cp <= 159) || (cp >= 0xd800 && cp <= 0xdfff)) {
++      flush('+ ');
++      lines.push('! U+' + cp.toString(16).padStart(4,'0'));
++      continue;
++    }
++    const size = Buffer.byteLength(ch);
++    if (bytes + size > MAX_BYTES) {
++      // Prefer a word boundary; retain the exact whitespace on the first
++      // fragment. Even an unbroken tool result can be paged without loss.
++      const cut = split >= size ? split : text.length;
++      lines.push(prefix + text.slice(0,cut));
++      text = text.slice(cut);
++      prefix = '+ ';
++      bytes = Buffer.byteLength(prefix + text);
++      split = 0;
++    }
++    text += ch;
++    bytes += size;
++    if (ch === ' ' || ch === '\t') split = text.length;
++  }
++  lines.push(prefix + text);
++}
++
++export function readableHistory(history, blobPath) {
++  const lines = [
++    'Imported conversation. Search for a phrase, then read the nearby numbered lines.',
++    'Inside a field, + continues without a separator; |, CRLF| and CR| preserve the original line break. ! U+ preserves a control code.',
++  ];
++  field(lines, 'Provider', history.provider);
++  field(lines, 'Title', history.title);
++  for (const {node,childId,parentChildId} of nodes(history)) {
++    lines.push('', childId ? '[Child session]' : '[Main session]');
++    field(lines, 'Source ID', node.sourceId);
++    field(lines, 'Child ID', childId);
++    field(lines, 'Parent child ID', parentChildId);
++    if (node.missing) lines.push('Child history missing');
++    if (node.incomplete) lines.push('History incomplete');
++    for (const turn of node.turns) {
++      lines.push('');
++      field(lines, 'Turn', turn.id);
++      field(lines, 'Status', turn.status);
++      for (const message of turn.messages) {
++        field(lines, 'Event', message.id);
++        field(lines, 'Parent event', message.parentId);
++        field(lines, 'Role', message.role);
++        field(lines, 'Kind', message.kind);
++        field(lines, 'Time', message.timestamp);
++        field(lines, 'Tool', message.toolName);
++        field(lines, 'Tool call', message.toolCallId);
++        field(lines, 'Text', message.text);
++        for (const attachment of message.attachments) {
++          field(lines, 'Attachment', attachment.name);
++          field(lines, 'Attachment ID', attachment.id);
++          field(lines, 'Media type', attachment.mimeType);
++          if (attachment.missing) lines.push('Attachment missing');
++          else field(lines, 'Attachment file', blobPath(attachment.hash));
++        }
++      }
++    }
++  }
++  return Buffer.from(lines.join('\n') + '\n');
++}
+diff --git a/server/modules/session-copies/router.js b/server/modules/session-copies/router.js
+new file mode 100644
+index 0000000..4bee23a
+--- /dev/null
++++ b/server/modules/session-copies/router.js
+@@ -0,0 +1,61 @@
++import express from 'express';
++import path from 'node:path';
++import {CopyError} from './history.js';
++import {sessionCopies} from './index.js';
++
++function invalid(message) { throw new CopyError('INVALID_REQUEST',message,400); }
++function provider(value) {
++  if (value !== 'codex' && value !== 'claude') invalid('Choose Claude Code or Codex');
++  return value;
++}
++function root(value) {
++  if (value === undefined) return undefined;
++  if (typeof value !== 'string' || !path.isAbsolute(value) || value.includes('\0')) invalid('Choose an absolute backup directory');
++  return path.normalize(value);
++}
++function integer(value,fallback) {
++  if (value === undefined) return fallback;
++  if (typeof value !== 'string' || !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) invalid('Invalid event page');
++  return Number(value);
++}
++function handle(fn) {
++  return async (req,res) => {
++    try {
++      const data = await fn(sessionCopies(),req,res);
++      if (!res.headersSent) res.json(data);
++    } catch (error) {
++      const status = error instanceof CopyError ? error.status : error.code === 'ENOENT' ? 404 : 422;
++      res.status(status).json({code:error.code || 'SOURCE_UNAVAILABLE',error:error.message,
++        ...(typeof error.inFlight === 'boolean' ? {inFlight:error.inFlight} : {})});
++    }
++  };
++}
++
++const router = express.Router();
++router.get('/',handle(store => store.list()));
++router.get('/catalog',handle((store,{query}) => store.catalog(provider(query.provider),root(query.root))));
++router.post('/import',handle((store,{body}) => {
++  const ids = body?.sourceIds;
++  if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string' || !id.trim())) invalid('Select the source sessions to import');
++  return store.import(provider(body.provider),ids,root(body.root));
++}));
++router.get('/search',handle((store,{query}) => {
++  if (typeof query.q !== 'string' || !query.q.trim()) invalid('Enter a search term');
++  return store.search(query.q.trim());
++}));
++router.post('/:id/update',handle((store,{params,body}) => store.update(params.id,root(body?.root))));
++router.post('/:id/relocate',handle((store,{params,body}) => store.relocate(params.id,body?.projectPath)));
++router.get('/:id/attachments/:attachmentId',handle((store,{params},res) => {
++  const {asset,bytes} = store.attachment(params.id,params.attachmentId);
++  res.attachment(path.basename(asset.name).replace(/[\x00-\x1f\x7f]/g,'_') || 'attachment');
++  res.set('X-Content-Type-Options','nosniff');
++  res.set('Cache-Control','private, no-store');
++  res.set('Content-Security-Policy',"sandbox; default-src 'none'");
++  res.type(/^image\/(png|jpeg|gif|webp)$/.test(asset.mimeType) ? asset.mimeType : 'application/octet-stream');
++  res.send(bytes);
++}));
++router.get('/:id/children/:childId',handle((store,{params,query}) =>
++  store.detail(params.id,params.childId,integer(query.offset,0),integer(query.limit,Infinity))));
++router.get('/:id',handle((store,{params,query}) =>
++  store.detail(params.id,undefined,integer(query.offset,0),integer(query.limit,Infinity))));
++export default router;
+diff --git a/server/modules/session-copies/store.js b/server/modules/session-copies/store.js
+new file mode 100644
+index 0000000..e571778
+--- /dev/null
++++ b/server/modules/session-copies/store.js
+@@ -0,0 +1,595 @@
++import fs from 'node:fs';
++import path from 'node:path';
++import {randomUUID} from 'node:crypto';
++import {capture, CopyError, digest, nativeSeed, nodes, repairHistory, sourceVersion} from './history.js';
++import {readableHistory} from './readable-history.js';
++import {copyPaths, FilePublication, privateFile, recoverPublications} from './files.js';
++
++const schema = `
++CREATE TABLE IF NOT EXISTS ig_copies (
++  id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
++  provider TEXT NOT NULL, sourceId TEXT NOT NULL, originalProject TEXT NOT NULL,
++  importedAt TEXT NOT NULL, state TEXT NOT NULL, version TEXT, sourceVersion TEXT, seedSize INTEGER, seedHash TEXT,
++  manifestHash TEXT, textHash TEXT, incomplete INTEGER DEFAULT 0, inFlight INTEGER DEFAULT 0,
++  usage TEXT, error TEXT, legacyPath TEXT, disposition TEXT, originRoot TEXT
++);
++CREATE INDEX IF NOT EXISTS ig_copy_source ON ig_copies(provider, sourceId);
++CREATE TABLE IF NOT EXISTS ig_copy_undo(id TEXT PRIMARY KEY, files TEXT NOT NULL, committed INTEGER NOT NULL);
++CREATE TABLE IF NOT EXISTS ig_copy_policy(id INTEGER PRIMARY KEY CHECK (id=1), project TEXT, finished INTEGER NOT NULL);
++CREATE TABLE IF NOT EXISTS ig_copy_remaps(originalProject TEXT PRIMARY KEY, projectId TEXT NOT NULL
++  REFERENCES projects(project_id) ON DELETE CASCADE);
++`;
++// Earlier native transcripts reference history.json by absolute path. Keep
++// that path as a small index even after native compaction or a project move.
++const lookupIndex = Buffer.from(JSON.stringify({
++  instructions: 'Use Grep and Read on transcript.txt in this directory for verbatim main and child history.',
++  transcript: 'transcript.txt', manifest: 'manifest.json',
++}, null, 2) + '\n');
++const select = `SELECT c.*,s.project_path AS projectPath,s.provider_session_id AS nativeId,
++  s.custom_name AS title,s.isArchived AS archived,s.jsonl_path AS transcriptPath,
++  p.project_id AS projectId,p.isArchived AS projectArchived
++  FROM ig_copies c JOIN sessions s ON s.session_id=c.id LEFT JOIN projects p ON p.project_path=s.project_path`;
++const yes = value => Boolean(value);
++const pause = () => new Promise(resolve => setImmediate(resolve));
++function available(dir) {
++  try { return fs.statSync(dir).isDirectory(); } catch { return false; }
++}
++function actual(dir) {
++  if (typeof dir !== 'string' || !path.isAbsolute(dir)) throw new CopyError('INVALID_PROJECT', 'An absolute project directory is required.', 422);
++  try { return fs.realpathSync.native(dir); }
++  catch (err) { if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err; return path.normalize(dir); }
++}
++function checkSource(source, provider, sourceId) {
++  if (source.provider !== provider || source.sourceId !== sourceId) throw new CopyError('SOURCE_MISMATCH', '来源类型或原生会话 ID 不匹配');
++}
++const notFound = () => { throw new CopyError('COPY_NOT_FOUND', '未找到此副本', 404); };
++const empty = () => { throw new CopyError('EMPTY_SOURCE', '原会话没有可确认结束的轮次'); };
++
++export class CopyStore {
++  constructor({db, root, readSource, scanSource, isPrivateTranscript, registerOwnedFile, isSessionRunning,
++    platform = process.platform, filter = process.env.IGEMINI_MIGRATE_CODEX_PROJECT}) {
++    Object.assign(this, {db, root, readSource, scanSource, isPrivateTranscript, registerOwnedFile, isSessionRunning,
++      platform, filter});
++  }
++
++  initialize() {
++    if (!this.root) throw new CopyError('NO_PRIVATE_LIBRARY', 'An isolated Claude configuration directory is required.', 503);
++    this.db.exec(schema);
++    if (!this.db.prepare('PRAGMA table_info(ig_copies)').all().some(column => column.name === 'textHash'))
++      this.db.exec('ALTER TABLE ig_copies ADD COLUMN textHash TEXT');
++    recoverPublications(this.db, this.root);
++    if (this.db.prepare('SELECT 1 FROM ig_copy_policy').get()) return;
++    let filter = null;
++    if (this.platform === 'darwin' && this.filter) {
++      filter = actual(this.filter);
++      if (!available(filter)) throw new CopyError('INVALID_MIGRATION_PROJECT', 'Configured migration project is unavailable.', 503);
++    }
++    this.db.transaction(() => {
++      for (const row of this.db.prepare("SELECT * FROM sessions WHERE provider IN ('codex','claude')").all()) {
++        const sourceId = row.provider_session_id || row.session_id;
++        if (row.provider === 'claude') {
++          const parts = typeof row.jsonl_path === 'string' && path.isAbsolute(row.jsonl_path)
++            ? path.relative(this.root, row.jsonl_path).split(path.sep) : [];
++          const nativeLayout = parts.length === 3 && parts[0] === 'projects' &&
++            parts[2] === sourceId + '.jsonl';
++          // A missing or temporarily inaccessible *private* transcript is
++          // still native. A personal transcript with the same UUID is unrelated.
++          if (nativeLayout || (!row.jsonl_path && (!row.provider_session_id || row.session_id !== sourceId))) continue;
++        }
++        const project = row.project_path && path.isAbsolute(row.project_path) ? actual(row.project_path) : '';
++        // Null/ambiguous project paths stay pending for source verification.
++        const disposition = filter && row.provider === 'codex' ? 'classify' : 'keep';
++        this.db.prepare(`INSERT INTO ig_copies(id,provider,sourceId,originalProject,importedAt,state,legacyPath,disposition)
++          VALUES (?,?,?,?,?,'pending',?,?)`).run(row.session_id, row.provider, sourceId, project,
++            new Date().toISOString(), row.jsonl_path, disposition);
++        this.db.prepare("UPDATE sessions SET provider='claude',provider_session_id=?,jsonl_path=NULL WHERE session_id=?")
++          .run(randomUUID(), row.session_id);
++      }
++      this.db.prepare('INSERT INTO ig_copy_policy VALUES(1,?,0)').run(filter);
++    })();
++  }
++
++  row(id) { return this.db.prepare(select + ' WHERE c.id=?').get(id) || notFound(); }
++  copies(provider, sourceId) {
++    return this.db.prepare(select + ' WHERE c.provider=? AND c.sourceId=? ORDER BY c.importedAt,c.id').all(provider, sourceId);
++  }
++  safeToChange(row) {
++    if (this.isSessionRunning(row.id)) throw new CopyError('SESSION_BUSY', '会话有进行中的轮次');
++  }
++  runnable(id) {
++    const c = this.db.prepare(select + ' WHERE c.id=?').get(id);
++    if (!c) {
++      const row = this.db.prepare('SELECT * FROM sessions WHERE session_id=?').get(id);
++      if (row?.provider === 'codex' || (row?.provider === 'claude' && row.jsonl_path &&
++          !this.isPrivateTranscript(row.jsonl_path,row.provider_session_id || row.session_id)))
++        throw new CopyError('MISSING_TRANSCRIPT','原生 Claude 记录不可用');
++      return;
++    }
++    if (c.state !== 'ready') throw new CopyError('COPY_NOT_READY', '副本尚未就绪');
++    if (c.archived || c.projectArchived) throw new CopyError('ARCHIVED', '请先恢复已归档的会话或项目');
++    if (!available(c.projectPath)) throw new CopyError('PROJECT_MOVED', '请选择项目的新目录');
++    if (!c.textHash) this.upgradeArchive(c);
++    const files = copyPaths(this.root, c.nativeId, c.projectPath);
++    this.owned(id,files.text);
++    if (c.transcriptPath !== files.native || !this.isPrivateTranscript(files.native, c.nativeId))
++      throw new CopyError('MISSING_TRANSCRIPT', '副本的 Claude 记录不可用');
++  }
++  usage(id) {
++    const row = this.db.prepare('SELECT usage FROM ig_copies WHERE id=?').get(id);
++    return row?.usage ? JSON.parse(row.usage) : null;
++  }
++  summary(row) {
++    return {id:row.id, provider:row.provider, sourceId:row.sourceId, title:row.title, importedAt:row.importedAt,
++      projectId:row.projectId, projectPath:row.projectPath, state:row.state, incomplete:yes(row.incomplete),
++      inFlight:yes(row.inFlight), archived:yes(row.archived), projectArchived:yes(row.projectArchived),
++      isArchived:yes(row.archived || row.projectArchived), projectAvailable:available(row.projectPath), error:row.error};
++  }
++  list() { return {copies:this.db.prepare(select).all().map(c => this.summary(c))}; }
++  history(row) {
++    const paths = copyPaths(this.root, row.nativeId, row.projectPath);
++    const file = row.textHash ? paths.history : paths.index;
++    const bytes = fs.readFileSync(privateFile(this.root, file));
++    if (digest(bytes) !== row.manifestHash) throw new CopyError('CORRUPT_COPY', '副本历史校验失败', 503);
++    return JSON.parse(bytes.toString());
++  }
++  upgradeArchive(row) {
++    // Called only for a ready, pre-text copy. No personal library, cwd or
++    // native transcript is required; a running/compacted native file keeps
++    // its old lookup pointer and every byte of local dialogue.
++    const paths = copyPaths(this.root,row.nativeId,row.projectPath);
++    this.owned(row.id,paths.index,true);
++    const manifest = fs.readFileSync(privateFile(this.root,paths.index));
++    if (digest(manifest) !== row.manifestHash) throw new CopyError('CORRUPT_COPY','副本历史校验失败',503);
++    const text = readableHistory(JSON.parse(manifest.toString()),paths.blob);
++    const publication = new FilePublication(this.db,this.root);
++    try {
++      publication.stage(paths.history,manifest);
++      publication.stage(paths.text,text);
++      publication.stage(paths.index,lookupIndex,true);
++      publication.commit(() => {
++        for (const file of [paths.history,paths.text,paths.index]) this.registerOwnedFile(row.id,file);
++        this.db.prepare('UPDATE ig_copies SET textHash=? WHERE id=?').run(digest(text),row.id);
++      });
++    } finally { publication.discard(); }
++  }
++
++  async catalog(provider, root) {
++    const rows = await this.scanSource(provider, root);
++    return {sessions:rows.map(s => {
++      const copyIds = this.copies(provider,s.sourceId).map(c => c.id);
++      return {...s, imported:copyIds.length > 0, copyIds};
++    })};
++  }
++
++  mapped(project) {
++    return this.db.prepare(`SELECT p.project_path AS path FROM ig_copy_remaps m JOIN projects p
++      ON p.project_id=m.projectId WHERE originalProject=?`).get(project)?.path || project;
++  }
++
++  project(dir) {
++    this.db.prepare(`INSERT INTO projects(project_id,project_path,custom_project_name) VALUES(?,?,?)
++      ON CONFLICT(project_path) DO NOTHING`).run(randomUUID(),dir,path.basename(dir) || dir);
++    return this.db.prepare('SELECT project_id FROM projects WHERE project_path=?').get(dir).project_id;
++  }
++
++  owned(id, file, exclusive = false) {
++    const st = fs.lstatSync(privateFile(this.root,file),{bigint:true});
++    const receipt = this.db.prepare('SELECT dev,ino FROM ig_owned_files WHERE session_id=? AND path=?').get(id,file);
++    if (!receipt || receipt.dev !== String(st.dev) || receipt.ino !== String(st.ino))
++      throw new CopyError('OWNERSHIP_CHANGED','副本文件归属校验失败');
++    if (exclusive && this.db.prepare(`SELECT 1 FROM ig_owned_files WHERE session_id<>? AND path=?
++      UNION ALL SELECT 1 FROM sessions WHERE session_id<>? AND jsonl_path=? LIMIT 1`).get(id,file,id,file))
++      throw new CopyError('SHARED_FILE','其他会话正在引用此文件');
++  }
++  tail(row) {
++    const paths = copyPaths(this.root, row.nativeId, row.projectPath);
++    if (row.transcriptPath !== paths.native) throw new CopyError('INVALID_TRANSCRIPT', '副本路径不匹配');
++    this.owned(row.id,paths.native);
++    const bytes = fs.readFileSync(privateFile(this.root,paths.native));
++    const intact = bytes.length >= row.seedSize && digest(bytes.subarray(0,row.seedSize)) === row.seedHash;
++    if (!intact) return {local:true, intact:false, bytes};
++    const suffix = bytes.subarray(row.seedSize);
++    const local = suffix.toString().split('\n').some(line => {
++      if (!line.trim()) return false;
++      try { const r = JSON.parse(line); return ['user','assistant'].includes(r.type) && !r.isMeta; }
++      catch { return true; }
++    });
++    return {local, intact:true, bytes:suffix};
++  }
++
++  publish(history, blobs, {row, originRoot = null, suffix = Buffer.alloc(0), repaired = false, observedVersion} = {}) {
++    if (row) { row = this.row(row.id); this.safeToChange(row); }
++    const db = this.db;
++    const id = row?.id || randomUUID(), native = row?.nativeId || randomUUID();
++    const original = actual(history.projectPath || row?.originalProject);
++    const cwd = row?.state === 'ready' ? row.projectPath : this.mapped(original);
++    const paths = copyPaths(this.root,native,cwd);
++    const publication = new FilePublication(db,this.root);
++    const manifest = Buffer.from(JSON.stringify(history));
++    const text = readableHistory(history,paths.blob);
++    const seed = nativeSeed(history,native,cwd,paths.text,paths.blob,
++      hash => blobs.get(hash) || fs.readFileSync(privateFile(this.root,paths.blob(hash))));
++    const existing = row?.state === 'ready';
++    const indexed = existing && Boolean(row.textHash);
++    const allPaths = new Set([paths.history, paths.text, paths.native]);
++    const required = new Set();
++    for (const {node} of nodes(history)) for (const t of node.turns) for (const m of t.messages)
++      for (const a of m.attachments) if (!a.missing) required.add(a.hash);
++    const version = sourceVersion(history);
++    try {
++      for (const hash of required) {
++        const file = privateFile(this.root,paths.blob(hash),true);
++        if (fs.existsSync(file)) {
++          this.owned(id,file);
++          if (digest(fs.readFileSync(file)) !== hash) throw new CopyError('CORRUPT_ATTACHMENT','附件校验失败',503);
++        } else {
++          const bytes = blobs.get(hash);
++          if (!bytes || digest(bytes) !== hash) throw new CopyError('MISSING_ATTACHMENT','副本缺少附件内容',422);
++          publication.stage(file,bytes);
++        }
++        allPaths.add(file);
++      }
++      const retired = [];
++      if (existing) {
++        if (indexed) {
++          this.owned(id,paths.history,true);
++          this.owned(id,paths.text,true);
++        } else this.owned(id,paths.index,true);
++        this.owned(id,paths.native,true);
++        const previous = this.history(row);
++        const previousBlobs = new Set();
++        for (const {node} of nodes(previous)) for (const turn of node.turns) for (const message of turn.messages)
++          for (const a of message.attachments) if (a.hash) previousBlobs.add(a.hash);
++        for (const hash of previousBlobs) {
++          if (required.has(hash)) continue;
++          const file = paths.blob(hash);
++          this.owned(id,file);
++          const shared = db.prepare('SELECT 1 FROM ig_owned_files WHERE path=? AND session_id<>?').get(file,id);
++          if (!shared) publication.retire(file);
++          retired.push(file);
++        }
++      }
++      publication.stage(paths.history,manifest,indexed);
++      publication.stage(paths.text,text,indexed);
++      if (!indexed) {
++        publication.stage(paths.index,lookupIndex,existing);
++        allPaths.add(paths.index);
++      }
++      publication.stage(paths.native,Buffer.concat([seed,suffix]),existing);
++      publication.commit(() => {
++        const projectId = this.project(cwd);
++        db.prepare('INSERT OR IGNORE INTO ig_copy_remaps VALUES(?,?)').run(original,projectId);
++        if (!row) {
++          db.prepare(`INSERT INTO sessions(session_id,provider,provider_session_id,project_path,custom_name,isArchived,jsonl_path,updated_at)
++            VALUES(?,'claude',?,?,?,?,?,?)`).run(id,native,cwd,history.title,+history.archived,paths.native,
++              history.lastActivity || new Date().toISOString());
++          db.prepare(`INSERT INTO ig_copies(id,provider,sourceId,originalProject,importedAt,state,originRoot)
++            VALUES(?,?,?,?,?,'pending',?)`).run(id,history.provider,history.sourceId,original,new Date().toISOString(),originRoot);
++        } else {
++          db.prepare(`UPDATE sessions SET provider='claude',project_path=?,jsonl_path=?,
++            custom_name=COALESCE(custom_name,?),updated_at=? WHERE session_id=?`)
++            .run(cwd,paths.native,history.title,history.lastActivity || new Date().toISOString(),id);
++        }
++        for (const file of retired) db.prepare('DELETE FROM ig_owned_files WHERE session_id=? AND path=?').run(id,file);
++        for (const file of allPaths) this.registerOwnedFile(id,file);
++        db.prepare(`UPDATE ig_copies SET state='ready',version=?,sourceVersion=?,seedSize=?,seedHash=?,manifestHash=?,textHash=?,
++          originalProject=?,incomplete=?,inFlight=?,usage=?,error=NULL,legacyPath=NULL,disposition='keep'
++          WHERE id=?`).run(version,repaired ? row.sourceVersion : (observedVersion || version),seed.length,digest(seed),digest(manifest),digest(text),original,+history.incomplete,
++            +history.running,history.tokenUsage ? JSON.stringify(history.tokenUsage) : null,id);
++      });
++    } finally { publication.discard(); }
++    return id;
++  }
++
++  async import(provider, sourceIds, root) {
++    const results = [];
++    for (const sourceId of new Set(sourceIds)) {
++      let running = false;
++      try {
++        let matches = this.copies(provider,sourceId);
++        if (matches.length) { results.push({sourceId,id:matches[0].id,status:'existing'}); continue; }
++        const raw = await this.readSource(provider,sourceId,root);
++        checkSource(raw,provider,sourceId);
++        running = raw.running;
++        if (!raw.turns.some(t => t.messages.length)) empty();
++        // Recheck after the asynchronous source read (another import could win).
++        matches = this.copies(provider,sourceId);
++        if (matches.length) { results.push({sourceId,id:matches[0].id,status:'existing',inFlight:running}); continue; }
++        const {history,blobs} = capture(raw);
++        const id = this.publish(history,blobs,{originRoot:root});
++        results.push({sourceId,id,status:'imported',inFlight:running});
++      } catch (error) {
++        results.push({sourceId,status:'error',code:error.code || 'SOURCE_UNAVAILABLE',error:error.message,inFlight:running});
++      }
++    }
++    return {results};
++  }
++
++  async update(id, root) {
++    const before = this.row(id);
++    const source = await this.readSource(before.provider,before.sourceId,root);
++    checkSource(source,before.provider,before.sourceId);
++    if (!source.turns.some(t => t.messages.length)) throw Object.assign(new CopyError('EMPTY_SOURCE','没有可确认结束的轮次'),{inFlight:source.running});
++    const row = this.row(id);
++    this.safeToChange(row);
++    const observed = source.projectPath && actual(source.projectPath);
++    if (observed && row.originalProject && path.relative(row.originalProject,observed) &&
++        (!row.projectPath || path.relative(row.projectPath,observed)))
++      throw new CopyError('AMBIGUOUS_PROJECT','来源的项目目录与此副本不符');
++    let {history,blobs} = capture(source);
++    const response = (status,target=id) => ({status,id:target,inFlight:history.running});
++    if (row.state !== 'ready') {
++      this.publish(history,blobs,{row});
++      return response(root ? 'repaired' : 'updated');
++    }
++    const current = this.history(row);
++    if (root) {
++      const merged = repairHistory(current,history);
++      if (sourceVersion(merged) === row.version && merged.incomplete === current.incomplete) return response('latest');
++      const tail = this.tail(row);
++      if (!tail.intact) throw new CopyError('BACKUP_CONFLICT','Claude 已重写本地记录，无法安全合并备份');
++      this.publish(merged,blobs,{row,suffix:tail.bytes,repaired:true});
++      return response('repaired');
++    }
++    // A source may lose an image after import. Its stable sending event
++    // still refers to the version we already own; keep that byte copy.
++    const prior = new Map();
++    for (const {node} of nodes(current)) for (const t of node.turns) for (const m of t.messages)
++      for (const a of m.attachments) if (a.hash) prior.set(a.id,{message:m,asset:a});
++    for (const {node} of nodes(history)) for (const t of node.turns) for (const m of t.messages) {
++      m.attachments = m.attachments.map(a => {
++        const previous = prior.get(a.id);
++        if (!a.missing || !previous || previous.message.text !== m.text || previous.asset.name !== a.name) return a;
++        const file = copyPaths(this.root,row.nativeId,row.projectPath).blob(previous.asset.hash);
++        this.owned(id,file);
++        blobs.set(previous.asset.hash,fs.readFileSync(file));
++        return previous.asset;
++      });
++    }
++    const version = sourceVersion(history);
++    if (version === row.version || version === row.sourceVersion) {
++      this.db.prepare('UPDATE ig_copies SET inFlight=? WHERE id=?').run(+history.running,id);
++      return response('latest');
++    }
++    const matching = this.copies(row.provider,row.sourceId).find(c => c.version === version || c.sourceVersion === version);
++    if (matching) return response('existing',matching.id);
++    if (row.manifestHash !== before.manifestHash)
++      throw new CopyError('COPY_CHANGED','副本已在另一个窗口更新，请重试');
++    if (history.incomplete && !current.incomplete) {
++      // Only a verifiable incomplete observation may extend a published
++      // version. Ambiguity cannot silently truncate previously known turns.
++      history = repairHistory(current,history);
++      for (const {node} of nodes(history)) for (const t of node.turns) for (const m of t.messages)
++        for (const a of m.attachments) if (a.hash && !blobs.has(a.hash)) {
++          const file = copyPaths(this.root,row.nativeId,row.projectPath).blob(a.hash);
++          this.owned(id,file);
++          blobs.set(a.hash,fs.readFileSync(file));
++        }
++    }
++    const tail = this.tail(row);
++    const mergedVersion = sourceVersion(history);
++    if (mergedVersion === row.version) {
++      this.db.prepare('UPDATE ig_copies SET sourceVersion=?,inFlight=? WHERE id=?').run(version,+source.running,id);
++      return response('latest');
++    }
++    const priorCopy = this.copies(row.provider,row.sourceId).find(c => c.version === mergedVersion);
++    if (priorCopy) return response('existing',priorCopy.id);
++    if (tail.local) return response('forked',this.publish(history,blobs,{observedVersion:version}));
++    this.publish(history,blobs,{row,suffix:tail.bytes,observedVersion:version});
++    return response('updated');
++  }
++
++  async migrate() {
++    for (const {id} of this.db.prepare("SELECT id FROM ig_copies WHERE state='ready' AND textHash IS NULL").all()) {
++      await pause();
++      const row = this.db.prepare(select + " WHERE c.id=? AND c.state='ready' AND c.textHash IS NULL").get(id);
++      if (!row) continue;
++      try { this.upgradeArchive(row); }
++      catch (e) { console.warn('[session-copies] Archive upgrade deferred:',e.message); }
++    }
++    const policy = this.db.prepare('SELECT * FROM ig_copy_policy').get();
++    if (policy.finished) return;
++    const rows = this.db.prepare(select + " WHERE c.state IN ('pending','failed') AND c.disposition IS NOT NULL").all();
++    // Catalog access is confined to the initial inventory. No catalog entry
++    // can create a session. Keep the catalog once per source/root per pass.
++    const catalogs = new Map();
++    for (const entry of rows) {
++      await pause();
++      let row;
++      try {
++        row = this.row(entry.id);
++        if (!['pending','failed'].includes(row.state)) continue;
++        this.safeToChange(row);
++        const root = legacyRoot(row);
++        const key = JSON.stringify([row.provider,root]);
++        if (!catalogs.has(key)) catalogs.set(key,this.scanSource(row.provider,root));
++        const catalog = await catalogs.get(key);
++        const found = catalog.find(s => s.sourceId === row.sourceId);
++        row = this.row(row.id);
++        if (!['pending','failed'].includes(row.state)) continue;
++        const observedProject = found?.projectPath ? actual(found.projectPath) : '';
++        if (row.originalProject && observedProject && path.relative(row.originalProject, observedProject))
++          throw new CopyError('AMBIGUOUS_PROJECT','旧记录与来源记录的项目目录不一致，请核实后手动更新');
++        const project = row.originalProject || observedProject;
++        if (['classify','exclude'].includes(row.disposition) && !project)
++          throw new CopyError('AMBIGUOUS_PROJECT','无法核实旧会话的实际项目目录');
++        if (['classify','exclude'].includes(row.disposition) && path.relative(policy.project,project) !== '') {
++          this.db.prepare("UPDATE ig_copies SET disposition='exclude',error=NULL WHERE id=?").run(row.id);
++          continue;
++        }
++        if (!found && (!row.legacyPath || (path.isAbsolute(row.legacyPath) &&
++            !fs.lstatSync(row.legacyPath,{throwIfNoEntry:false})))) {
++          // Only absence after a successful catalog read can become a
++          // title-only record. Permission/I/O errors go to the retry state.
++          this.db.prepare("UPDATE ig_copies SET state='missing',incomplete=1,disposition='keep',error=NULL WHERE id=?").run(row.id);
++          continue;
++        }
++        const raw = await this.readSource(row.provider,row.sourceId,root);
++        checkSource(raw,row.provider,row.sourceId);
++        if (project && raw.projectPath && path.relative(project, actual(raw.projectPath)))
++          throw new CopyError('AMBIGUOUS_PROJECT','来源会话的实际目录与旧记录冲突');
++        row = this.row(row.id);
++        if (!['pending','failed'].includes(row.state)) continue;
++        if (!raw.turns.some(t => t.messages.length)) {
++          if (raw.running) throw new CopyError('SOURCE_RUNNING','来源首轮仍在进行');
++          this.db.prepare("UPDATE ig_copies SET state='missing',incomplete=1,disposition='keep',error=NULL WHERE id=?").run(row.id);
++          continue;
++        }
++        const {history,blobs} = capture(raw);
++        this.publish(history,blobs,{row});
++      } catch (e) {
++        this.db.prepare("UPDATE ig_copies SET state='failed',error=?,disposition=CASE WHEN disposition='exclude' THEN 'classify' ELSE disposition END WHERE id=? AND state IN ('pending','failed')")
++          .run(e.message,entry.id);
++      }
++    }
++    this.db.transaction(() => {
++      if (this.db.prepare("SELECT 1 FROM ig_copies WHERE disposition IS NOT NULL AND disposition<>'exclude' AND state NOT IN ('ready','missing') LIMIT 1").get()) return;
++      if (policy.project && (!available(policy.project) || path.relative(actual(policy.project),policy.project)))
++        throw new CopyError('INVALID_MIGRATION_PROJECT','一次性筛选目录已移动或无法读取');
++      const excluded = this.db.prepare("SELECT id FROM ig_copies WHERE disposition='exclude'").all();
++      if (excluded.some(c => this.isSessionRunning(c.id))) return;
++      // Index-only deletion, even when the legacy row pointed to a live file.
++      for (const {id} of excluded) this.db.prepare('DELETE FROM sessions WHERE session_id=?').run(id);
++      this.db.prepare('UPDATE ig_copy_policy SET finished=1 WHERE id=1').run();
++    })();
++  }
++
++  relocate(id, requested) {
++    const row = this.row(id);
++    const cwd = actual(requested);
++    if (!available(cwd)) throw new CopyError('PROJECT_UNAVAILABLE','请选择存在的目录',422);
++    if (cwd === row.projectPath) return {projectId:row.projectId,projectPath:cwd};
++    const rows = this.db.prepare(select + ' WHERE s.project_path=?').all(row.projectPath);
++    const publication = new FilePublication(this.db,this.root);
++    const changes = [];
++    try {
++      for (const copy of rows) {
++        this.safeToChange(copy);
++        if (copy.state !== 'ready') continue;
++        const old = copyPaths(this.root,copy.nativeId,copy.projectPath);
++        const next = copyPaths(this.root,copy.nativeId,cwd);
++        if (old.native !== copy.transcriptPath || !this.isPrivateTranscript(old.native,copy.nativeId))
++          throw new CopyError('INVALID_TRANSCRIPT','副本路径不匹配');
++        this.owned(copy.id,old.native,true);
++        if (!copy.textHash) this.upgradeArchive(copy);
++        const current = this.row(copy.id);
++        this.owned(copy.id,next.text);
++        const history = this.history(current);
++        const tail = this.tail(copy);
++        const seed = nativeSeed(history,copy.nativeId,cwd,next.text,next.blob,
++          hash => fs.readFileSync(privateFile(this.root,next.blob(hash))));
++        // If Claude compacted/rewrote its native file, carry that exact file
++        // forward. Its historical cwd is evidence; the launch cwd is the DB mapping.
++        const bytes = tail.intact ? Buffer.concat([seed,tail.bytes]) : tail.bytes;
++        publication.stage(next.native,bytes,next.native === old.native);
++        if (next.native !== old.native) publication.retire(old.native);
++        changes.push({copy,old,next,seed:tail.intact ? seed : null});
++      }
++      let projectId;
++      publication.commit(() => {
++        // Rename the project in place when all its sessions belong to this
++        // mapping; otherwise leave native/non-imported sessions in their project.
++        const total = this.db.prepare('SELECT COUNT(*) AS n FROM sessions WHERE project_path=?').get(row.projectPath).n;
++        const other = this.db.prepare('SELECT project_id FROM projects WHERE project_path=?').get(cwd);
++        if (!other && total === rows.length) {
++          this.db.prepare('UPDATE projects SET project_path=? WHERE project_id=?').run(cwd,row.projectId);
++          projectId = row.projectId;
++        } else projectId = this.project(cwd);
++        for (const copy of rows) {
++          this.db.prepare('UPDATE sessions SET project_path=? WHERE session_id=?').run(cwd,copy.id);
++          this.db.prepare('INSERT OR REPLACE INTO ig_copy_remaps VALUES(?,?)').run(copy.originalProject,projectId);
++        }
++        for (const {copy,old,next,seed} of changes) {
++          this.db.prepare('UPDATE sessions SET jsonl_path=? WHERE session_id=?').run(next.native,copy.id);
++          if (seed) this.db.prepare('UPDATE ig_copies SET seedSize=?,seedHash=? WHERE id=?').run(seed.length,digest(seed),copy.id);
++          if (old.native !== next.native) this.db.prepare('DELETE FROM ig_owned_files WHERE path=? AND session_id=?').run(old.native,copy.id);
++          this.registerOwnedFile(copy.id,next.native);
++        }
++      });
++      return {projectId,projectPath:cwd};
++    } finally { publication.discard(); }
++  }
++
++  lookup(id, childId) {
++    const row = this.row(id);
++    if (row.state !== 'ready') return {row, entries:[], stream:null};
++    const history = this.history(row);
++    const entries = [...nodes(history)];
++    const stream = entries.find(e => e.childId === childId);
++    if (!stream) notFound();
++    return {row, entries, stream};
++  }
++
++  detail(id, childId, offset=0, limit=Infinity) {
++    const {row,entries,stream} = this.lookup(id,childId);
++    const events = [], attachments = [];
++    let total = 0;
++    for (const turn of stream?.node.turns || []) for (const msg of turn.messages) {
++      if (total++ < offset || events.length >= limit) continue;
++      const copied = msg.attachments.map(a => ({
++        id:a.id,name:a.name,mimeType:a.mimeType,missing:a.missing,
++        ...(!a.missing ? {url:'/api/session-copies/' + encodeURIComponent(id) + '/attachments/' + a.id} : {}),
++      }));
++      attachments.push(...copied);
++      events.push({...msg,turnId:turn.id,turnStatus:turn.status,attachments:copied});
++    }
++    const children = entries.filter(e => e.childId).map(({node,childId,parentChildId}) => ({
++      id:childId,sourceId:node.sourceId,parentChildId,missing:node.missing,incomplete:node.incomplete,inFlight:node.running,
++    }));
++    return {...this.summary(row),originalProjectPath:row.originalProject,sourceRoot:row.originRoot,
++      lineage:entries[0]?.node.lineage,...(childId ? {id:childId,sessionId:id} : {}),
++      events,children,attachments,total,offset,hasMore:offset+events.length < total};
++  }
++
++  attachment(id, attachmentId) {
++    const {row,entries} = this.lookup(id);
++    for (const {node} of entries) for (const t of node.turns) for (const m of t.messages) {
++      const asset = m.attachments.find(a => a.id === attachmentId && !a.missing);
++      if (asset) {
++        const file = privateFile(this.root,copyPaths(this.root,row.nativeId,row.projectPath).blob(asset.hash));
++        const bytes = fs.readFileSync(file);
++        if (digest(bytes) !== asset.hash) throw new CopyError('CORRUPT_ATTACHMENT','附件校验失败',503);
++        return {asset,bytes};
++      }
++    }
++    notFound();
++  }
++
++  async search(query) {
++    const hits = [];
++    const term = query.toLowerCase();
++    for (const row of this.db.prepare(select + " WHERE c.state='ready'").all()) {
++      await pause();
++      const latest = this.db.prepare(select + ' WHERE c.id=?').get(row.id);
++      if (!latest) continue;
++      for (const {node,childId} of nodes(this.history(latest))) {
++        let index = 0;
++        for (const t of node.turns) for (const m of t.messages) {
++          const content = [m.text,...m.attachments.map(a => a.name)].join('\n');
++          const pos = content.toLowerCase().indexOf(term);
++          if (pos !== -1) hits.push({id:row.id,title:latest.title,projectId:latest.projectId,
++            eventId:m.id,eventIndex:index,childId,snippet:content.slice(Math.max(0,pos-60),pos+term.length+100)});
++          index++;
++        }
++      }
++    }
++    return {hits};
++  }
++}
++
++// Recognize a legacy storage layout, never treat an arbitrary transcript path
++// as permission to browse its parent or to write through it.
++function legacyRoot(row) {
++  if (!row.legacyPath || !path.isAbsolute(row.legacyPath)) return undefined;
++  let parent = path.dirname(row.legacyPath);
++  const markers = row.provider === 'codex' ? ['sessions','archived_sessions'] : ['projects'];
++  while (path.dirname(parent) !== parent) {
++    if (markers.includes(path.basename(parent))) {
++      const candidate = path.dirname(parent);
++      // Offline/moved standalone files can also be recovered by an explicit backup update.
++      return candidate;
++    }
++    parent = path.dirname(parent);
++  }
++  return undefined;
++}
+diff --git a/server/modules/session-copies/tests/store.test.js b/server/modules/session-copies/tests/store.test.js
+new file mode 100644
+index 0000000..64d4fb9
+--- /dev/null
++++ b/server/modules/session-copies/tests/store.test.js
+@@ -0,0 +1,518 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import path from 'node:path';
++import os from 'node:os';
++import {randomUUID} from 'node:crypto';
++import {createInterface} from 'node:readline';
++import {spawnSync} from 'node:child_process';
++import {getConnection,closeConnection} from '../../database/connection.js';
++import {initializeDatabase} from '../../database/init-db.js';
++import {privateConfigRoot,registerOwnedFile,isPrivateTranscript} from '../ownership.js';
++import {CopyStore} from '../store.js';
++import {digest} from '../history.js';
++import {copyPaths,FilePublication,recoverPublications} from '../files.js';
++import {scanSource,readSource} from '../source.js';
++
++function turn(n) {
++  return {id:'turn-'+n,status:'completed',messages:['user','assistant'].map((role,i) => ({
++    id:role+'-'+n,role,kind:'text',timestamp:new Date(n*1000+i).toISOString(),
++    text:role+' original '+n,attachments:[],
++  }))};
++}
++
++async function fixture(t,options={}) {
++  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'ig-store-'));
++  const root = path.join(home,'.claude-igemini'), project = path.join(home,'work','Example Project');
++  const env = {HOME:home,USERPROFILE:home,DATABASE_PATH:path.join(home,'app.db'),CLAUDE_CONFIG_DIR:root,
++    CODEX_HOME:path.join(home,'.codex')};
++  const previous = Object.fromEntries(Object.keys(env).map(k => [k,process.env[k]]));
++  Object.assign(process.env,env);
++  t.after(() => {
++    closeConnection();
++    for (const [key,value] of Object.entries(previous)) {
++      if (value === undefined) delete process.env[key]; else process.env[key] = value;
++    }
++    fs.rmSync(home,{recursive:true,force:true});
++  });
++  for (const dir of [project,root,env.CODEX_HOME,path.join(home,'.claude')]) fs.mkdirSync(dir,{recursive:true});
++  closeConnection();
++  await initializeDatabase();
++  const db = getConnection(), sources = new Map(), busy = new Set();
++  const source = (id='original',provider='codex',dir=project) => ({
++    sourceId:id,provider,projectPath:dir,title:'Original title',archived:false,
++    lastActivity:'2026-01-01T00:00:00Z',turns:[turn(1)],children:[],incomplete:false,running:false,
++    tokenUsage:{used:329,total:100000},
++  });
++  const key = (p,id,r) => JSON.stringify([p,id,r]);
++  function put(s,r) { sources.set(key(s.provider,s.sourceId,r),structuredClone(s)); }
++  const scan = async (p,r) => [...sources].filter(([k]) => {
++    const [provider,,root] = JSON.parse(k);
++    return provider === p && (root ?? undefined) === r;
++  }).map(([,s]) => s);
++  const deps = {db,root:privateConfigRoot(),registerOwnedFile,isPrivateTranscript,isSessionRunning:id=>busy.has(id),
++    readSource:async(p,id,r) => {
++      const result = sources.get(key(p,id,r));
++      if (!result) throw new Error('mock source offline');
++      return structuredClone(result);
++    },scanSource:scan,platform:'linux',filter:undefined,...options};
++  assert.equal(deps.root,root);
++  const store = new CopyStore(deps);
++  const legacy = (id,p,dir,file,native=id,archived=false) => {
++    db.prepare('INSERT OR IGNORE INTO projects(project_id,project_path) VALUES(?,?)').run(randomUUID(),dir);
++    db.prepare('INSERT INTO sessions(session_id,provider,provider_session_id,custom_name,project_path,jsonl_path,isArchived) VALUES(?,?,?,?,?,?,?)')
++      .run(id,p,native,'custom '+id,dir,file,+archived);
++  };
++  return {home,root,project,db,store,source,put,sources,busy,deps,legacy};
++}
++
++test('private identity, offline history, nested child hits, exact attachment versions, archive and dedup',async t => {
++  const f = await fixture(t);
++  const s = f.source();
++  const image = {id:'image-0',name:'photo.png',mimeType:'image/png',missing:false,dataBase64:'YWJj'};
++  s.turns[0].messages[0].attachments = [image,{...image,id:'lost',missing:true,dataBase64:undefined}];
++  s.children = [{sourceId:'agent',turns:[turn(2)],children:[{sourceId:'grand',missing:false,
++    turns:[turn(3)],children:[],running:false,incomplete:false}],missing:false,running:false,incomplete:false}];
++  s.children[0].children[0].turns[0].messages[0].text = 'child-only needle';
++  s.children[0].turns[0].messages[0].attachments = [{...image,dataBase64:'ZGVm'}];
++  s.archived = true;
++  f.put(s); f.store.initialize();
++  const result = await Promise.all([f.store.import('codex',[s.sourceId]),f.store.import('codex',[s.sourceId])]);
++  assert.deepEqual(result.map(r=>r.results[0].status).sort(),['existing','imported']);
++  const id = result[0].results[0].id;
++  assert.deepEqual((await f.store.catalog('codex')).sessions[0].copyIds,[id]);
++  const row = f.store.row(id);
++  assert.notEqual(row.nativeId,s.sourceId); assert.notEqual(row.id,s.sourceId);
++  assert.equal(f.db.prepare('SELECT provider FROM sessions').get().provider,'claude');
++  assert.throws(()=>f.store.runnable(id),{code:'ARCHIVED'});
++  assert.equal(f.store.usage(id).used,329);
++  f.sources.clear();
++  const detail = f.store.detail(id);
++  assert.equal(detail.events.length,2);
++  const [a,b] = detail.events[0].attachments;
++  assert.equal(f.store.attachment(id,a.id).bytes.toString(),'abc');
++  assert.equal(b.missing,true);
++  const child = f.store.detail(id,detail.children[0].id);
++  const other = child.events[0].attachments[0];
++  assert.notEqual(other.id,a.id); assert.equal(f.store.attachment(id,other.id).bytes.toString(),'def');
++  const {hits} = await f.store.search('child-only');
++  assert.equal(hits.length,1);
++  assert.equal(f.store.detail(id,hits[0].childId,hits[0].eventIndex,1).events[0].id,hits[0].eventId);
++  assert.equal(f.store.list().copies[0].isArchived,true);
++  assert.equal(f.db.prepare('SELECT count(*) AS n FROM ig_owned_files').get().n,6);
++  await assert.rejects(f.store.update(id),/offline/);
++  assert.equal(f.store.detail(id).events.length,2);
++});
++
++test('original update in place, fork after local dialogue, current-first dedup, user title and archive retained',async t => {
++  const f = await fixture(t), s = f.source();
++  f.store.initialize(); f.put(s);
++  const {id} = (await f.store.import('codex',[s.sourceId])).results[0];
++  const row = f.store.row(id);
++  f.db.prepare("UPDATE sessions SET custom_name='my name',isArchived=1 WHERE session_id=?").run(id);
++  s.turns[0].messages[0].text = 'edited'; s.running=true; f.put(s);
++  assert.equal((await f.store.update(id)).status,'updated');
++  const updated = f.store.row(id);
++  assert.equal(updated.importedAt,row.importedAt); assert.equal(updated.title,'my name'); assert.equal(updated.archived,1);
++  const files = copyPaths(f.root,row.nativeId,row.projectPath);
++  const updatedText = fs.readFileSync(files.text,'utf8');
++  assert.match(updatedText,/Text: edited/);
++  assert.doesNotMatch(updatedText,/Text: user original 1/);
++  assert.equal(digest(updatedText),updated.textHash);
++  assert.equal(updated.nativeId,row.nativeId); assert.equal(updated.transcriptPath,row.transcriptPath);
++  fs.appendFileSync(row.transcriptPath,JSON.stringify({type:'user',uuid:randomUUID(),message:{role:'user',content:'private followup'}})+'\n');
++  assert.equal((await f.store.update(id)).status,'latest');
++  s.turns.push(turn(2)); f.put(s);
++  const replies = await Promise.all([f.store.update(id),f.store.update(id)]);
++  assert.deepEqual(replies.map(r=>r.status).sort(),['existing','forked']);
++  const fork = replies[0].id;
++  assert.notEqual(fork,id); assert.equal(replies[1].id,fork);
++  assert.equal((await f.store.update(fork)).status,'latest');
++  assert.match(fs.readFileSync(row.transcriptPath,'utf8'),/private followup/);
++  assert.doesNotMatch(fs.readFileSync(f.store.row(fork).transcriptPath,'utf8'),/private followup/);
++  assert.equal(f.store.detail(fork).events.length,4);
++  assert.equal(fs.readFileSync(files.text,'utf8'),updatedText);
++  const forkText = copyPaths(f.root,f.store.row(fork).nativeId,row.projectPath).text;
++  assert.notEqual(forkText,files.text);
++  assert.match(fs.readFileSync(forkText,'utf8'),/Turn: turn-2/);
++  f.db.prepare('DELETE FROM sessions WHERE session_id=?').run(id);
++  assert.deepEqual((await f.store.catalog('codex')).sessions[0].copyIds,[fork]);
++  f.db.prepare('DELETE FROM sessions WHERE session_id=?').run(fork);
++  assert.equal((await f.store.catalog('codex')).sessions[0].imported,false);
++  const fresh = (await f.store.import('codex',[s.sourceId])).results[0];
++  assert.notEqual(fresh.id,id); assert.notEqual(fresh.id,fork);
++});
++
++test('backup repair proves overlap, preserves tail/local dialogue, rejects changed text and branch boundary',async t => {
++  const f = await fixture(t), s = f.source();
++  s.turns = Array.from({length:7},(_,i)=>turn(i+4)); s.incomplete = true;
++  f.store.initialize(); f.put(s);
++  const {id} = (await f.store.import('codex',[s.sourceId])).results[0], row = f.store.row(id);
++  const tail = JSON.stringify({type:'user',message:{role:'user',content:'local ninth quote'}})+'\n';
++  fs.appendFileSync(row.transcriptPath,tail);
++  const backup = {...s,incomplete:false,turns:Array.from({length:5},(_,i)=>turn(i+1))};
++  const dir = path.join(f.home,'backup'); f.put(backup,dir);
++  assert.equal((await f.store.update(id,dir)).status,'repaired');
++  const detail = f.store.detail(id); assert.deepEqual(detail.events.map(e=>e.id),Array.from({length:10},(_,i)=>
++    turn(i+1).messages.map(m=>m.id)).flat());
++  assert.equal(detail.incomplete,false);
++  const files = copyPaths(f.root,row.nativeId,row.projectPath);
++  const repairedText = fs.readFileSync(files.text,'utf8');
++  assert.deepEqual(repairedText.split('\n').filter(line => line.startsWith('Turn: ')),
++    Array.from({length:10},(_,i) => 'Turn: turn-'+(i+1)));
++  assert.ok(fs.readFileSync(row.transcriptPath,'utf8').endsWith(tail));
++  assert.equal((await f.store.update(id,dir)).status,'latest');
++  backup.turns[1].messages[0].text = 'conflict'; f.put(backup,dir);
++  await assert.rejects(f.store.update(id,dir),{code:'BACKUP_CONFLICT'});
++  backup.turns[1] = turn(2); backup.lineage={sourceId:'different parent'}; f.put(backup,dir);
++  await assert.rejects(f.store.update(id,dir),{code:'BACKUP_CONFLICT'});
++  assert.equal(f.store.detail(id).events.length,20);
++  assert.equal(fs.readFileSync(files.text,'utf8'),repairedText);
++});
++
++test('background migration snapshots only existing rows, excludes by verified cwd after validation, preserves native identities',async t => {
++  const f = await fixture(t);
++  const other = path.join(f.home,'elsewhere','Example Project');
++  fs.mkdirSync(other,{recursive:true});
++  const nested = path.join(f.project,'separate-project');
++  fs.mkdirSync(nested);
++  const sourceFile = path.join(f.home,'.codex','nested.jsonl');
++  fs.writeFileSync(sourceFile,'mock nested source');
++  const nestedSource = f.source('nested','codex',nested);
++  f.put(nestedSource);
++  f.legacy('nested','codex',nested,sourceFile);
++  f.store.filter=f.project; f.store.platform='darwin';
++  const retained=f.source('kept'), excluded=f.source('excluded','codex',other);
++  f.put(retained);f.put(excluded);f.put(f.source('never-indexed'));
++  f.legacy('app-old','codex',f.project,null,retained.sourceId,true);
++  f.legacy('excluded','codex',other,null);
++  f.legacy('title-only','codex',f.project,null,'missing-id',true);
++  const nativePath=path.join(f.root,'projects','encoded','native-same-id.jsonl');
++  f.legacy('native','claude',other,nativePath,'native-same-id');
++  f.put(f.source('native-same-id','claude',other));
++  f.store.initialize();
++  assert.throws(()=>f.store.runnable('app-old'),{code:'COPY_NOT_READY'});
++  assert.throws(()=>f.store.runnable('native'),{code:'MISSING_TRANSCRIPT'});
++  assert.equal(f.db.prepare("SELECT provider_session_id FROM sessions WHERE session_id='native'").get().provider_session_id,'native-same-id');
++  assert.equal(f.store.list().copies.length,4);
++  // A readable but contradictory catalog entry must not authorize exclusions.
++  f.put({...retained,projectPath:other});
++  await f.store.migrate();
++  assert.equal(f.store.row('app-old').state,'failed');
++  assert.ok(f.store.row('excluded')); assert.ok(f.store.row('nested'));
++  f.put(retained); await f.store.migrate();
++  assert.throws(()=>f.store.row('excluded'),{code:'COPY_NOT_FOUND'});
++  assert.throws(()=>f.store.row('nested'),{code:'COPY_NOT_FOUND'});
++  assert.equal(fs.readFileSync(sourceFile,'utf8'),'mock nested source');
++  assert.equal(f.db.prepare("SELECT project_path FROM sessions WHERE session_id='native'").get().project_path,other);
++  assert.equal(f.store.row('app-old').title,'custom app-old'); assert.equal(f.store.row('app-old').archived,1);
++  assert.equal(f.store.row('title-only').state,'missing');
++  const restart = new CopyStore({...f.deps,platform:'darwin',filter:'/no longer configured'});
++  restart.initialize(); await restart.migrate();
++  assert.deepEqual(restart.list().copies.map(c=>c.id).sort(),['app-old','title-only']);
++  const manual=(await restart.import('codex',['excluded'])).results[0];
++  assert.equal(manual.status,'imported');
++  await restart.migrate(); assert.equal(restart.row(manual.id).projectPath,other);
++  f.put(f.source('missing-id'),f.home);
++  await restart.update('title-only',f.home);
++  assert.equal(restart.row('title-only').state,'ready');
++  assert.equal(restart.row('title-only').archived,1);
++});
++
++test('invalid local filter and active round fail closed, relocate updates all related native copies',async t => {
++  const f = await fixture(t), s=f.source();
++  f.store.filter=path.join(f.home,'typo'); f.store.platform='darwin';
++  assert.throws(()=>f.store.initialize(),{code:'INVALID_MIGRATION_PROJECT'});
++  f.store.filter=undefined; f.store.initialize();
++  f.put(s); f.put(f.source('second','claude'));
++  const a=(await f.store.import('codex',[s.sourceId])).results[0].id;
++  const b=(await f.store.import('claude',['second'])).results[0].id;
++  const before=f.store.row(a);
++  const moved=path.join(f.home,'renamed'); fs.renameSync(f.project,moved);
++  assert.throws(()=>f.store.runnable(a),{code:'PROJECT_MOVED'});
++  assert.equal((await f.store.search('original')).hits.length,4);
++  f.busy.add(b); assert.throws(()=>f.store.relocate(a,moved),{code:'SESSION_BUSY'});
++  assert.equal(f.store.row(a).projectPath,f.project); assert.ok(fs.existsSync(before.transcriptPath));
++  f.busy.clear(); assert.equal(f.store.relocate(b,moved).projectId,before.projectId);
++  assert.equal(f.store.row(a).nativeId,before.nativeId);
++  assert.equal(f.store.row(b).projectPath,moved);
++  assert.equal(fs.existsSync(before.transcriptPath),false);
++  f.store.runnable(a);
++  f.put(f.source('third')); const c=(await f.store.import('codex',['third'])).results[0].id;
++  assert.equal(f.store.row(c).projectPath,moved);
++});
++
++test('publication rollback restores the prior bytes and inode, restart replays an interrupted replacement',async t => {
++  const f=await fixture(t),s=f.source();
++  f.put(s);f.store.initialize();
++  const id=(await f.store.import('codex',['original'])).results[0].id,row=f.store.row(id);
++  const content=fs.readFileSync(row.transcriptPath), ino=fs.statSync(row.transcriptPath).ino;
++  const files = copyPaths(f.root,row.nativeId,row.projectPath);
++  const text = fs.readFileSync(files.text), textInode = fs.statSync(files.text).ino;
++  s.turns.push(turn(2));f.put(s);
++  f.store.registerOwnedFile=()=>{ throw new Error('mock disk failure'); };
++  await assert.rejects(f.store.update(id),/mock disk failure/);
++  assert.equal(fs.statSync(row.transcriptPath).ino,ino);
++  assert.deepEqual(fs.readFileSync(row.transcriptPath),content);
++  assert.equal(f.store.detail(id).events.length,2);
++  assert.equal(fs.statSync(files.text).ino,textInode);
++  assert.deepEqual(fs.readFileSync(files.text),text);
++  const publication=new FilePublication(f.db,f.root);
++  publication.stage(files.text,Buffer.from('interrupted lookup'),true);
++  publication.stage(row.transcriptPath,Buffer.from('partial publication'),true);
++  for (const file of publication.files) fs.renameSync(file.staged,file.target);
++  recoverPublications(f.db,f.root);
++  assert.equal(fs.statSync(files.text).ino,textInode);
++  assert.deepEqual(fs.readFileSync(files.text),text);
++  assert.equal(f.store.row(id).textHash,digest(text));
++  assert.equal(fs.statSync(row.transcriptPath).ino,ino);
++  assert.deepEqual(fs.readFileSync(row.transcriptPath),content);
++  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM ig_copy_undo').get().n,0);
++});
++
++test('changed private file identity and directory link abort publication with external bytes unchanged',async t => {
++  const f=await fixture(t),s=f.source();
++  f.put(s);f.store.initialize();
++  const id=(await f.store.import('codex',['original'])).results[0].id;
++  const row=f.store.row(id),outside=path.join(f.home,'personal.jsonl');
++  fs.writeFileSync(outside,'sentinel','utf8');
++  fs.renameSync(row.transcriptPath,row.transcriptPath+'.prior');
++  fs.copyFileSync(outside,row.transcriptPath);
++  s.turns.push(turn(2));f.put(s);
++  await assert.rejects(f.store.update(id),{code:'OWNERSHIP_CHANGED'});
++  fs.renameSync(path.join(f.root,'session-copies'),path.join(f.root,'session-copies.original'));
++  fs.symlinkSync(f.home,path.join(f.root,'session-copies'),'dir');
++  await assert.rejects(f.store.update(id),{code:'UNSAFE_STORAGE'});
++  assert.equal(fs.readFileSync(outside,'utf8'),'sentinel');
++});
++
++test('real pinned source API imports only the selected mock native Claude transcript and SDK parses resume history offline',async t => {
++  const f=await fixture(t,{readSource,scanSource});
++  const providerId=randomUUID(), chosen=path.join(f.home,'backup'), transcripts=path.join(chosen,'projects','encoded');
++  fs.mkdirSync(transcripts,{recursive:true});
++  // Long native project keys have a 200-code-unit prefix plus SDK hash.
++  const longProject = path.join(f.project,'f'.repeat(110),'second_'+'o'.repeat(100));
++  fs.mkdirSync(longProject,{recursive:true});
++  const u=randomUUID(),a=randomUUID();
++  const contents=[{type:'user',uuid:u,parentUuid:null,sessionId:providerId,cwd:longProject,
++    timestamp:'2026-01-01T00:00:00Z',message:{role:'user',content:'mock exact quote'}},
++    {type:'assistant',uuid:a,parentUuid:u,sessionId:providerId,cwd:longProject,timestamp:'2026-01-01T00:00:01Z',
++      message:{id:'msg_1',role:'assistant',content:[{type:'text',text:'mock complete answer'}],stop_reason:'end_turn'}}]
++    .map(r=>JSON.stringify(r)).join('\n')+'\n';
++  const transcript=path.join(transcripts,providerId+'.jsonl');fs.writeFileSync(transcript,contents);
++  f.store.initialize();
++  const catalog=await f.store.catalog('claude',chosen);
++  assert.equal(catalog.sessions[0].sourceId,providerId);
++  const [r]=(await f.store.import('claude',[providerId],chosen)).results;
++  assert.equal(r.status,'imported',r.error);
++  assert.equal(digest(fs.readFileSync(transcript)),digest(contents));
++  fs.renameSync(chosen,chosen+'-offline');
++  const row=f.store.row(r.id);
++  assert.notEqual(row.nativeId,providerId);
++  assert.match(path.basename(path.dirname(row.transcriptPath)),/^.{200}-[a-z0-9]+$/);
++  const {getSessionMessages}=await import('@anthropic-ai/claude-agent-sdk');
++  const messages=await getSessionMessages(row.nativeId,{dir:longProject});
++  const text=JSON.stringify(messages);
++  assert.match(text,/mock exact quote/);
++  assert.match(text,/mock complete answer/);
++  assert.equal(f.store.detail(row.id).events.length,2);
++});
++
++test('authenticated HTTP catalog, selected Codex import, update, lookup, search, and relocation',async t => {
++  const f=await fixture(t);
++  const sourceId=randomUUID(), library=path.join(f.home,'.codex','sessions');
++  fs.mkdirSync(library,{recursive:true});
++  const record=(type,payload,n)=>JSON.stringify({type,payload,timestamp:new Date(1000*n).toISOString()})+'\n';
++  const sourceTurn=(id,text,n)=>record('event_msg',{type:'task_started',turn_id:id},n)+
++    record('event_msg',{type:'user_message',message:text},n+1)+
++    record('event_msg',{type:'agent_message',message:'recorded answer',phase:'final_answer'},n+2)+
++    record('event_msg',{type:'task_complete',turn_id:id,last_agent_message:'recorded answer'},n+3);
++  const file=path.join(library,'rollout-'+sourceId+'.jsonl');
++  const bytes=record('session_meta',{id:sourceId,cwd:f.project,source:'cli'},1)+sourceTurn('first','find seeded text',2);
++  fs.writeFileSync(file,bytes);
++  const {default:express}=await import('express');
++  const {authenticateToken,generateToken}=await import('../../../middleware/auth.js');
++  const {initializeSessionCopies}=await import('../index.js');
++  const {default:router}=await import('../router.js');
++  initializeSessionCopies();
++  f.db.prepare("INSERT INTO users(username,password_hash) VALUES('mock-user','unused')").run();
++  const token=generateToken({id:1,username:'mock-user'});
++  const app=express().use(express.json()).use('/api/session-copies',authenticateToken,router);
++  const server=await new Promise((resolve,reject) => {
++    const instance=app.listen(0,'127.0.0.1',()=>resolve(instance));
++    instance.once('error',reject);
++  });
++  try {
++    const origin='http://127.0.0.1:'+server.address().port+'/api/session-copies';
++    async function request(route,body) {
++      const res=await fetch(origin+route,{method:body ? 'POST' : 'GET',
++        headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
++        body:body ? JSON.stringify(body) : undefined});
++      const data=await res.json();
++      assert.equal(res.status,200,JSON.stringify(data)); return data;
++    }
++    assert.equal((await fetch(origin+'/catalog?provider=codex')).status,401);
++    assert.equal((await request('/catalog?provider=codex')).sessions[0].imported,false);
++    const {results}=await request('/import',{provider:'codex',sourceIds:[sourceId]});
++    assert.equal(results[0].status,'imported',results[0].error);
++    const id=results[0].id;
++    assert.equal((await request('/'+id)).events[0].text,'find seeded text');
++    assert.equal((await request('/search?q=seeded')).hits[0].id,id);
++    assert.equal((await request('/')).copies[0].provider,'codex');
++    assert.equal((await request('/'+id+'/update',{})).status,'latest');
++    assert.equal(digest(fs.readFileSync(file)),digest(bytes));
++    const next=bytes+sourceTurn('second','another confirmed turn',10);
++    fs.writeFileSync(file,next);
++    assert.equal((await request('/'+id+'/update',{})).status,'updated');
++    assert.equal(digest(fs.readFileSync(file)),digest(next));
++    const newDir=path.join(f.home,'moved');
++    fs.renameSync(f.project,newDir);
++    assert.equal((await request('/'+id)).projectAvailable,false);
++    await request('/'+id+'/relocate',{projectPath:newDir});
++    assert.equal((await request('/'+id)).projectPath,newDir);
++  } finally { await new Promise(resolve=>server.close(resolve)); }
++});
++
++async function grepLines(file, needles) {
++  const matches = new Map();
++  let number = 0;
++  const lines = createInterface({input:fs.createReadStream(file),crlfDelay:Infinity});
++  for await (const line of lines) {
++    number++;
++    assert.ok(Buffer.byteLength(line) <= 240, 'every physical line fits in a short Grep result');
++    for (const needle of needles) if (line.includes(needle)) {
++      assert.ok(!matches.has(needle), 'expected a unique phrase: ' + needle);
++      matches.set(needle,number);
++    }
++  }
++  return matches;
++}
++
++async function readLines(file, start, count) {
++  const result = [];
++  const stream = fs.createReadStream(file);
++  const lines = createInterface({input:stream,crlfDelay:Infinity});
++  let number = 0;
++  try {
++    for await (const line of lines) {
++      if (++number < start) continue;
++      result.push(line);
++      if (result.length === count) break;
++    }
++  } finally { lines.close(); stream.destroy(); }
++  return result;
++}
++
++test('long offline transcript supports bounded Grep/Read for early quotes, late turns and child tool output',async t => {
++  const f = await fixture(t), source = f.source();
++  const early = '“设备报价 SGD 78,421.35，含税，不含吊装。”';
++  const late = 'signed fixture handover 27F-BETA';
++  const child = 'calibration child result Δ6.35';
++  source.turns = Array.from({length:1600},(_,i) => {
++    const result = turn(i+1);
++    result.messages[1].text = 'Rechecked synthetic measurements for pass ' + i + '. ' +
++      'Sensor calibration and the matching reference values appear in this completed pass. '.repeat(12);
++    return result;
++  });
++  // Searching the first few kilobytes of a message also fails this fixture.
++  const unbroken = '測📐'.repeat(5000);
++  const earlyText = unbroken + '\r\n' + early + '\rThe literal path is C:\\temp\\x.\n| punctuation "ok"\u0000\ud800';
++  source.turns[1].messages[0].text = earlyText;
++  source.turns.at(-1).messages[1].text += '\n' + late;
++  const attachment = {id:'mock-image',name:'same.png',mimeType:'image/png',missing:false,
++    dataBase64:Buffer.from('fixture image bytes').toString('base64')};
++  source.turns[1].messages[0].attachments = [attachment];
++  const tool = {...turn(5).messages[1],id:'child-result',parentId:'child-call',role:'tool',
++    kind:'tool_result',toolCallId:'calibrate-7',text:'raw child output\n'+child};
++  source.children = [{sourceId:'parent-agent',turns:[],incomplete:false,running:false,missing:false,
++    children:[{sourceId:'sensor-agent',missing:false,incomplete:false,running:false,children:[],
++      turns:[{id:'calibration-5',status:'completed',messages:[tool]}]}]}];
++  f.store.initialize(); f.put(source);
++  const {id} = (await f.store.import('codex',[source.sourceId])).results[0];
++  const row = f.store.row(id);
++  const paths = copyPaths(f.root,row.nativeId,f.project);
++  const guide = JSON.parse(fs.readFileSync(paths.native,'utf8').split('\n',1)[0]).message.content;
++  assert.ok(guide.endsWith(paths.text));
++  assert.equal(guide.includes(paths.history),false);
++  assert.ok(fs.statSync(paths.text).size > 1_500_000);
++  assert.equal(digest(fs.readFileSync(paths.text)),row.textHash);
++  const moved = path.join(f.home,'new-project');
++  fs.renameSync(f.project,moved);
++  f.sources.clear();
++  f.store.relocate(id,moved);
++  const offline = new CopyStore(f.deps);
++  offline.initialize();
++  const movedGuide = JSON.parse(fs.readFileSync(offline.row(id).transcriptPath,'utf8').split('\n',1)[0]).message.content;
++  assert.ok(movedGuide.endsWith(paths.text));
++  const needles = [early,late,child,'Source ID: sensor-agent','Turn: calibration-5','Event: child-result'];
++  const hits = await grepLines(paths.text,[...needles,attachment.dataBase64]);
++  assert.equal(hits.size,needles.length);
++  assert.ok(hits.get(early) < hits.get(late) && hits.get(late) < hits.get(child));
++  assert.ok(hits.get('Source ID: sensor-agent') < hits.get('Turn: calibration-5'));
++  assert.ok(hits.get('Turn: calibration-5') < hits.get('Event: child-result'));
++  assert.deepEqual(await readLines(paths.text,hits.get(early),2),['CRLF| '+early,'CR| The literal path is C:\\temp\\x.']);
++  assert.deepEqual(await readLines(paths.text,hits.get(late),1),['| '+late]);
++  assert.ok((await readLines(paths.text,hits.get('Event: child-result'),10)).includes('Role: tool'));
++  assert.deepEqual(await readLines(paths.text,hits.get(child),1),['| '+child]);
++  // Also exercise actual ripgrep where available; portable streaming Grep
++  // and offset/limit reads above are always required on every platform.
++  const rg = spawnSync('rg',['--no-config','-n','--max-columns','240','-F',early,paths.text],{encoding:'utf8'});
++  if (rg.error?.code !== 'ENOENT') {
++    assert.equal(rg.status,0,rg.stderr);
++    assert.equal(rg.stdout.trimEnd(),hits.get(early)+':CRLF| '+early);
++  }
++  const lines = fs.readFileSync(paths.text,'utf8').split('\n');
++  const first = lines.indexOf('Event: user-2');
++  const start = lines.findIndex((line,i)=>i>first && line.startsWith('Text: '));
++  const end = lines.findIndex((line,i)=>i>start && line.startsWith('Attachment: '));
++  const restored = lines.slice(start,end).map(line => {
++    if (line.startsWith('Text: ')) return line.slice(6);
++    if (line.startsWith('CRLF| ')) return '\r\n'+line.slice(6);
++    if (line.startsWith('CR| ')) return '\r'+line.slice(4);
++    if (line.startsWith('| ')) return '\n'+line.slice(2);
++    if (line.startsWith('+ ')) return line.slice(2);
++    if (line.startsWith('! U+')) return String.fromCodePoint(parseInt(line.slice(4),16));
++    assert.fail('Unexpected text fragment: '+line);
++  }).join('');
++  assert.equal(restored,earlyText);
++  assert.ok(lines.includes('Attachment file: '+paths.blob(digest(Buffer.from('fixture image bytes')))));
++});
++
++test('older single-line copies upgrade offline, roll back failed registration, and preserve compacted local dialogue',async t => {
++  const f = await fixture(t), s = f.source();
++  f.store.initialize(); f.put(s);
++  const {id} = (await f.store.import('codex',[s.sourceId])).results[0];
++  const before = f.store.row(id), paths = copyPaths(f.root,before.nativeId,f.project);
++  const original = fs.readFileSync(paths.history);
++  fs.writeFileSync(paths.index,original);
++  for (const file of [paths.history,paths.text]) {
++    f.db.prepare('DELETE FROM ig_owned_files WHERE session_id=? AND path=?').run(id,file);
++    fs.unlinkSync(file);
++  }
++  f.db.exec('ALTER TABLE ig_copies DROP COLUMN textHash');
++  const compacted = JSON.stringify({type:'system',subtype:'compact_boundary',sessionId:before.nativeId})+'\n'+
++    JSON.stringify({type:'user',message:{role:'user',content:'The archived original was at '+paths.index}})+'\n';
++  fs.writeFileSync(paths.native,compacted);
++  f.sources.clear();
++  const offline = new CopyStore(f.deps);
++  offline.initialize();
++  offline.registerOwnedFile=()=>{throw new Error('mock index registration failure');};
++  assert.throws(()=>offline.runnable(id),/mock index registration failure/);
++  assert.deepEqual(fs.readFileSync(paths.index),original);
++  assert.equal(offline.detail(id).events.length,2);
++  assert.equal(fs.existsSync(paths.text),false);
++  assert.equal(offline.row(id).textHash,null);
++  offline.registerOwnedFile = registerOwnedFile;
++  await offline.migrate();
++  assert.equal(fs.readFileSync(paths.native,'utf8'),compacted);
++  assert.deepEqual(fs.readFileSync(paths.history),original);
++  const pointer = JSON.parse(fs.readFileSync(paths.index,'utf8'));
++  assert.equal(path.resolve(path.dirname(paths.index),pointer.transcript),paths.text);
++  assert.ok((await grepLines(paths.text,['user original 1'])).size);
++  assert.equal(offline.row(id).importedAt,before.importedAt);
++  assert.equal(offline.row(id).nativeId,before.nativeId);
++  offline.runnable(id);
++  const ino = fs.statSync(paths.text).ino;
++  await offline.migrate();
++  assert.equal(fs.statSync(paths.text).ino,ino);
++});

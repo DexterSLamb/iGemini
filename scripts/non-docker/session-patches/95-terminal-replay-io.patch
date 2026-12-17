@@ -1,0 +1,649 @@
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+--- a/server/modules/websocket/services/round-shell.js
++++ b/server/modules/websocket/services/round-shell.js
+@@ -24,18 +24,19 @@
+ let shuttingDown = false;
+ const size = (n,fallback) => Number.isInteger(n) && n > 0 && n <= 1000 ? n : fallback;
+ 
+-function broadcast(term,frame) {
++function broadcast(term,frame,wire = JSON.stringify(frame)) {
+   for (const [ws,peer] of term.peers) {
+     if (peer.token && peer.token !== term.job?.run.token && peer.token !== term.offer?.token) continue;
+-    if (!peer.pending) { send(ws,frame); continue; }
++    if (!peer.pending) { if (ws.readyState === 1) ws.send(wire); continue; }
+     peer.bytes += frame.data?.length ?? 64;
+     if (peer.bytes > 4*1024*1024) ws.close(1013,'Reconnect to recover terminal replay');
+     else peer.pending.push(frame);
+   }
+ }
+ function record(term,frame) {
+-  try { term.replay.append(frame); } catch { term.replayFailed = true; }
+-  broadcast(term,frame);
++  const wire = JSON.stringify(frame);
++  try { term.replay.append(frame,wire); } catch { term.replayFailed = true; }
++  broadcast(term,frame,wire);
+ }
+ function detachGuests(term,token) {
+   attachments.delete(token);
+@@ -343,10 +344,21 @@
+   }
+ }
+ 
+-function resetReplay(term,scope,manual) {
++function retireReplay(term) {
++  const closed = term.replay?.finish();
++  if (closed) {
++    term.retiring.add(closed);
++    closed.then(() => term.retiring.delete(closed));
++  }
++}
++function resetReplay(term,scope,manual,proc) {
+   const initial = !term.replay;
+-  term.replay?.finish();
+-  term.replay = manual ? new ManualTerminalReplay() : new TurnTerminalReplay(term.directory,randomUUID());
++  retireReplay(term);
++  term.replay = manual ? new ManualTerminalReplay() : new TurnTerminalReplay(term.directory,randomUUID(),paused => {
++    if (term.proc !== proc || term.disposed || proc.exited) return;
++    if (paused) proc.pty.pause();
++    else proc.pty.resume();
++  });
+   term.replayFailed = false;
+   // Drop old alternate screens, including the previous process's mouse and
+   // bracketed paste modes. Native Claude draws the replacement screen.
+@@ -374,7 +386,7 @@
+     args = claudeArgs(scope);
+     if (/\.(?:c?js|mjs)$/i.test(executable)) { args.unshift(executable); executable = process.execPath; }
+   }
+-  resetReplay(term,scope,manual);
++  resetReplay(term,scope,manual,proc);
+   if (job) {
+     // Claude's interactive entry point reads an initial prompt from stdin
+     // and reopens its controlling terminal for the native editor. argv only
+@@ -455,7 +467,7 @@
+ async function createConsole(key,id,principal,client,cols,rows) {
+   const directory = fs.mkdtempSync(path.join(os.tmpdir(),'ig-tty-'));
+   const address = process.platform === 'win32' ? '\\\\.\\pipe\\ig-tty-'+randomUUID() : path.join(directory,'s');
+-  const term = {id,key,principal,client,cols,rows,address,directory,peers:new Map()};
++  const term = {id,key,principal,client,cols,rows,address,directory,peers:new Map(),retiring:new Set()};
+   const sockets = new Set();
+   const listener = net.createServer(socket => {
+     sockets.add(socket);
+@@ -463,7 +475,7 @@
+     controlPipe(term,socket);
+   });
+   const cleaned = new Promise((resolve,reject) => listener.once('close',() => {
+-    fs.promises.rm(directory,{recursive:true,force:true,maxRetries:4,retryDelay:100}).then(resolve,reject);
++    Promise.all(term.retiring).then(() => fs.promises.rm(directory,{recursive:true,force:true,maxRetries:4,retryDelay:100})).then(resolve,reject);
+   }));
+   cleanupTasks.add(cleaned);
+   cleaned.then(() => cleanupTasks.delete(cleaned),e => {
+@@ -478,8 +490,8 @@
+     clearOffer(term);
+     for (const ws of term.peers.keys()) ws.close();
+     for (const socket of sockets) socket.destroy();
++    retireReplay(term);
+     listener.close();
+-    term.replay?.finish();
+     stopProcess(term.proc);
+   };
+   function onCommit(session,result,status,run) {
+@@ -527,15 +539,23 @@
+     try { term = await pending; } catch (e) { consoles.delete(key); throw e; }
+   }
+   if (ws.readyState !== 1) { evictWhenUnused(term); return; }
+-  if (term.replayFailed) throw Error('Original terminal replay unavailable');
++  if (term.replayFailed || term.replay?.error) throw Error('Original terminal replay unavailable');
+   const peer = {client,token:data.attach ? data.roundId : null,pending:[],bytes:0};
+   const detach = observe(id,principal,client,() => {});
+   clearTimeout(term.timer);
+   term.peers.set(ws,peer);
+-  ws.once('close',() => { term.peers.delete(ws); detach(); evictWhenUnused(term); });
++  const release = () => { term.peers.delete(ws); detach(); evictWhenUnused(term); };
++  ws.once('close',release);
+   send(ws,{type:'round_terminal_mode',sessionId:id,mode:term.manual ? 'manual' : 'claude'});
+   if (data.attach) send(ws,{type:'round_attached',sessionId:id,roundId:data.roundId});
+-  await term.replay?.replay(ws,send);
++  try {
++    await term.replay?.replay(ws,send);
++    if (term.replayFailed || term.replay?.error) throw Error('Original terminal replay unavailable');
++  } catch (error) {
++    ws.off('close',release);
++    if (term.peers.has(ws)) release();
++    throw error;
++  }
+   if (ws.readyState !== 1 || !term.peers.has(ws)) return;
+   for (const frame of peer.pending) send(ws,frame);
+   peer.pending = null;
+diff --git a/server/modules/websocket/services/round-terminal-replay.js b/server/modules/websocket/services/round-terminal-replay.js
+--- a/server/modules/websocket/services/round-terminal-replay.js
++++ b/server/modules/websocket/services/round-terminal-replay.js
+@@ -1,58 +1,121 @@
+ import fs from 'node:fs';
+ import path from 'node:path';
+-import readline from 'node:readline';
++import { promisify } from 'node:util';
++import { StringDecoder } from 'node:string_decoder';
+ import { setTimeout as delay } from 'node:timers/promises';
+ 
++const write = promisify(fs.write);
++const read = promisify(fs.read);
++const highWater = 512 * 1024;
++
+ // A tail of VT escape sequences cannot reconstruct a live menu. Keep every
+ // output and geometry change for this turn in a private temporary file.
+ // The file is never indexed or incorporated in the Claude transcript.
+ export class TurnTerminalReplay {
+-  constructor(directory, token) {
++  constructor(directory, token, flow = () => {}) {
+     this.file = path.join(directory,token+'.vt');
+     this.fd = fs.openSync(this.file,'wx+',0o600);
+     this.bytes = 0;
++    this.written = 0;
++    this.queue = [];
++    this.flow = flow;
++    this.paused = false;
++    this.closed = new Promise(resolve => { this.onClose = resolve; });
+     this.readers = 0;
+     this.finished = false;
+     if (process.platform !== 'win32') fs.unlinkSync(this.file);
+   }
+ 
+-  append(frame) {
+-    const bytes = Buffer.from(JSON.stringify(frame)+'\n');
+-    fs.writeFileSync(this.fd,bytes);
+-    this.bytes += bytes.length;
++  append(frame,wire = JSON.stringify(frame)) {
++    if (this.finished || this.error) return;
++    const chunk = Buffer.from(wire+'\n');
++    if (this.bytes - this.written + chunk.length > 8 * highWater) {
++      this.fail(Error('Terminal replay backlog exceeded'));
++      return;
++    }
++    this.queue.push(chunk);
++    this.bytes += chunk.length;
++    if (!this.paused && this.bytes - this.written >= highWater) {
++      this.paused = true;
++      this.flow(true);
++    }
++    if (!this.writing) this.flush();
+   }
+ 
++  flush() {
++    const chunk = this.queue.length === 1 ? this.queue[0] : Buffer.concat(this.queue);
++    this.queue = [];
++    this.writing = (async () => {
++      let offset = 0;
++      while (offset < chunk.length) {
++        const { bytesWritten } = await write(this.fd,chunk,offset,chunk.length-offset,this.written+offset);
++        if (!bytesWritten) throw Error('Terminal replay write stalled');
++        offset += bytesWritten;
++      }
++      this.written += offset;
++    })().catch(error => this.fail(error)).finally(() => {
++      this.writing = null;
++      if (this.paused && (this.error || this.bytes - this.written < highWater / 2)) {
++        this.paused = false;
++        this.flow(false);
++      }
++      if (this.queue.length && !this.error) this.flush();
++      else this.closeIfFinished();
++    });
++  }
++
++  fail(error) {
++    this.error = error;
++    this.queue = [];
++  }
++
+   async replay(ws, send) {
+     this.readers++;
+     try {
+       // Snapshot the upper bound synchronously with subscriber registration.
+       // Later frames are queued by the subscriber while this stream drains.
+-      const end = this.bytes - 1;
+-      if (end < 0) return;
+-      const stream = fs.createReadStream(this.file,{fd:this.fd,autoClose:false,start:0,end});
+-      const lines = readline.createInterface({input:stream,crlfDelay:Infinity});
+-      for await (const line of lines) {
+-        if (ws.readyState !== 1) break;
+-        send(ws,JSON.parse(line));
+-        while (ws.readyState === 1 && ws.bufferedAmount > 512*1024) await delay(5);
++      const end = this.bytes;
++      while (!this.error && this.written < end) await this.writing;
++      if (this.error) throw this.error;
++      const block = Buffer.allocUnsafe(Math.min(65536,end));
++      const decoder = new StringDecoder('utf8');
++      let tail = '';
++      for (let offset = 0; offset < end && ws.readyState === 1;) {
++        const { bytesRead } = await read(this.fd,block,0,Math.min(block.length,end-offset),offset);
++        if (!bytesRead) throw Error('Incomplete terminal replay');
++        offset += bytesRead;
++        const lines = (tail+decoder.write(block.subarray(0,bytesRead))).split('\n');
++        tail = lines.pop();
++        for (const line of lines) {
++          if (ws.readyState !== 1) return;
++          send(ws,JSON.parse(line));
++          while (ws.readyState === 1 && ws.bufferedAmount > highWater) await delay(5);
++        }
+       }
+-      lines.close();
++      if (ws.readyState === 1 && (tail || decoder.end())) throw Error('Incomplete terminal replay');
+     } finally {
+       this.readers--;
+-      if (this.finished && !this.readers) this.close();
++      this.closeIfFinished();
+     }
+   }
+ 
+   finish() {
+     this.finished = true;
+-    if (!this.readers) this.close();
++    this.closeIfFinished();
++    return this.closed;
+   }
+ 
+-  close() {
+-    if (this.fd == null) return;
+-    fs.closeSync(this.fd);
+-    this.fd = null;
+-    if (process.platform === 'win32') fs.rmSync(this.file,{force:true});
++  closeIfFinished() {
++    if (!this.finished || this.readers || this.writing || this.fd == null) return;
++    try {
++      fs.closeSync(this.fd);
++      if (process.platform === 'win32') fs.rmSync(this.file,{force:true});
++    } catch (error) {
++      console.warn('[Rounds] Replay cleanup:',error.code);
++    } finally {
++      this.fd = null;
++      this.onClose();
++    }
+   }
+ }
+ 
+diff --git a/server/modules/websocket/tests/round-terminal-replay.test.js b/server/modules/websocket/tests/round-terminal-replay.test.js
+new file mode 100644
+--- /dev/null
++++ b/server/modules/websocket/tests/round-terminal-replay.test.js
+@@ -0,0 +1,61 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++import test from 'node:test';
++import { TurnTerminalReplay } from '../services/round-terminal-replay.js';
++
++const socket = () => ({readyState:1,bufferedAmount:0});
++const capture = async replay => {
++  const frames = [];
++  await replay.replay(socket(),(_peer,frame) => frames.push(frame));
++  return frames;
++};
++
++async function fixture(testContext, flow) {
++  const directory = await fs.mkdtemp(path.join(os.tmpdir(),'igemini-replay-'));
++  const replay = new TurnTerminalReplay(directory,'fixture',flow);
++  testContext.after(async () => {
++    await replay.finish();
++    await fs.rm(directory,{recursive:true,force:true});
++  });
++  return replay;
++}
++
++test('two overlapping reconnects get exact ordered snapshots while writes are in flight',async context => {
++  const pressure = [];
++  const replay = await fixture(context,paused => pressure.push(paused));
++  const first = Array.from({length:900},(_,index) => index % 19
++    ? {type:'output',data:index+'测🌏'.repeat(180)+'\r\n'}
++    : {type:'round_terminal_size',sessionId:'fixture',cols:80+index%30,rows:32});
++  for (const frame of first) replay.append(frame);
++  const before = capture(replay);
++  const extra = {type:'output',data:'final 一字'};
++  replay.append(extra);
++  const after = capture(replay);
++  const closed = replay.finish();
++  assert.deepEqual(await before,first);
++  assert.deepEqual(await after,[...first,extra]);
++  await closed;
++  assert.deepEqual(pressure,[true,false]);
++  assert.equal(replay.fd,null);
++});
++
++test('closing a reader does not close the replay descriptor for another client',async context => {
++  const replay = await fixture(context);
++  const frames = Array.from({length:100},(_,index) => ({type:'output',data:String(index)}));
++  frames.forEach(frame => replay.append(frame));
++  const peer = socket();
++  await replay.replay(peer,() => { peer.readyState = 3; });
++  assert.deepEqual(await capture(replay),frames);
++});
++
++test('overload is explicit rather than reporting a partial snapshot as ready',async context => {
++  const pressure = [];
++  const replay = await fixture(context,paused => pressure.push(paused));
++  const frame = {type:'output',data:'x'.repeat(600_000)};
++  for (let index=0;index<10;index++) replay.append(frame);
++  await assert.rejects(capture(replay),/backlog/);
++  await replay.finish();
++  assert.deepEqual(pressure,[true,false]);
++});
+diff --git a/src/components/shell/hooks/useShellConnection.ts b/src/components/shell/hooks/useShellConnection.ts
+--- a/src/components/shell/hooks/useShellConnection.ts
++++ b/src/components/shell/hooks/useShellConnection.ts
+@@ -33,6 +33,7 @@
+ };
+ 
+ type UseShellConnectionResult = {
++  inputReady: boolean;
+   isConnected: boolean;
+   attached: boolean;
+   manual: boolean;
+@@ -65,6 +66,7 @@
+   const [manual, setManual] = useState(false);
+   const [attached, setAttached] = useState(false);
+   const [isConnected, setIsConnected] = useState(false);
++  const [inputReady, setInputReady] = useState(false);
+   const [isConnecting, setIsConnecting] = useState(false);
+   const connectingRef = useRef(false);
+   const forceRestartOnInitRef = useRef(false);
+@@ -97,8 +99,7 @@
+   );
+ 
+   const handleSocketMessage = useCallback(
+-    (rawPayload: string) => {
+-      const message = parseShellMessage(rawPayload);
++    (message: ReturnType<typeof parseShellMessage>) => {
+       if (!message) {
+         console.warn('[Shell] Invalid WebSocket frame');
+         return;
+@@ -135,6 +136,7 @@
+         const socket = new WebSocket(wsUrl);
+         wsRef.current = socket;
+         initializedSocket.current = null;
++        setInputReady(false);
+         setAttached(false);
+         setManual(false);
+         manualSocket.current = null;
+@@ -163,7 +165,8 @@
+             const id = selectedSessionRef.current?.id;
+             if (!isPlainShellRef.current && id && clientId) {
+               replay = terminalReplay(id, attachRoundId || null, currentTerminal,
+-                () => socket === wsRef.current && terminalRef.current === currentTerminal && selectedSessionRef.current?.id === id,
++                () => Boolean(replay) && socket === wsRef.current && socket.readyState === WebSocket.OPEN &&
++                  terminalRef.current === currentTerminal && selectedSessionRef.current?.id === id,
+                 manual => {
+                   manualSocket.current = manual ? socket : null;
+                   setManual(manual);
+@@ -175,6 +178,7 @@
+                     return;
+                   }
+                   initializedSocket.current = socket;
++                  setInputReady(true);
+                   setAttached(Boolean(attachRoundId));
+                 });
+             }
+@@ -192,7 +196,10 @@
+               clientId,
+               ...(attachRoundId ? { attach: true, roundId: attachRoundId } : {}),
+             });
+-            if (!replay) initializedSocket.current = socket;
++            if (!replay) {
++              initializedSocket.current = socket;
++              setInputReady(true);
++            }
+           }, TERMINAL_INIT_DELAY_MS);
+         };
+ 
+@@ -205,15 +212,18 @@
+             return;
+           }
+           if (frame?.type === 'error' && replay) {
++            replay = undefined;
+             initializedSocket.current = null;
++            setInputReady(false);
+             setReplayError(typeof frame.message === 'string' ? frame.message : 'round.terminalFailed');
+           }
+-          handleSocketMessage(rawPayload);
++          handleSocketMessage(frame);
+         };
+ 
+         socket.onclose = () => {
+           if (socket !== wsRef.current) return;
+           wsRef.current = null;
++          setInputReady(false);
+           setAttached(false);
+           setIsConnected(false);
+           setIsConnecting(false);
+@@ -222,6 +232,8 @@
+ 
+         socket.onerror = () => {
+           if (socket !== wsRef.current) return;
++          initializedSocket.current = null;
++          setInputReady(false);
+           setIsConnected(false);
+           setIsConnecting(false);
+           connectingRef.current = false;
+@@ -267,6 +279,7 @@
+     }
+ 
+     closeSocket();
++    setInputReady(false);
+     setAttached(false);
+     clearTerminalScreen();
+     setIsConnected(false);
+@@ -290,6 +303,7 @@
+   }, [autoConnect, connectToShell, isConnected, isConnecting, isInitialized]);
+ 
+   return {
++    inputReady,
+     attached,
+     manual,
+     replayTruncated,
+diff --git a/src/components/shell/hooks/useShellRuntime.ts b/src/components/shell/hooks/useShellRuntime.ts
+--- a/src/components/shell/hooks/useShellRuntime.ts
++++ b/src/components/shell/hooks/useShellRuntime.ts
+@@ -1,4 +1,4 @@
+-import { useCallback, useEffect, useRef } from 'react';
++import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
+ import type { FitAddon } from '@xterm/addon-fit';
+ import type { Terminal } from '@xterm/xterm';
+ 
+@@ -81,7 +81,7 @@
+     closeSocket,
+   });
+ 
+-  const { isConnected, isConnecting, attached, manual, replayTruncated, replayError, connectToShell, disconnectFromShell } = useShellConnection({
++  const { isConnected, inputReady, isConnecting, attached, manual, replayTruncated, replayError, connectToShell, disconnectFromShell } = useShellConnection({
+     wsRef,
+     terminalRef,
+     fitAddonRef,
+@@ -101,6 +101,10 @@
+     attachRoundId,
+   });
+ 
++  useLayoutEffect(() => {
++    if (terminalContainerRef.current) terminalContainerRef.current.inert = !inputReady;
++  }, [inputReady, isInitialized, minimal]);
++
+   useEffect(() => {
+     if (!isRestarting) {
+       return;
+@@ -129,6 +133,7 @@
+   }, [disconnectFromShell, isInitialized, selectedSession?.id]);
+ 
+   return {
++    inputReady,
+     sendInput,
+     attached,
+     manual,
+diff --git a/src/components/shell/types/types.ts b/src/components/shell/types/types.ts
+--- a/src/components/shell/types/types.ts
++++ b/src/components/shell/types/types.ts
+@@ -66,6 +66,7 @@
+ };
+ 
+ export type UseShellRuntimeResult = {
++  inputReady: boolean;
+   sendInput: (data: string) => void;
+   attached: boolean;
+   manual: boolean;
+diff --git a/src/components/shell/view/Shell.tsx b/src/components/shell/view/Shell.tsx
+--- a/src/components/shell/view/Shell.tsx
++++ b/src/components/shell/view/Shell.tsx
+@@ -1,4 +1,4 @@
+-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
++import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+ import { useTranslation } from 'react-i18next';
+ 
+ import '@xterm/xterm/css/xterm.css';
+@@ -67,6 +67,7 @@
+     manual,
+     replayTruncated,
+     replayError,
++    inputReady,
+     isConnected,
+     isInitialized,
+     isConnecting,
+@@ -86,8 +87,8 @@
+     onOutputRef,
+   });
+ 
+-  const terminalReadOnly = !manual && !canInput();
+-  useEffect(() => {
++  const terminalReadOnly = !inputReady || (!manual && !canInput());
++  useLayoutEffect(() => {
+     if (terminalRef.current) terminalRef.current.options.disableStdin = terminalReadOnly;
+   }, [terminalRef, isInitialized, terminalReadOnly]);
+ 
+@@ -172,25 +173,11 @@
+       setCliPromptOptions(null);
+     }
+   }, [isConnected]);
+-
+-  useEffect(() => {
+-    if (!isActive || !isInitialized || !isConnected) {
+-      return;
+-    }
+-
+-    const focusTerminal = () => {
+-      terminalRef.current?.focus();
+-    };
+ 
+-    const animationFrameId = window.requestAnimationFrame(focusTerminal);
+-    const timeoutId = window.setTimeout(focusTerminal, 0);
++  useLayoutEffect(() => {
++    if (isActive && isInitialized && inputReady) terminalRef.current?.focus();
++  }, [isActive, inputReady, isInitialized, terminalRef]);
+ 
+-    return () => {
+-      window.cancelAnimationFrame(animationFrameId);
+-      window.clearTimeout(timeoutId);
+-    };
+-  }, [isActive, isConnected, isInitialized, terminalRef]);
+-
+   const sessionDisplayName = useMemo(() => getSessionDisplayName(selectedSession, t('shell.status.newSession')), [selectedSession, t]);
+   const sessionDisplayNameShort = useMemo(
+     () => (sessionDisplayName ? sessionDisplayName.slice(0, 30) : null),
+@@ -279,7 +266,8 @@
+       })
+     : t('shell.startCli', { projectName: selectedProject.displayName });
+ 
+-  const overlayMode = !isInitialized ? 'loading' : isConnecting ? 'connecting' : !isConnected ? 'connect' : null;
++  const restoring = isConnected && !inputReady && !replayError;
++  const overlayMode = !isInitialized || restoring ? 'loading' : isConnecting ? 'connecting' : !isConnected ? 'connect' : null;
+   const overlayDescription = overlayMode === 'connecting' ? connectingDescription : readyDescription;
+ 
+   return (
+@@ -326,7 +314,7 @@
+           <ShellConnectionOverlay
+             mode={overlayMode}
+             description={overlayDescription}
+-            loadingLabel={t('shell.loading')}
++            loadingLabel={t(restoring ? 'round.terminalRestoring' : 'shell.loading')}
+             connectLabel={t('shell.actions.connect')}
+             connectTitle={t('shell.actions.connectTitle')}
+             connectingLabel={t('shell.connecting')}
+diff --git a/src/i18n/locales/en/chat.json b/src/i18n/locales/en/chat.json
+--- a/src/i18n/locales/en/chat.json
++++ b/src/i18n/locales/en/chat.json
+@@ -25,6 +25,7 @@
+     "terminal": "Original terminal",
+     "terminalReady": "Connected to original terminal",
+     "terminalConnecting": "Connecting to original terminal…",
++    "terminalRestoring": "Restoring terminal…",
+     "terminalRecent": "Only the most recent terminal output was restored.",
+     "terminalAvailable": "Original terminal available",
+     "takeoverTerminal": "Take over terminal",
+diff --git a/src/i18n/locales/zh-CN/chat.json b/src/i18n/locales/zh-CN/chat.json
+--- a/src/i18n/locales/zh-CN/chat.json
++++ b/src/i18n/locales/zh-CN/chat.json
+@@ -25,6 +25,7 @@
+     "terminal": "原终端",
+     "terminalReady": "已连接原终端",
+     "terminalConnecting": "正在连接原终端…",
++    "terminalRestoring": "正在恢复终端…",
+     "terminalRecent": "仅恢复了最近的终端滚动记录。",
+     "terminalAvailable": "原终端可用",
+     "takeoverTerminal": "接手原终端",
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -19,7 +19,7 @@
+   assert.fail('Timed out waiting for fixture condition: ' + fn.toString());
+ }
+ 
+-async function openApp(t, { shared, storageState, account = 1, home = false, projects = 1 } = {}) {
++async function openApp(t, { shared, storageState, account = 1, home = false, projects = 1, holdTerminal = false } = {}) {
+   const context = shared || await browser.newContext({ viewport: { width: 1366, height: 900 }, storageState, serviceWorkers: 'block' });
+   if (!shared) t.after(() => context.close());
+   const page = await context.newPage();
+@@ -62,7 +62,7 @@
+         peer.bindings.delete(frame.clientId);
+       } else if (frame.type === 'init' && !frame.attach) {
+         send(peer, { type: 'round_terminal_mode', mode: 'claude', sessionId });
+-        send(peer, { type: 'round_terminal_ready', sessionId, roundId: null, truncated: false });
++        if (!holdTerminal) send(peer, { type: 'round_terminal_ready', sessionId, roundId: null, truncated: false });
+       }
+     });
+   });
+@@ -101,6 +101,27 @@
+   } };
+ }
+ 
++test('terminal only takes focus and the first key after replay; early keys never get sent', async t => {
++  const app = await openApp(t,{holdTerminal:true});
++  const {page,requests,sessionId} = app;
++  await page.getByRole('button',{name:'Shell',exact:true}).click();
++  const {peer} = await until(() => requests.find(request => request.frame.type === 'init'));
++  const tty = page.locator('.xterm:visible textarea');
++  await page.getByText('Restoring terminal…',{exact:true}).waitFor();
++  assert(await tty.evaluate(element => Boolean(element.closest('[inert]'))));
++  const inputs = () => requests.filter(request => request.frame.type === 'input').map(request => request.frame.data)
++    .filter(data => data !== '\x1b[I' && data !== '\x1b[O');
++  await page.keyboard.press('x');
++  await page.keyboard.press('Enter');
++  await page.keyboard.press('Escape');
++  app.send(peer,{type:'round_terminal_ready',sessionId,roundId:null,truncated:false});
++  await until(() => tty.evaluate(element => !element.closest('[inert]') && document.activeElement === element));
++  assert.deepEqual(inputs(),[]);
++  await page.keyboard.type('z');
++  await until(() => inputs().length);
++  assert.deepEqual(inputs(),['z']);
++});
++
+ test('real composer preserves a racing draft, stops remotely and unlocks only after history is visible', async t => {
+   const app = await openApp(t);
+   const { page, requests, publish } = app;
+@@ -284,8 +305,10 @@
+   assert.equal(await stop.count(), 1);
+   for (const width of [1440, 390, 320]) {
+     await page.setViewportSize({ width, height: 800 });
+-    const rect = await stop.boundingBox();
+-    assert(rect && rect.height >= 32 && rect.x >= 0 && rect.x + rect.width <= width);
++    await until(async () => {
++      const rect = await stop.boundingBox();
++      return rect && rect.height >= 32 && rect.x >= 0 && rect.x + rect.width <= width;
++    });
+   }
+   await stop.click();
+   await until(() => requests.some(r => r.frame.type === 'round.stop' && r.frame.roundId === 'held'));

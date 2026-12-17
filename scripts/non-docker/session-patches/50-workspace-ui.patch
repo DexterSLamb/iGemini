@@ -1,0 +1,724 @@
+diff --git a/src/hooks/useProjectsState.ts b/src/hooks/useProjectsState.ts
+index a23469c..9c4b579 100644
+--- a/src/hooks/useProjectsState.ts
++++ b/src/hooks/useProjectsState.ts
+@@ -344,14 +344,16 @@ const isValidTab = (tab: string): tab is AppTab => {
+   return VALID_TABS.has(tab) || tab.startsWith('plugin:');
+ };
+ 
+-const readPersistedTab = (): AppTab => {
++const readPersistedTab = (sessionId: string): AppTab => {
+   try {
+-    const stored = localStorage.getItem('activeTab');
++    const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
++    if (navigation?.type !== 'reload' && navigation?.type !== 'back_forward') return 'chat';
++    const stored = sessionStorage.getItem('igemini.tab:' + sessionId);
+     if (stored && isValidTab(stored)) {
+       return stored as AppTab;
+     }
+   } catch {
+-    // localStorage unavailable
++    // Storage unavailable
+   }
+   return 'chat';
+ };
+@@ -367,15 +369,15 @@ export function useProjectsState({
+   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
+   const [selectedSession, setSelectedSession] = useState<ProjectSession | null>(null);
+   const [attentionSessionIds, setAttentionSessionIds] = useState<Set<string>>(new Set());
+-  const [activeTab, setActiveTab] = useState<AppTab>(readPersistedTab);
++  const [activeTab, setActiveTab] = useState<AppTab>(() => sessionId ? readPersistedTab(sessionId) : 'chat');
+ 
+   useEffect(() => {
+     try {
+-      localStorage.setItem('activeTab', activeTab);
++      if (sessionId) sessionStorage.setItem('igemini.tab:' + sessionId, activeTab);
+     } catch {
+       // Silently ignore storage errors
+     }
+-  }, [activeTab]);
++  }, [activeTab, sessionId]);
+ 
+   const [sidebarOpen, setSidebarOpen] = useState(false);
+   const [isLoadingProjects, setIsLoadingProjects] = useState(true);
+@@ -619,13 +621,6 @@ export function useProjectsState({
+     void hydrateProjectTaskMaster(selectedProject.projectId);
+   }, [hydrateProjectTaskMaster, selectedProject?.projectId]);
+ 
+-  // Auto-select the project when there is only one, so the user lands on the new session page
+-  useEffect(() => {
+-    if (!isLoadingProjects && projects.length === 1 && !selectedProject && !sessionId) {
+-      setSelectedProject(projects[0]);
+-    }
+-  }, [isLoadingProjects, projects, selectedProject, sessionId]);
+-
+   // Realtime sidebar updates. The backend pushes per-session deltas
+   // (`session_upserted`) instead of full project snapshots, so each event is
+   // a keyed upsert that can never clobber unrelated client state — no
+diff --git a/src/components/sidebar/view/subcomponents/SidebarProjectItem.tsx b/src/components/sidebar/view/subcomponents/SidebarProjectItem.tsx
+index 4382240..7c59311 100644
+--- a/src/components/sidebar/view/subcomponents/SidebarProjectItem.tsx
++++ b/src/components/sidebar/view/subcomponents/SidebarProjectItem.tsx
+@@ -112,14 +112,6 @@ export default function SidebarProjectItem({
+     onSaveProjectName(project.projectId);
+   };
+ 
+-  const selectAndToggleProject = () => {
+-    if (selectedProject?.projectId !== project.projectId) {
+-      onProjectSelect(project);
+-    }
+-
+-    toggleProject();
+-  };
+-
+   return (
+     <div className={cn('md:space-y-1', isDeleting && 'opacity-50 pointer-events-none')}>
+       <div className="md:group group">
+@@ -270,7 +262,7 @@ export default function SidebarProjectItem({
+               !isSelected &&
+               'bg-yellow-50/50 dark:bg-yellow-900/10 hover:bg-yellow-100/50 dark:hover:bg-yellow-900/20',
+           )}
+-          onClick={selectAndToggleProject}
++          onClick={toggleProject}
+         >
+           <div className="flex min-w-0 flex-1 items-center gap-3">
+             <div
+diff --git a/src/components/session-rounds/useComposerDraft.ts b/src/components/session-rounds/useComposerDraft.ts
+index 38a6cd6..78bb226 100644
+--- a/src/components/session-rounds/useComposerDraft.ts
++++ b/src/components/session-rounds/useComposerDraft.ts
+@@ -1,91 +1,131 @@
+-import { useCallback, useEffect, useState, type SetStateAction } from 'react';
++import { useCallback, useEffect, useMemo, useState, type SetStateAction } from 'react';
+ import { useAuth } from '../auth/context/AuthContext';
+-import { safeLocalStorage } from '../chat/utils/chatStorage';
++import { newRequestId } from './roundObserver';
+ 
+ type Account = string | number | null | undefined;
+ type Selection = { start: number; end: number; direction: 'forward' | 'backward' | 'none' };
+-type Draft = { text: string; images: File[]; selection?: Selection };
++type Draft = { text: string; images: File[]; revision: string; selection?: Selection; failed?: boolean };
++const drafts = new Map<string, Draft>();
+ const draftKey = (account: Account, projectId?: string, sessionId?: string | null) =>
+   JSON.stringify(['igemini.chat.draft', account == null ? null : String(account), projectId, sessionId || null]);
++const prefix = (key: string) => key + ':saved:';
++
++function revisions(key: string) {
++  try { return Object.keys(localStorage).filter(id => id.startsWith(prefix(key))).sort().reverse(); }
++  catch { return []; }
++}
+ 
+-function storeText(key: string, text: string) {
++function store(key: string, draft: Draft, text: string, durable: boolean) {
++  const previous = draft.revision;
++  draft.text = text;
++  draft.failed = false;
++  if (durable) {
++    try {
++      const next = text ? prefix(key) + Date.now() + ':' + newRequestId() : '';
++      if (next) localStorage.setItem(next, text);
++      if (previous) localStorage.removeItem(previous);
++      draft.revision = next;
++    } catch { draft.failed = true; }
++  }
+   try {
+     if (text) sessionStorage.setItem(key, text);
+     else sessionStorage.removeItem(key);
+-  } catch { /* In-memory drafts remain available. */ }
++    if (draft.revision && !draft.failed) sessionStorage.setItem(key + ':revision', draft.revision);
++    else sessionStorage.removeItem(key + ':revision');
++  } catch { /* Keep the in-memory copy. */ }
+ }
+-// File objects survive session changes and view remounts in this browser tab.
+-const drafts = new Map<string, Draft>();
+-function load(key: string, legacy?: string) {
+-  let draft = drafts.get(key);
+-  if (!draft) {
+-    let text = '';
+-    try { text = sessionStorage.getItem(key) ?? (legacy ? safeLocalStorage.getItem(legacy) || '' : ''); } catch { /* Storage unavailable */ }
+-    draft = { text, images: [] };
+-    drafts.set(key, draft);
+-  }
++
++function load(account: Account, projectId?: string, sessionId?: string | null) {
++  const key = draftKey(account, projectId, sessionId);
++  const existing = drafts.get(key);
++  if (existing) return existing;
++  const draft: Draft = { text: '', images: [], revision: '' };
++  const durable = account != null && Boolean(projectId);
++  try {
++    const remembered = sessionStorage.getItem(key + ':revision');
++    const oldKey = typeof account === 'number'
++      ? JSON.stringify(['igemini.chat.draft', account, projectId, sessionId || null]) : key;
++    const previous = sessionStorage.getItem(key) ?? sessionStorage.getItem(oldKey);
++    if (!remembered && previous) {
++      store(key, draft, previous, durable);
++      if (oldKey !== key && !draft.failed) sessionStorage.removeItem(oldKey);
++    } else if (durable) {
++      const id = remembered?.startsWith(prefix(key)) && localStorage.getItem(remembered) !== null
++        ? remembered : revisions(key)[0];
++      if (id) {
++        draft.revision = id;
++        draft.text = localStorage.getItem(id) ?? '';
++      }
++    }
++  } catch { /* Storage unavailable. */ }
++  drafts.set(key, draft);
+   return draft;
+ }
+ 
+-// Called by the new Shell session entry before navigating to its allocated app ID.
+ export function promoteComposerDraft(account: Account, projectId: string, sessionId: string) {
+   const from = draftKey(account, projectId, null);
+-  const to = draftKey(account, projectId, sessionId);
+-  const source = load(from, 'draft_input_' + projectId);
+-  const target = load(to);
++  const source = load(account, projectId, null);
++  const target = load(account, projectId, sessionId);
+   if ((!source.text && !source.images.length) || target.text || target.images.length) return;
+-  drafts.set(to, source);
+-  storeText(to, source.text);
+-  drafts.delete(from);
+-  storeText(from, '');
+-  safeLocalStorage.removeItem('draft_input_' + projectId);
++  const durable = account != null && Boolean(projectId);
++  store(draftKey(account, projectId, sessionId), target, source.text, durable);
++  target.images = source.images;
++  target.selection = source.selection;
++  if (!target.failed) {
++    store(from, source, '', durable);
++    drafts.delete(from);
++  }
+ }
+ 
+ export function useComposerDraft(projectId?: string, sessionId?: string | null) {
+   const { user } = useAuth();
+   const account = user?.id ?? user?.username;
+   const key = draftKey(account, projectId, sessionId);
+-  const legacy = !sessionId && projectId ? 'draft_input_' + projectId : undefined;
++  const durable = account != null && Boolean(projectId);
++  const draft = load(account, projectId, sessionId);
+   const [, render] = useState(0);
+-  // Preserve drafts written by versions which used a numeric account ID.
+-  if (typeof account === 'number' && !drafts.has(key)) {
+-    const oldKey = JSON.stringify(['igemini.chat.draft', account, projectId, sessionId || null]);
+-    try {
+-      const old = sessionStorage.getItem(oldKey);
+-      if (old && !sessionStorage.getItem(key)) {
+-        sessionStorage.setItem(key, old);
+-        sessionStorage.removeItem(oldKey);
+-      }
+-    } catch { /* Storage unavailable. */ }
+-  }
+-  const draft = load(key, legacy);
++  const [generation, refresh] = useState(0);
++  useEffect(() => {
++    const changed = (event: StorageEvent) => {
++      if (event.storageArea === localStorage && (!event.key || event.key.startsWith(prefix(key)))) refresh(count => count + 1);
++    };
++    window.addEventListener('storage', changed);
++    return () => window.removeEventListener('storage', changed);
++  }, [key]);
++  const saved = useMemo(() => durable ? revisions(key) : [], [key, durable, generation]);
++  const alternatives = saved.filter(id => id !== draft.revision && localStorage.getItem(id) !== null);
++  const selectRevision = (id: string) => {
++    if (!alternatives.includes(id) || draft.images.length || draft.failed) return;
++    const text = localStorage.getItem(id);
++    if (text == null) return;
++    if (draft.text && !localStorage.getItem(draft.revision)) {
++      store(key, draft, draft.text, durable);
++      if (draft.failed) { render(count => count + 1); return; }
++    }
++    draft.revision = id;
++    draft.text = text;
++    draft.selection = undefined;
++    try { sessionStorage.setItem(key, text); sessionStorage.setItem(key + ':revision', id); } catch { /* Memory remains usable. */ }
++    refresh(count => count + 1);
++  };
+   const saveSelection = useCallback((node: HTMLTextAreaElement) => {
+-    const current = load(key, legacy);
+-    if (node.value === current.text) current.selection = {
++    if (node.value === draft.text) draft.selection = {
+       start: node.selectionStart, end: node.selectionEnd, direction: node.selectionDirection,
+     };
+-  }, [key, legacy]);
++  }, [draft]);
+   const restoreSelection = useCallback((node: HTMLTextAreaElement) => {
+-    const saved = load(key, legacy).selection;
+-    if (saved) node.setSelectionRange(saved.start, saved.end, saved.direction);
+-  }, [key, legacy]);
++    if (draft.selection) node.setSelectionRange(draft.selection.start, draft.selection.end, draft.selection.direction);
++  }, [draft]);
+   const setInput = useCallback((change: SetStateAction<string>) => {
+-    const current = load(key, legacy);
+-    const text = typeof change === 'function' ? change(current.text) : change;
+-    if (current.text === text) return;
+-    drafts.set(key, { ...current, text });
+-    storeText(key, text);
+-    if (legacy) safeLocalStorage.removeItem(legacy);
+-    render(n => n + 1);
+-  }, [key, legacy]);
++    const text = typeof change === 'function' ? change(draft.text) : change;
++    if (draft.text === text && !draft.failed) return;
++    store(key, draft, text, durable);
++    render(count => count + 1);
++  }, [key, draft, durable]);
+   const setAttachedImages = useCallback((change: SetStateAction<File[]>) => {
+-    const current = load(key, legacy);
+-    drafts.set(key, { ...current, images: typeof change === 'function' ? change(current.images) : change });
+-    render(n => n + 1);
+-  }, [key, legacy]);
+-  useEffect(() => () => {
+-    const current = drafts.get(key);
+-    if (!current?.text && !current?.images.length) drafts.delete(key);
+-  }, [key]);
+-  return { key, input: draft.text, attachedImages: draft.images, setInput, setAttachedImages, saveSelection, restoreSelection };
++    draft.images = typeof change === 'function' ? change(draft.images) : change;
++    render(count => count + 1);
++  }, [draft]);
++  return { key, input: draft.text, attachedImages: draft.images, setInput, setAttachedImages, saveSelection, restoreSelection,
++    alternatives: alternatives.map(id => ({ id, preview: (localStorage.getItem(id) ?? '').slice(0, 64) })), selectRevision, saveFailed: draft.failed };
+ }
+diff --git a/src/components/chat/hooks/useChatComposerState.ts b/src/components/chat/hooks/useChatComposerState.ts
+index 61eb1ab..6d28b69 100644
+--- a/src/components/chat/hooks/useChatComposerState.ts
++++ b/src/components/chat/hooks/useChatComposerState.ts
+@@ -205,7 +205,7 @@ export function useChatComposerState({
+   setIsUserScrolledUp,
+ }: UseChatComposerStateArgs) {
+   const sessionKey = selectedSession?.id || currentSessionId || null;
+-  const { key: draftKey, input, setInput, attachedImages, setAttachedImages, saveSelection, restoreSelection } = useComposerDraft(selectedProject?.projectId, sessionKey);
++  const { key: draftKey, input, setInput, attachedImages, setAttachedImages, saveSelection, restoreSelection, alternatives, selectRevision, saveFailed } = useComposerDraft(selectedProject?.projectId, sessionKey);
+   const activeDraft = useRef<string | null>(draftKey);
+   activeDraft.current = draftKey;
+   useEffect(() => {
+@@ -1005,6 +1005,7 @@ export function useChatComposerState({
+   return {
+     saveSelection,
+     preparingSend: preparingKey === draftKey,
++    alternatives, selectRevision, saveFailed,
+     input,
+     setInput,
+     textareaRef,
+diff --git a/src/components/chat/view/ChatInterface.tsx b/src/components/chat/view/ChatInterface.tsx
+index ffff5d8..4d04342 100644
+--- a/src/components/chat/view/ChatInterface.tsx
++++ b/src/components/chat/view/ChatInterface.tsx
+@@ -146,6 +146,7 @@ function ChatInterface({
+   const roundId = roundView.state?.roundId;
+   const phase = roundView.state?.phase;
+   const scopedId = round.sessionId;
++  const answeringForm = roundView.synced && phase === 'waiting' && roundView.state?.isOwner && roundView.state.question?.mode === 'form';
+   useEffect(() => {
+     if (!scopedId || !phase) return;
+     if (phase === 'idle') onSessionIdle?.(scopedId);
+@@ -154,6 +155,7 @@ function ChatInterface({
+ 
+   const {
+     preparingSend,
++    alternatives, selectRevision, saveFailed,
+     saveSelection,
+     input,
+     setInput,
+@@ -384,7 +386,20 @@ function ChatInterface({
+             </div>
+           )}
+ 
+-          <RoundControls showStop={false} round={round} project={selectedProject} session={selectedSession} />
++          <div className="px-2 sm:px-4">
++            <div className="mx-auto max-w-[54.25rem]">
++              <RoundControls showStop={Boolean(answeringForm)} round={round} project={selectedProject} session={selectedSession} />
++              {saveFailed && <p role="alert" className="text-xs text-muted-foreground">{t('round.draftNotSaved')}</p>}
++              {alternatives.length > 0 && !answeringForm && <select
++                className="my-1 max-w-full rounded border border-border bg-background text-xs text-muted-foreground"
++                aria-label={t('round.otherDrafts')} value="" disabled={preparingSend || !round.canEditDraft() || Boolean(attachedImages.length) || saveFailed}
++                onChange={event => selectRevision(event.target.value)}>
++                <option value="" disabled>{t('round.otherDrafts')}</option>
++                {alternatives.map(({ id, preview }) => <option key={id} value={id}>{preview}</option>)}
++              </select>}
++            </div>
++          </div>
++          <div hidden={Boolean(answeringForm)}>
+           <ChatComposer
+           readOnly={preparingSend || !round.canEditDraft()}
+           submitLocked={preparingSend || !round.canStart()}
+@@ -445,7 +460,7 @@ function ChatInterface({
+           onTextareaInput={handleTextareaInput}
+           isInputFocused={isInputFocused}
+           onInputFocusChange={handleInputFocusChange}
+-          placeholder={t('input.placeholder', {
++          placeholder={!round.canEditDraft() ? t(roundView.synced && roundView.state?.roundId ? 'round.lockedInput' : 'round.unavailableInput') : t('input.placeholder', {
+             provider:
+               provider === 'cursor'
+                 ? t('messageTypes.cursor')
+@@ -458,6 +473,7 @@ function ChatInterface({
+           isTextareaExpanded={isTextareaExpanded}
+           sendByCtrlEnter={sendByCtrlEnter}
+         />
++          </div>
+         </div>
+       </div>
+ 
+diff --git a/src/components/session-rounds/RoundControls.tsx b/src/components/session-rounds/RoundControls.tsx
+index 4d49ddf..babc9ab 100644
+--- a/src/components/session-rounds/RoundControls.tsx
++++ b/src/components/session-rounds/RoundControls.tsx
+@@ -73,12 +73,16 @@ export default function RoundControls({ round, project, session, showStop = true
+     : t(state.side === 'chat' ? 'chatRunning' : 'shellRunning');
+   if (!phaseLabel && !error && !offer) return null;
+   return <section ref={controls} data-round-controls
+-    onFocusCapture={event => { focusScope.current = event.currentTarget.parentElement; }}
++    onFocusCapture={event => { focusScope.current = event.currentTarget.closest<HTMLElement>('[data-round-chat]') ?? event.currentTarget.parentElement; }}
+     onBlurCapture={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) focusScope.current = null; }}
+-    className="shrink-0 max-h-[55vh] overflow-y-auto px-3 text-xs text-muted-foreground">
+-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 py-0.5">
+-      <span role="status">{[phaseLabel, offer && t('terminalAvailable'), active && !state?.ownerConnected && t('disconnected'),
+-        active && !state?.isOwner && t('readOnly')].filter(Boolean).join(' · ')}</span>
++    className={`shrink-0 max-h-[55vh] overflow-y-auto text-xs text-muted-foreground ${round.side === 'shell' ? 'px-4' : ''}`}>
++    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 py-1">
++      <span role="status" className="inline-flex flex-wrap items-baseline gap-x-2">
++        <span className="font-medium text-foreground/80">{phaseLabel || (offer && t('terminalAvailable'))}</span>
++        {synced && active && !state?.isOwner && <span>{t('readOnly')}</span>}
++        {synced && active && !state?.isOwner && !state?.ownerConnected && <span>{t('disconnected')}</span>}
++        {phaseLabel && offer && <span>{t('terminalAvailable')}</span>}
++      </span>
+       {showStop && active && state && ['waiting', 'running'].includes(state.phase) &&
+         <Button type="button" size="sm" variant="ghost" className="h-6 px-2" disabled={pending || !synced}
+           onClick={() => void round.control('round.stop', { roundId: state.roundId })}>{t('stop')}</Button>}
+diff --git a/src/components/shell/view/Shell.tsx b/src/components/shell/view/Shell.tsx
+index 908e58e..f4c9eed 100644
+--- a/src/components/shell/view/Shell.tsx
++++ b/src/components/shell/view/Shell.tsx
+@@ -58,7 +58,7 @@ export default function Shell({
+   const sessionId = !isPlainShell ? selectedSession?.id || null : null;
+   const store = useSessionStore();
+   store.setActiveSession(sessionId);
+-  const { round } = useSessionRound(sessionId, 'shell', store.refreshFromServer);
++  const { round, view } = useSessionRound(sessionId, 'shell', store.refreshFromServer);
+   const canInput = () => !sessionId || round.canTypeInTerminal();
+   const {
+     terminalContainerRef,
+@@ -285,6 +285,12 @@ export default function Shell({
+   return (
+     <div className="dark flex h-full w-full flex-col bg-gray-900">
+       <ShellHeader
++        roundAction={sessionId && !manual && view.state?.roundId && (view.state.phase === 'running' || view.state.phase === 'waiting') ? (
++          <button type="button" className="inline-flex h-8 shrink-0 items-center rounded-md bg-red-600 px-3 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-60"
++            disabled={view.pending || !view.synced} onClick={() => void round.control('round.stop', { roundId: view.state?.roundId })}>
++            {t('round.stop')}
++          </button>
++        ) : undefined}
+         history={sessionId && !manual ? <ShellHistory messages={store.getMessages(sessionId)} /> : undefined}
+         isConnected={isConnected}
+         isInitialized={isInitialized}
+@@ -306,7 +312,7 @@ export default function Shell({
+       {replayTruncated && <p role="status" className="bg-gray-900 px-3 text-sm text-gray-200">{t('round.terminalRecent', { defaultValue: 'Only the most recent terminal output was restored.' })}</p>}
+       {replayError && <p role="alert" className="bg-gray-900 px-3 text-sm text-gray-200">{t(replayError, { defaultValue: replayError })}</p>}
+       {sessionId && !manual && <>
+-        <RoundControls round={round} session={selectedSession} project={selectedProject} />
++        <RoundControls showStop={false} round={round} session={selectedSession} project={selectedProject} />
+         <ShellPeerTurn key={sessionId} round={round} messages={store.getSessionSlot(sessionId)?.serverMessages ?? []} />
+       </>}
+       <div className="relative flex-1 overflow-hidden p-2">
+diff --git a/src/components/shell/view/subcomponents/ShellHeader.tsx b/src/components/shell/view/subcomponents/ShellHeader.tsx
+index 8bdd35a..d9a4b83 100644
+--- a/src/components/shell/view/subcomponents/ShellHeader.tsx
++++ b/src/components/shell/view/subcomponents/ShellHeader.tsx
+@@ -18,6 +18,7 @@ type ShellHeaderProps = {
+   restartTitle: string;
+   disableRestart: boolean;
+   history?: ReactNode;
++  roundAction?: ReactNode;
+ };
+ 
+ export default function ShellHeader({
+@@ -37,10 +38,11 @@ export default function ShellHeader({
+   restartTitle,
+   disableRestart,
+   history,
++  roundAction,
+ }: ShellHeaderProps) {
+   return (
+     <div className="flex-shrink-0 border-b border-gray-700 bg-gray-800 px-4 py-2">
+-      <div className="flex items-center justify-between">
++      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+         <div className="flex items-center space-x-2">
+           <div className={`h-2 w-2 rounded-full ${isConnected ? 'bg-green-500' : 'bg-red-500'}`} />
+ 
+@@ -55,13 +57,14 @@ export default function ShellHeader({
+           {isRestarting && <span className="text-xs text-blue-400">{statusRestartingText}</span>}
+         </div>
+ 
+-        <div className="flex items-center gap-2">
++        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+           {history}
++          {roundAction}
+           {isConnected && (
+             <button
+               type="button"
+               onClick={onDisconnect}
+-              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-red-600 px-3 text-xs font-medium text-white transition-colors hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-red-400/70 focus:ring-offset-2 focus:ring-offset-gray-800"
++              className={`inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-gray-800 ${roundAction ? 'border border-gray-600 text-gray-200 hover:bg-gray-700 focus:ring-gray-400' : 'bg-red-600 text-white hover:bg-red-700 focus:ring-red-400/70'}`}
+               title={disconnectTitle}
+             >
+               <X className="h-3.5 w-3.5" aria-hidden="true" />
+diff --git a/src/i18n/locales/en/chat.json b/src/i18n/locales/en/chat.json
+index 95e9556..6d64428 100644
+--- a/src/i18n/locales/en/chat.json
++++ b/src/i18n/locales/en/chat.json
+@@ -10,9 +10,13 @@
+     "stopped": "Turn stopped",
+     "error": "Turn ended with an error",
+     "waiting": "Waiting for an answer",
+-    "chatRunning": "Chat turn in progress",
+-    "shellRunning": "Shell turn in progress",
+-    "disconnected": "Operator disconnected",
++    "chatRunning": "Chat is working",
++    "shellRunning": "Shell is working",
++    "disconnected": "The other window disconnected",
++    "lockedInput": "Read only until this turn is synced",
++    "unavailableInput": "Waiting for the conversation to be ready…",
++    "otherDrafts": "Other drafts for this conversation",
++    "draftNotSaved": "This draft could not be saved. Copy it before closing this window.",
+     "readOnly": "Read only",
+     "stop": "Stop turn",
+     "takeover": "Take over turn",
+diff --git a/src/i18n/locales/zh-CN/chat.json b/src/i18n/locales/zh-CN/chat.json
+index 3e6ce6c..4c759c4 100644
+--- a/src/i18n/locales/zh-CN/chat.json
++++ b/src/i18n/locales/zh-CN/chat.json
+@@ -10,9 +10,13 @@
+     "stopped": "本轮已停止",
+     "error": "本轮出错",
+     "waiting": "本轮正在等待作答",
+-    "chatRunning": "普通聊天正在运行本轮",
+-    "shellRunning": "Shell 正在运行本轮",
+-    "disconnected": "操作端已断开",
++    "chatRunning": "聊天正在处理",
++    "shellRunning": "Shell 正在处理",
++    "disconnected": "另一窗口已断开",
++    "lockedInput": "本轮同步后可继续输入",
++    "unavailableInput": "正在等待会话就绪…",
++    "otherDrafts": "此会话的其他草稿",
++    "draftNotSaved": "草稿未能保存，请在关闭窗口前复制。",
+     "readOnly": "只读",
+     "stop": "停止本轮",
+     "takeover": "接手本轮",
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index 1137a61..18c6966 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
+ 
+ const { chromium } = await import(process.env.IGEMINI_TEST_PLAYWRIGHT || 'playwright');
+ let browser;
+-before(async () => { browser = await chromium.launch({ headless: true }); });
++before(async () => { browser = await chromium.launch({ executablePath: process.env.IGEMINI_TEST_CHROMIUM, headless: true }); });
+ after(async () => { await browser?.close(); });
+ 
+ async function until(fn) {
+@@ -19,9 +19,9 @@ async function until(fn) {
+   assert.fail('Timed out waiting for fixture condition: ' + fn.toString());
+ }
+ 
+-async function openApp(t) {
+-  const context = await browser.newContext({ viewport: { width: 1366, height: 900 }, serviceWorkers: 'block' });
+-  t.after(() => context.close());
++async function openApp(t, { shared, storageState, account = 1, home = false, projects = 1 } = {}) {
++  const context = shared || await browser.newContext({ viewport: { width: 1366, height: 900 }, storageState, serviceWorkers: 'block' });
++  if (!shared) t.after(() => context.close());
+   const page = await context.newPage();
+   page.setDefaultTimeout(6000);
+   const errors = [];
+@@ -46,6 +46,7 @@ async function openApp(t) {
+   await page.addInitScript(() => {
+     localStorage.setItem('auth-token', 'fixture.mock.token');
+     localStorage.setItem('userLanguage', 'en');
++    localStorage.setItem('activeTab', 'shell');
+   });
+   await page.routeWebSocket('**/*', ws => {
+     const peer = { ws, bindings: new Map(), closed: false };
+@@ -79,9 +80,10 @@ async function openApp(t) {
+     }
+     const json = data => route.fulfill({ json: data });
+     if (path === '/api/auth/status') return json({ needsSetup: false });
+-    if (path === '/api/auth/user') return json({ user: { id: 1, username: 'fixture' } });
++    if (path === '/api/auth/user') return json({ user: { id: account, username: 'fixture' + account } });
+     if (path === '/api/user/onboarding-status') return json({ hasCompletedOnboarding: true });
+-    if (path === '/api/projects') return json([project]);
++    if (path === '/api/projects') return json(Array.from({ length: projects }, (_, index) => index
++      ? { ...project, projectId: 'p' + (index + 1), displayName: 'Second', sessions: [] } : project));
+     if (path === '/api/projects/p1/sessions') return json({ sessions: project.sessions });
+     if (path === '/api/session-copies') return json({ copies: [] });
+     if (path.endsWith('/messages')) {
+@@ -90,9 +92,9 @@ async function openApp(t) {
+     }
+     return json({});
+   });
+-  await page.goto(origin + '/session/' + sessionId);
+-  await until(() => requests.find(({ frame }) => frame.type === 'round.observe' && frame.side === 'chat'));
+-  return { page, requests, sessionId, publish, send, body, messages, holdReads() {
++  await page.goto(home ? origin : origin + '/session/' + sessionId);
++  if (!home) await until(() => requests.find(({ frame }) => frame.type === 'round.observe' && frame.side === 'chat'));
++  return { page, context, origin, requests, sessionId, publish, send, body, messages, holdReads() {
+     let release;
+     readBarrier = new Promise(resolve => { release = resolve; });
+     return () => { readBarrier = null; release(); };
+@@ -185,3 +187,113 @@ test('operator reconnect, explicit handoff, and raw menu keys use the original t
+   assert.equal(requests.filter(r => r.frame.type === 'round.takeover').length, 1);
+   assert.equal(requests.filter(r => r.frame.type === 'init').length, 1);
+ });
++
++for (const projects of [0, 1, 2]) test('cold start with ' + projects + ' projects does not start a session or Shell', async t => {
++  const { page, requests } = await openApp(t, { home: true, projects });
++  const landing = page.getByRole('heading', { name: 'Choose Your Project' });
++  await landing.waitFor();
++  if (projects) {
++    await page.getByTitle('Fixture', { exact: true }).filter({ visible: true }).first().click();
++    await landing.waitFor();
++    assert.equal(await page.locator('.chat-composer-shell:visible').count(), 0);
++    await page.getByRole('button', { name: 'New Session', exact: true }).first().click();
++    await page.locator('.chat-composer-shell textarea:visible').waitFor();
++  }
++  assert(!requests.some(r => ['init', 'chat.send'].includes(r.frame.type)));
++});
++
++test('quit and reopen restores scoped drafts; divergent windows never overwrite or send each other', async t => {
++  const first = await openApp(t);
++  const input = page => page.locator('.chat-composer-shell textarea:visible');
++  await until(() => input(first.page).isEditable());
++  await input(first.page).fill('original');
++  const second = await openApp(t, { shared: first.context });
++  await until(() => input(second.page).isEditable());
++  assert.equal(await input(second.page).inputValue(), 'original');
++  await input(first.page).fill('draft from A');
++  await input(second.page).fill('draft from B');
++  assert.equal(await input(first.page).inputValue(), 'draft from A');
++  const storageState = await first.context.storageState();
++  await first.context.close();
++  const cold = await openApp(t, { home: true, storageState });
++  await cold.page.getByRole('heading', { name: 'Choose Your Project' }).waitFor();
++  await cold.page.getByTitle('Fixture', { exact: true }).filter({ visible: true }).first().click();
++  await cold.page.getByRole('button', { name: 'New Session', exact: true }).first().click();
++  assert.equal(await input(cold.page).inputValue(), '');
++  await input(cold.page).fill('unallocated');
++  await cold.page.getByRole('link', { name: /Mock conversation/ }).first().click();
++  await until(async () => (await input(cold.page).inputValue()).startsWith('draft from'));
++  const current = await input(cold.page).inputValue();
++  const alternate = current === 'draft from A' ? 'draft from B' : 'draft from A';
++  const picker = cold.page.getByLabel('Other drafts for this conversation');
++  await picker.selectOption({ label: alternate });
++  assert.equal(await input(cold.page).inputValue(), alternate);
++  await input(cold.page).fill('');
++  await picker.selectOption({ label: current });
++  assert.equal(await input(cold.page).inputValue(), current);
++  await cold.page.reload();
++  await until(async () => await input(cold.page).inputValue() === current);
++  const different = await openApp(t, { account: 2, storageState });
++  assert.equal(await input(different.page).inputValue(), '');
++  assert.equal(await different.page.getByLabel('Other drafts for this conversation').count(), 0);
++  assert(![first, second, cold, different].some(app => app.requests.some(r => r.frame.type === 'chat.send')));
++});
++
++test('status follows composer width; the active question replaces rather than stacks input areas', async t => {
++  const { page, publish } = await openApp(t);
++  const input = page.locator('.chat-composer-shell textarea:visible');
++  await until(() => input.isEditable());
++  await input.fill('held draft');
++  let revision = 0;
++  for (const width of [1440, 390]) {
++    await page.setViewportSize({ width, height: 900 });
++    publish({ revision, phase: 'running', side: 'shell', roundId: 'one', ownerConnected: false });
++    await until(async () => !await input.isEditable());
++    const stats = await page.evaluate(() => {
++      const status = document.querySelector('[data-round-controls]').getBoundingClientRect();
++      const composer = document.querySelector('.chat-composer-shell form').getBoundingClientRect();
++      return [status.left - composer.left, status.right - composer.right, document.documentElement.scrollWidth - innerWidth];
++    });
++    assert(stats.every(delta => Math.abs(delta) <= 2), JSON.stringify(stats));
++    assert.equal(await page.getByRole('button', { name: 'Stop turn' }).count(), 1);
++    publish({ revision, phase: 'waiting', side: 'shell', roundId: 'one', ownerConnected: true, isOwner: true,
++      question: { mode: 'form', id: 'q', toolName: 'AskUserQuestion', input: { question: 'Test question?' } } });
++    await page.getByRole('textbox', { name: 'Test question?' }).waitFor();
++    assert.equal(await input.count(), 0);
++    assert.equal(await page.getByRole('button', { name: 'Stop turn' }).count(), 1);
++    publish({ revision: ++revision });
++    await until(() => input.isEditable());
++    assert.equal(await input.inputValue(), 'held draft');
++  }
++});
++
++test('explicit Shell reload restores only that tab; stop and disconnect are distinct actions', async t => {
++  const { page, origin, requests, publish, sessionId } = await openApp(t);
++  const terminal = page.locator('.xterm:visible').first();
++  await page.getByRole('button', { name: 'Shell', exact: true }).click();
++  await terminal.waitFor();
++  await until(() => requests.some(r => r.frame.type === 'init'));
++  await page.reload();
++  await terminal.waitFor();
++  await until(() => requests.filter(r => r.frame.type === 'init').length >= 2);
++  publish({ phase: 'running', side: 'chat', roundId: 'held', ownerConnected: false });
++  const stop = page.getByRole('button', { name: 'Stop turn', exact: true });
++  const disconnect = page.getByRole('button', { name: 'Disconnect', exact: true });
++  await stop.waitFor();
++  await disconnect.waitFor();
++  assert.equal(await stop.count(), 1);
++  for (const width of [1440, 390, 320]) {
++    await page.setViewportSize({ width, height: 800 });
++    const rect = await stop.boundingBox();
++    assert(rect && rect.height >= 32 && rect.x >= 0 && rect.x + rect.width <= width);
++  }
++  await stop.click();
++  await until(() => requests.some(r => r.frame.type === 'round.stop' && r.frame.roundId === 'held'));
++  assert(await disconnect.isVisible(), 'stopping a turn must not disconnect the terminal');
++  const before = requests.filter(r => r.frame.type === 'init').length;
++  await page.goto(origin);
++  await page.getByRole('heading', { name: 'Choose Your Project' }).waitFor();
++  await page.goto(origin + '/session/' + sessionId);
++  await page.locator('.chat-composer-shell textarea:visible').waitFor();
++  assert.equal(requests.filter(r => r.frame.type === 'init').length, before);
++});
+diff --git a/tests/session-round-ui/live.mjs b/tests/session-round-ui/live.mjs
+index de0ebb6..fe046ca 100644
+--- a/tests/session-round-ui/live.mjs
++++ b/tests/session-round-ui/live.mjs
+@@ -372,11 +372,13 @@ try {
+   await startService(cli);
+   token = (await request('/api/auth/register', { username: 'fixture', password: randomUUID() })).token;
+   await request('/api/user/complete-onboarding', {});
+-  browser = await chromium.launch({ headless: true, args:['--disable-webgl'] });
++  browser = await chromium.launch({ executablePath: process.env.IGEMINI_TEST_CHROMIUM, headless: true, args:['--disable-webgl'] });
+   if (!(await request('/api/projects')).some(p=>p.path===project)) await request('/api/projects/create-project',{path:project});
+   const empty = await windowFor(null);
+   try {
+     await empty.page.getByTitle('Round UI Fixture',{exact:true}).filter({visible:true}).first().click();
++    await empty.page.getByRole('heading', { name: 'Choose Your Project' }).waitFor();
++    await empty.page.getByRole('button', { name: 'New Session', exact: true }).first().click();
+     const beforeOpen = messageRequests;
+     await empty.page.getByRole('button',{name:'Shell',exact:true}).click();
+     await assertSlashMenu(empty,until,()=>messageRequests);
+diff --git a/tests/session-round-ui/native-terminal.mjs b/tests/session-round-ui/native-terminal.mjs
+index e684bba..0fd33a1 100644
+--- a/tests/session-round-ui/native-terminal.mjs
++++ b/tests/session-round-ui/native-terminal.mjs
+@@ -29,8 +29,18 @@ export async function menuAppearance(page) {
+       const text = row.textContent.replaceAll('\xa0',' ');
+       const option = /^\s*(\/[a-z][a-z-]+)\s{2,}\S/.exec(text);
+       if (!option) return [];
+-      const spans = [...row.querySelectorAll('span')].filter(span => span.textContent.trim());
+-      return [[option[1], ...spans.map(el => [el.className, el.getAttribute('style')])]];
++      const start = text.indexOf(option[1]), end = start + option[1].length;
++      const nodes = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
++      const cells = [];
++      let offset = 0;
++      for (let node = nodes.nextNode(); node && offset < end; node = nodes.nextNode()) {
++        const next = offset + node.textContent.length;
++        const style = getComputedStyle(node.parentElement);
++        for (let column = Math.max(start, offset); column < Math.min(end, next); column++)
++          cells.push([style.color, style.backgroundColor, style.fontWeight]);
++        offset = next;
++      }
++      return [[option[1], cells]];
+     }));
+ }
+ 

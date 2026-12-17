@@ -1,0 +1,172 @@
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+--- a/server/modules/websocket/services/round-shell.js
++++ b/server/modules/websocket/services/round-shell.js
+@@ -100,6 +100,7 @@
+     const state = nativeStatus(proc);
+     if (state?.status !== 'idle' || state.statusUpdatedAt < pressed ||
+         (previous?.status === 'idle' && state.statusUpdatedAt <= previous.statusUpdatedAt)) return;
++    job.idleAfterEscape = true;
+     job.outcome = 'stopped';
+     void finish(job);
+   };
+@@ -141,10 +142,10 @@
+   return job;
+ }
+ 
+-async function waitForInterruption(scope,promptId,until,pending) {
++async function waitForInterruption(scope,promptId,until,pending,idleAfterEscape=false) {
+   let pause = 32;
+   while (pending()) {
+-    if (await hasNativeInterruption(scope,promptId)) return true;
++    if (await hasNativeInterruption(scope,promptId,idleAfterEscape)) return true;
+     const remaining = until-Date.now();
+     if (remaining <= 0 || !pending()) break;
+     await delay(Math.min(remaining,pause));
+@@ -164,13 +165,13 @@
+   job.finishing = finishRound(run,job.outcome,async () => {
+     if (job.nativePromptId && Date.now() < flushUntil && !job.interruptionRecorded) {
+       job.interruptionRecorded = await waitForInterruption(job.scope,job.nativePromptId,flushUntil,
+-        () => !run.stopped && currentRound(term.id) === run);
++        () => !run.stopped && currentRound(term.id) === run,job.idleAfterEscape);
+     }
+     return syncTranscript(job.scope,{
+       expectUser: Date.now() < flushUntil,
+       expectAssistant: job.outcome === 'completed' && !run.stopped && !!term.proc && !term.proc.exited,
+       lastAssistant:job.lastAssistant, afterPromptId:job.nativePromptId,
+-      stopAtInterruption:job.outcome === 'stopped' && !run.stopped
++      stopAtInterruption:job.outcome === 'stopped' && !run.stopped, idleAfterEscape:job.idleAfterEscape
+     });
+   });
+   await job.finishing;
+diff --git a/server/modules/websocket/services/round-transcript.js b/server/modules/websocket/services/round-transcript.js
+--- a/server/modules/websocket/services/round-transcript.js
++++ b/server/modules/websocket/services/round-transcript.js
+@@ -133,15 +133,41 @@
+   return linked !== false && referenced !== false && (linked === true || referenced === true);
+ }
+ 
+-export async function hasNativeInterruption(scope,promptId) {
++function earlyInterruptReceipt(promptId) {
++  let parent = null;
++  let started = false;
++  return record => {
++    const follows = parent !== null && record.parentUuid === parent;
++    const content = record.message?.content;
++    const validId = typeof record.uuid === 'string' && uuid.test(record.uuid);
++    const receipt = follows && record.type === 'user' && record.promptId === promptId &&
++      record.session_id === record.sessionId && record.entrypoint === 'cli' && record.isSidechain === false &&
++      validId && record.message?.role === 'user' && !Object.hasOwn(record,'interruptedMessageId') &&
++      !record.isMeta && !Object.hasOwn(record,'origin') && !Object.hasOwn(record,'promptSource') && !Object.hasOwn(record,'permissionMode') &&
++      Array.isArray(content) && content.length === 1 && content[0]?.type === 'text' &&
++      content[0].text === '[Request interrupted by user]';
++    if (!started && record.type === 'user' && record.promptId === promptId && record.origin?.kind === 'human' &&
++        record.promptSource === 'typed' && record.message?.role === 'user' && validId) {
++      started = true;
++      parent = record.uuid;
++    } else {
++      parent = follows && record.type === 'attachment' && (!record.promptId || record.promptId === promptId) &&
++        validId ? record.uuid : null;
++    }
++    return receipt;
++  };
++}
++
++export async function hasNativeInterruption(scope,promptId,idleAfterEscape=false) {
+   if (typeof promptId !== 'string' || !promptId) return false;
+   const file = transcriptFile(scope);
+   if (!file) return false;
+   const locate = trackPrompt(promptId);
+   const messages = new Map();
++  const early = idleAfterEscape ? earlyInterruptReceipt(promptId) : null;
+   let found = false;
+   await scanTranscript(file,scope,record => {
+-    found = isNativeInterruption(record,locate(record).linked,messages);
++    found = isNativeInterruption(record,locate(record).linked,messages) || !!early?.(record);
+     return found;
+   });
+   return found;
+@@ -149,7 +175,7 @@
+ 
+ const terminalReasons = new Set(['end_turn','stop_sequence','max_tokens','refusal']);
+ 
+-export async function syncTranscript(scope, {expectAssistant=false,expectUser=false,lastAssistant,afterPromptId,stopAtInterruption=false}={}) {
++export async function syncTranscript(scope, {expectAssistant=false,expectUser=false,lastAssistant,afterPromptId,stopAtInterruption=false,idleAfterEscape=false}={}) {
+   const file = transcriptFile(scope);
+   if (!file) {
+     if (expectAssistant || expectUser) throw Error('Waiting for the native transcript');
+@@ -161,12 +187,13 @@
+   }
+   const locate = afterPromptId ? trackPrompt(afterPromptId) : null;
+   const messages = stopAtInterruption && typeof afterPromptId === 'string' && afterPromptId ? new Map() : null;
++  const early = messages && idleAfterEscape ? earlyInterruptReceipt(afterPromptId) : null;
+   let interrupted = false;
+   let user = false, assistant = false, finalMessage;
+   const parts = [];
+   const offset = await scanTranscript(file,scope,record => {
+     const leg = locate?.(record);
+-    interrupted = !!messages && isNativeInterruption(record,leg.linked,messages);
++    interrupted = !!messages && (isNativeInterruption(record,leg.linked,messages) || !!early?.(record));
+     const matches = !leg || leg.matches || interrupted;
+     if (!record.message || (record.type !== 'user' && record.type !== 'assistant')) return;
+     if (user && !matches) return;
+diff --git a/server/modules/websocket/tests/round-transcript-boundary.test.js b/server/modules/websocket/tests/round-transcript-boundary.test.js
+--- a/server/modules/websocket/tests/round-transcript-boundary.test.js
++++ b/server/modules/websocket/tests/round-transcript-boundary.test.js
+@@ -48,6 +48,57 @@
+   ({...user('marker',promptId,parentUuid,'[Request interrupted by user]'),interruptedMessageId});
+ const completed = {afterPromptId:'B',expectAssistant:true,lastAssistant:'final'};
+ 
++function earlyFixture() {
++  const testCase = fixture();
++  const promptId = randomUUID(), rootId = randomUUID(), leaf = randomUUID();
++  const prompt = {...user(rootId,promptId,null),origin:{kind:'human'},promptSource:'typed'};
++  const attachment = {type:'attachment',uuid:leaf,parentUuid:rootId};
++  const receipt = {...user(randomUUID(),promptId,leaf,[{type:'text',text:'[Request interrupted by user]'}]),
++    session_id:testCase.scope.nativeId,entrypoint:'cli',isSidechain:false};
++  return {...testCase,promptId,prompt,attachment,receipt};
++}
++
++test('native pre-output receipt only shortens confirmed idle and bounds the stopped turn',async () => {
++  const {scope,file,line,append,promptId,prompt,attachment,receipt} = earlyFixture();
++  append(prompt,attachment);
++  const secondAttachment = {...attachment,uuid:randomUUID(),parentUuid:attachment.uuid};
++  append(secondAttachment);
++  receipt.parentUuid=secondAttachment.uuid;
++  fs.appendFileSync(file,line(receipt));
++  assert.equal(await hasNativeInterruption(scope,promptId,true),false);
++  fs.appendFileSync(file,'\n');
++  const boundary = fs.statSync(file).size;
++  append(user(randomUUID(),randomUUID(),receipt.uuid,'next turn'));
++  assert.equal(await hasNativeInterruption(scope,promptId),false);
++  assert.equal(await hasNativeInterruption(scope,promptId,true),true);
++  const result = await syncTranscript(scope,{afterPromptId:promptId,expectUser:true,stopAtInterruption:true,idleAfterEscape:true});
++  assert.equal(result.offset,boundary);
++  assert.equal(result.hasConversation,false);
++});
++
++test('unreferenced text is not evidence for another branch, a typed lookalike, or an unflushed answer',async () => {
++  for (const variant of ['unanchored','foreign','branch','typed','null-origin','meta','string','assistant','other-turn','side','bare-attachment','no-receipt']) {
++    const {scope,append,promptId,prompt,attachment,receipt} = earlyFixture();
++    if (variant!=='unanchored') append(prompt);
++    if (variant==='bare-attachment') attachment.parentUuid=randomUUID();
++    append(attachment);
++    if (variant==='foreign') receipt.session_id=randomUUID();
++    if (variant==='branch') receipt.parentUuid=randomUUID();
++    if (variant==='typed') Object.assign(receipt,{origin:{kind:'human'},promptSource:'typed',permissionMode:'bypassPermissions'});
++    if (variant==='null-origin') receipt.origin=null;
++    if (variant==='meta') append({type:'system',uuid:randomUUID(),parentUuid:attachment.uuid});
++    if (variant==='string') receipt.message.content='[Request interrupted by user]';
++    if (variant==='assistant') {
++      const partial = answer(randomUUID(),attachment.uuid,'partial',null);
++      append(partial); receipt.parentUuid=partial.uuid;
++    }
++    if (variant==='other-turn') receipt.promptId=randomUUID();
++    if (variant==='side') receipt.isSidechain=true;
++    if (variant!=='no-receipt') append(receipt);
++    assert.equal(await hasNativeInterruption(scope,promptId,true),false,variant);
++  }
++});
++
+ test('both expectations wait for the target prompt, not a previous turn or sidechain',async () => {
+   const {scope,append} = fixture();
+   append(user('old','A',null),answer('old-answer','old','final'),

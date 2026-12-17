@@ -38,6 +38,7 @@ $ClaudeVerifier = Join-Path $RepoRoot 'scripts\common\verify-claude-code.mjs'
 $ProductIdentityPatch = Join-Path $RepoRoot 'scripts\common\patch-cloudcli-product-identity.py'
 $ProductSystemPrompt = Join-Path $RepoRoot 'scripts\common\igemini-system-prompt.md'
 $ShellIdentityPatch = Join-Path $RepoRoot 'scripts\common\patch-cloudcli-shell-identity.py'
+$SessionPatchDir = Join-Path $RepoRoot 'scripts\non-docker'
 $SingleProviderPatch = Join-Path $RepoRoot 'scripts\common\patch-cloudcli-single-provider.py'
 $RuntimePruner = Join-Path $RepoRoot 'scripts\common\prune-cloudcli-runtime.mjs'
 $PythonRuntimePruner = Join-Path $RepoRoot 'scripts\common\prune-python-runtime.py'
@@ -165,6 +166,8 @@ try {
   if($LASTEXITCODE -ne 0){ throw 'iGemini Shell 原生产品身份补丁失败' }
   & $PyExe $SingleProviderPatch $ccBuild
   if($LASTEXITCODE -ne 0){ throw 'iGemini 单助手产品补丁失败' }
+  & $PyExe (Join-Path $SessionPatchDir 'apply-session-patches.py') $ccBuild
+  if($LASTEXITCODE -ne 0){ throw 'iGemini 会话补丁失败' }
   $env:ELECTRON_SKIP_BINARY_DOWNLOAD = '1'                            # WebView2 壳不用 Electron 二进制
   $env:VITE_IGEMINI_VERSION = $Version                               # 网页关于/更新提示使用 iGemini 产品版本
   Native { & $NpmCmd ci } 'npm ci'                                   # 严格按 lockfile，比 npm install 可靠
@@ -322,6 +325,7 @@ Copy-Item (Join-Path $Installer 'launcher.vbs') (Join-Path $Stage 'launcher.vbs'
 Copy-Item $ClaudeMd (Join-Path $Stage 'deployed-claude-md.md') -Force
 # 法务：AGPL 要求随二进制提供对应源码获取方式；许可证正文和共享白标 patch 随包携带。
 Copy-Item $Patch (Join-Path $Stage 'legal\igemini-claudecodeui.patch') -Force
+Copy-Item (Join-Path $SessionPatchDir 'session-patches') (Join-Path $Stage 'legal') -Recurse -Force
 # AGPL 全文：用【仓库内置】的（gnu.org 大陆不可达；URL 占位不满足 AGPL「随附完整许可证正文」要求）
 Copy-Item (Join-Path $Installer 'LICENSE-AGPL-3.0.txt') (Join-Path $Stage 'legal\LICENSE-AGPL-3.0.txt') -Force
 @"

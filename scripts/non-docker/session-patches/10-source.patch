@@ -1,0 +1,1419 @@
+diff --git a/server/modules/session-copies/source.ts b/server/modules/session-copies/source.ts
+new file mode 100644
+index 0000000..9c5f702
+--- /dev/null
++++ b/server/modules/session-copies/source.ts
+@@ -0,0 +1,1018 @@
++import { createHash } from 'node:crypto';
++import { constants } from 'node:fs';
++import { lstat, open, readdir, realpath } from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++import { createInterface } from 'node:readline';
++
++export type SourceProvider = 'claude' | 'codex';
++export interface SourceSession {
++  provider: SourceProvider;
++  sourceId: string;
++  projectPath: string;
++  title: string;
++  archived: boolean;
++  /** ISO instant, or empty when the source did not record one. */
++  lastActivity: string;
++}
++export interface SourceAttachment {
++  id: string;
++  name: string;
++  mimeType: string;
++  missing: boolean;
++  dataBase64?: string;
++}
++export interface SourceMessage {
++  /** Native UUID/item/call identity, or a reproducible event identity for id-less records. */
++  id: string;
++  parentId?: string;
++  role: 'user' | 'assistant' | 'tool';
++  kind: 'text' | 'tool_use' | 'tool_result';
++  text: string;
++  timestamp: string;
++  toolName?: string;
++  toolCallId?: string;
++  attachments: SourceAttachment[];
++}
++export interface SourceTurn {
++  id: string;
++  status: 'completed' | 'stopped' | 'error';
++  messages: SourceMessage[];
++}
++export interface SourceChild {
++  sourceId: string;
++  missing: boolean;
++  turns: SourceTurn[];
++  incomplete: boolean;
++  running: boolean;
++  children: SourceChild[];
++}
++export interface SourceHistory extends SourceSession {
++  turns: SourceTurn[];
++  children: SourceChild[];
++  incomplete: boolean;
++  running: boolean;
++  /** Explicit user-created fork and last inherited native event/turn if known. */
++  lineage?: { sourceId: string; boundaryId?: string };
++  tokenUsage?: { used: number; total: number };
++}
++
++// JSONL rows belong to several CLI versions. Narrow scalar fields at use sites.
++type Row = Record<string, any>;
++const obj = (x: unknown): Row => x && typeof x === 'object' && !Array.isArray(x) ? x : {};
++const str = (x: unknown): string => typeof x === 'string' ? x : '';
++const array = (x: unknown): any[] => Array.isArray(x) ? x : [];
++const iso = (x: unknown) => {
++  const n = typeof x === 'number' ? x : Date.parse(str(x));
++  return Number.isFinite(n) && Math.abs(n) <= 8.64e15 ? new Date(n).toISOString() : '';
++};
++const hash = (x: string | Buffer) => createHash('sha256').update(x).digest('hex');
++function contained(root: string, file: string) {
++  const rel = path.relative(root, file);
++  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
++}
++function asText(content: unknown): string {
++  if (typeof content === 'string') return content;
++  return array(content).map(block => str(block?.text)).filter(Boolean).join('\n');
++}
++function display(value: unknown): string {
++  return typeof value === 'string' ? value : JSON.stringify(value ?? '');
++}
++function isAbsent(e: unknown) { return (e as NodeJS.ErrnoException).code === 'ENOENT'; }
++
++async function openRegular(file: string, root: string) {
++  if (!contained(root, await realpath(file))) throw new Error('File outside selected source');
++  const fd = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
++  try {
++    const stat = await fd.stat();
++    if (!stat.isFile()) throw new Error('Expected a regular source file');
++    return { fd, stat };
++  } catch (e) { await fd.close(); throw e; }
++}
++async function* lines(file: string, root: string): AsyncGenerator<Row> {
++  const { fd, stat } = await openRegular(file, root);
++  // A concurrent append belongs to the next manual update.
++  try {
++    if (!stat.size) return;
++    const stream = fd.createReadStream({ end: stat.size - 1, autoClose: false, encoding: 'utf8' });
++    const input = createInterface({ input: stream, crlfDelay: Infinity });
++    try {
++      for await (const line of input) {
++        if (!line.trim()) continue;
++        let row: Row;
++        try { row = obj(JSON.parse(line)); }
++        catch { row = { type: '__unreadable_line' }; }
++        yield row;
++      }
++      if ((await fd.stat()).size < stat.size) throw new Error('Source was truncated during import');
++    } finally { input.close(); stream.destroy(); }
++  } finally { await fd.close(); }
++}
++async function* files(dir: string, failed: (file: string) => void): AsyncGenerator<string> {
++  let entries;
++  try { entries = await readdir(dir, { withFileTypes: true }); }
++  catch { failed(dir); return; }
++  for (const entry of entries) {
++    const file = path.join(dir, entry.name);
++    if (entry.isDirectory() && !['.git', 'node_modules', 'file-history', 'tool-results', 'memory', 'assets', 'attachments'].includes(entry.name)) {
++      yield* files(file, failed);
++    } else if (entry.isFile() && (entry.name.endsWith('.jsonl') || entry.name === 'sessions-index.json')) {
++      yield file;
++    }
++  }
++}
++interface Part extends SourceSession {
++  file: string;
++  first: string;
++  child: boolean;
++  parent: string;
++  lineage?: SourceHistory['lineage'];
++  customTitle: string;
++  generatedTitle: string;
++}
++interface IndexEntry { title?: string; customTitle?: string; archived?: boolean; cwd?: string; sidechain?: boolean }
++interface Library {
++  root: string;
++  backup: boolean;
++  parts: Part[];
++  names: Map<string, IndexEntry>;
++  unavailableIds: Set<string>;
++}
++function dirsOf(file: string) { return path.dirname(file).split(path.sep); }
++// A tiny UUID membership filter avoids reparsing an entire project for every
++// missing predecessor. False positives lead to an exact UUID check on disk.
++const uuidHints = new WeakMap<Part, Uint8Array>();
++function uuidBits(id: string) {
++  let a = 2166136261, b = 5381;
++  for (let i = 0; i < id.length; i++) {
++    a = Math.imul(a ^ id.charCodeAt(i), 16777619);
++    b = Math.imul(b, 33) ^ id.charCodeAt(i);
++  }
++  return [a & 4095, b & 4095];
++}
++function mayContain(part: Part, uuid: string) {
++  const hints = uuidHints.get(part);
++  return !hints || uuidBits(uuid).every(bit => !!(hints[bit >>> 3] & (1 << (bit & 7))));
++}
++function isSub(p: Row) {
++  return p.thread_source === 'subagent' || p.source === 'subagent' || 'subagent' in obj(p.source);
++}
++async function describe(provider: SourceProvider, file: string, root: string): Promise<Part | undefined> {
++  const dirs = dirsOf(path.relative(root, file));
++  const agentFile = /^agent-(.+)\.jsonl$/.exec(path.basename(file));
++  const part: Part = {
++    file, provider, sourceId: '', projectPath: '', title: '', lastActivity: '', first: '',
++    archived: [...dirs, path.basename(root)].some(x => ['archived_sessions', 'archived_projects', 'archived', 'archive'].includes(x)),
++    child: false, parent: '', customTitle: '', generatedTitle: '',
++  };
++  const hints = provider === 'claude' ? new Uint8Array(512) : undefined;
++  if (hints) uuidHints.set(part, hints);
++  let sawMain = false;
++  let sawSide = false;
++  let customOwner = '', generatedOwner = '';
++  for await (const r of lines(file, root)) {
++    const p = obj(r.payload);
++    let event = false;
++    if (provider === 'codex') {
++      if (r.type === 'session_meta' && !part.sourceId) {
++        part.sourceId = str(p.id);
++        part.projectPath = str(p.cwd);
++        part.child = isSub(p);
++        const spawn = obj(obj(obj(p.source).subagent).thread_spawn);
++        part.parent = str(spawn.parent_thread_id) || (part.child ? str(p.parent_thread_id) : '');
++        const fork = str(p.forked_from_id) || str(p.forked_from);
++        if (fork && !part.child) part.lineage = { sourceId: fork, boundaryId: str(p.forked_from_turn_id) || undefined };
++        if (typeof p.archived === 'boolean') part.archived = p.archived;
++      }
++      if (r.type === 'event_msg' && p.type === 'user_message') part.title ||= str(p.message).slice(0, 160);
++      event = r.type === 'response_item' || (r.type === 'event_msg' &&
++        ['user_message', 'agent_message', 'task_complete', 'turn_aborted'].includes(p.type));
++    } else {
++      if (hints && typeof r.uuid === 'string') {
++        for (const bit of uuidBits(r.uuid)) hints[bit >>> 3] |= 1 << (bit & 7);
++      }
++      if (r.type === 'user' || r.type === 'assistant') {
++        // Forks can carry a copied prefix with its original sessionId.
++        const native = str(r.sessionId);
++        if (native && part.sourceId && native !== part.sourceId) part.projectPath = '';
++        part.sourceId = native || part.sourceId;
++        part.projectPath ||= str(r.cwd);
++        if (r.isSidechain) sawSide = true;
++        else sawMain = true;
++        if (r.message?.role === 'user' && !r.isMeta) part.title ||= asText(r.message.content).slice(0, 160);
++        event = true;
++      }
++      if (r.type === 'custom-title') { part.customTitle = str(r.customTitle); customOwner = str(r.sessionId); }
++      if (r.type === 'ai-title') { part.generatedTitle = str(r.aiTitle); generatedOwner = str(r.sessionId); }
++      if (str(r.parentSessionId) && !r.isSidechain) {
++        part.lineage = { sourceId: str(r.parentSessionId), boundaryId: str(r.forkedFromUuid) || undefined };
++      }
++      if (r.isArchived === true) part.archived = true;
++    }
++    if (event) {
++      const ts = iso(r.timestamp);
++      if (ts) {
++        part.first ||= ts;
++        if (ts > part.lastActivity) part.lastActivity = ts;
++      }
++    }
++  }
++  if (customOwner && customOwner !== part.sourceId) part.customTitle = '';
++  if (generatedOwner && generatedOwner !== part.sourceId) part.generatedTitle = '';
++  if (provider === 'claude' && (agentFile || dirs.includes('subagents') || (sawSide && !sawMain))) {
++    part.child = true;
++    const i = dirs.lastIndexOf('subagents');
++    const directoryOwner = i > 0 ? dirs[i - 1] : '';
++    if (directoryOwner && part.sourceId && directoryOwner !== part.sourceId) return;
++    part.parent = directoryOwner || part.sourceId;
++    part.sourceId = agentFile?.[1] || path.basename(file, '.jsonl');
++  }
++  return part.sourceId ? part : undefined;
++}
++async function directory(dir: string): Promise<boolean> {
++  try { return (await lstat(dir)).isDirectory(); }
++  catch (e) { if (isAbsent(e)) return false; throw e; }
++}
++// Process-local metadata only. Entries hold directory-list fields and native
++// relationships, never JSONL rows, attachment bytes, or normalized history.
++interface Cached<T> { stamp: string; value: T }
++const transcriptCache = new Map<string, Cached<Part | undefined>>();
++const indexCache = new Map<string, Cached<Map<string, IndexEntry>>>();
++const cacheLimit = 65536;
++function cacheKey(provider: SourceProvider, root: string, file: string) {
++  return [provider, root, file].join('\\0');
++}
++async function cached<T>(cache: Map<string, Cached<T>>, key: string, file: string, root: string,
++  read: () => Promise<T>): Promise<T> {
++  // root is canonical, and traversal does not descend through symlinks.
++  if (await realpath(file) !== file || !contained(root, file)) throw new Error('Linked source path');
++  async function stamp() {
++    const s = await lstat(file, { bigint: true });
++    if (!s.isFile()) throw new Error('Expected a regular file');
++    return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':');
++  }
++  const before = await stamp();
++  const old = cache.get(key);
++  if (old?.stamp === before) return old.value;
++  const value = await read();
++  if (before === await stamp()) {
++    if (cache.size >= cacheLimit && !old) cache.delete(cache.keys().next().value!);
++    cache.set(key, { stamp: before, value });
++  }
++  return value;
++}
++async function nativeIndex(provider: SourceProvider, file: string, root: string) {
++  return cached(indexCache, cacheKey(provider, root, file), file, root, async () => {
++    const entries = new Map<string, IndexEntry>();
++    if (path.basename(file) === 'sessions-index.json') {
++      const { fd } = await openRegular(file, root);
++      try {
++        const data = JSON.parse(await fd.readFile('utf8'));
++        for (const e of array(data.entries)) {
++          if (str(e?.sessionId)) entries.set(e.sessionId, {
++            customTitle: str(e.customTitle),
++            title: str(e.summary) || str(e.firstPrompt).slice(0, 160),
++            archived: typeof e.isArchived === 'boolean' ? e.isArchived : undefined,
++            sidechain: e.isSidechain === true,
++            cwd: str(e.projectPath) || str(data.originalPath),
++          });
++        }
++      } finally { await fd.close(); }
++    } else {
++      for await (const r of lines(file, root)) {
++        if (str(r.id) && str(r.thread_name)) entries.set(r.id, { title: r.thread_name });
++      }
++    }
++    return entries;
++  });
++}
++async function library(provider: SourceProvider, chosen?: string): Promise<Library> {
++  if (provider !== 'claude' && provider !== 'codex') throw new Error('Unknown source provider');
++  const defaultRoot = provider === 'claude' ? path.join(os.homedir(), '.claude') :
++    (process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
++  let root = path.resolve(chosen || defaultRoot);
++  if (!await directory(root)) {
++    if (!chosen) return { root, parts: [], backup: false, names: new Map(), unavailableIds: new Set() };
++    throw new Error('Selected source directory is unavailable');
++  }
++  root = await realpath(root);
++  const nested = path.join(root, '.' + provider);
++  if (chosen && await directory(nested)) root = nested;
++  const names: Library['names'] = new Map();
++  const locations: string[] = [];
++  for (const sub of provider === 'claude' ? ['projects', 'archived_projects', 'archived'] : ['sessions', 'archived_sessions']) {
++    const dir = path.join(root, sub);
++    if (await directory(dir)) locations.push(dir);
++  }
++  // A user-selected backup may itself be projects/, sessions/, or an encoded project directory.
++  if (chosen && !locations.length) locations.push(root);
++  const parts: Part[] = [];
++  const unavailableIds = new Set<string>();
++  async function addIndex(file: string) {
++    try {
++      for (const [id, entry] of await nativeIndex(provider, file, root)) {
++        names.set(id, { ...entry, title: entry.title || names.get(id)?.title });
++      }
++    } catch { /* An optional title index is not required to decode a transcript. */ }
++  }
++  const failures: string[] = [];
++  // Claude's history.jsonl stores the display text of each prompt, not session
++  // titles. The transcript and sessions-index already provide a title or preview.
++  if (provider === 'codex') await addIndex(path.join(root, 'session_index.jsonl'));
++  for (const dir of locations) {
++    for await (const file of files(dir, f => failures.push(f))) {
++      if (path.basename(file) === 'sessions-index.json') {
++        if (provider === 'claude') await addIndex(file);
++        continue;
++      }
++      if (['session_index.jsonl', 'history.jsonl'].includes(path.basename(file))) continue;
++      try {
++        const key = cacheKey(provider, root, file);
++        const part = await cached(transcriptCache, key, file, root, () => describe(provider, file, root));
++        if (part) parts.push(part);
++      } catch {
++        failures.push(file);
++      }
++    }
++  }
++  // Do not publish a truncated version of a known multi-part session when one
++  // of its files (or subdirectories) could not be read. Other IDs remain usable.
++  if (failures.length) {
++    for (const [key, entry] of transcriptCache) {
++      const p = entry.value;
++      if (p && key === cacheKey(provider, root, p.file) && failures.some(f => contained(f, p.file))) {
++        unavailableIds.add(p.child ? p.parent || p.sourceId : p.sourceId);
++      }
++    }
++  }
++  return { root, backup: !!chosen, parts, names, unavailableIds };
++}
++function ordered(parts: Part[]) {
++  return parts.slice().sort((a, b) => a.first.localeCompare(b.first) ||
++    a.lastActivity.localeCompare(b.lastActivity) || a.file.localeCompare(b.file));
++}
++function summary(lib: Library, parts: Part[]): SourceSession {
++  const last = parts.reduce((a, b) => a.lastActivity > b.lastActivity ? a : b);
++  const index = lib.names.get(last.sourceId);
++  const latest = parts.slice().reverse();
++  return {
++    provider: last.provider, sourceId: last.sourceId,
++    projectPath: last.projectPath || index?.cwd || '',
++    title: latest.find(p => p.customTitle)?.customTitle || index?.customTitle || latest.find(p => p.generatedTitle)?.generatedTitle ||
++      index?.title || parts.find(p => p.title)?.title || last.sourceId,
++    lastActivity: last.lastActivity, archived: index?.archived ?? last.archived,
++  };
++}
++export async function scanSource(provider: SourceProvider, root?: string): Promise<SourceSession[]> {
++  const lib = await library(provider, root);
++  const groups = new Map<string, Part[]>();
++  for (const p of lib.parts) {
++    if (p.child || lib.names.get(p.sourceId)?.sidechain) continue;
++    const group = groups.get(p.sourceId) || [];
++    group.push(p);
++    groups.set(p.sourceId, group);
++  }
++  return [...groups.values()].map(parts => summary(lib, ordered(parts)))
++    .sort((a, b) => b.lastActivity.localeCompare(a.lastActivity) || a.sourceId.localeCompare(b.sourceId));
++}
++
++interface AttachmentRef { name: string; type: string; path?: string; base64?: string; digest?: string }
++const deferredAttachments = new WeakMap<SourceMessage, AttachmentRef[]>();
++function attachmentRef(value: unknown, mime = 'application/octet-stream'): AttachmentRef {
++  const item = obj(value), source = obj(item.source);
++  const valuePath = str(value) || str(item.path) || str(item.file_path) || str(item.image_url) || str(item.file_data) || str(source.path);
++  const dataUrl = /^data:([^;,]+);base64,([\s\S]*)$/i.exec(valuePath);
++  const local = dataUrl ? '' : valuePath;
++  let encoded = dataUrl?.[2];
++  if (source.type === 'base64' && typeof source.data === 'string') encoded = source.data;
++  if (source.type === 'text' && typeof source.data === 'string') encoded = Buffer.from(source.data).toString('base64');
++  const name = path.win32.basename(str(item.name) || str(item.filename) || str(item.title) || local);
++  return {
++    name: name || (mime.startsWith('image/') || item.type === 'image' ? 'image' : 'attachment'),
++    type: str(source.media_type) || str(item.mime_type) || dataUrl?.[1] || mime,
++    path: local || undefined, base64: encoded, digest: str(item.sha256) || undefined
++  };
++}
++async function materialize(ref: AttachmentRef, id: string, message: SourceMessage, lib: Library, cwd: string) {
++  const item: SourceAttachment = { id, name: ref.name, mimeType: ref.type, missing: true };
++  if (ref.base64 !== undefined) {
++    const b64 = ref.base64.replace(/\s/g, '');
++    if (b64.length % 4 !== 1 && /^[A-Za-z0-9+/]*={0,2}$/.test(b64)) {
++      item.dataBase64 = Buffer.from(b64, 'base64').toString('base64');
++      item.missing = false;
++    }
++    return item;
++  }
++  if (!ref.path || ref.path.includes('\0') || /^[a-z]+:\/\//i.test(ref.path)) return item;
++  const candidates = path.isAbsolute(ref.path) ? [ref.path] :
++    [path.join(lib.root, ref.path), ...(!lib.backup && cwd ? [path.resolve(cwd, ref.path)] : [])];
++  const allowed = [lib.root];
++  if (!lib.backup) {
++    if (path.isAbsolute(cwd) && cwd !== path.parse(cwd).root) allowed.push(cwd);
++    allowed.push(path.join(os.homedir(), '.cloudcli', 'assets'));
++  }
++  for (const candidate of candidates) {
++    const root = allowed.find(r => contained(r, candidate));
++    if (!root) continue;
++    try {
++      const { fd, stat } = await openRegular(candidate, root);
++      try {
++        const sent = Date.parse(message.timestamp);
++        // A newer on-disk version is not evidence of what the user sent.
++        if (!ref.digest && !(Number.isFinite(sent) && stat.mtimeMs <= sent)) continue;
++        const bytes = await fd.readFile();
++        const end = await fd.stat();
++        if (end.mtimeMs !== stat.mtimeMs || end.size !== stat.size) continue;
++        if (ref.digest && hash(bytes) !== ref.digest.toLowerCase()) continue;
++        item.dataBase64 = bytes.toString('base64');
++        item.missing = false;
++        break;
++      } finally { await fd.close(); }
++    } catch { /* Deleted, replaced or inaccessible attachment: keep its original name. */ }
++  }
++  return item;
++}
++interface Details {
++  turns: SourceTurn[];
++  incomplete: boolean;
++  running: boolean;
++  calls: Map<string, string>; // tool call -> native child identity, when recovered
++  tokenUsage?: SourceHistory['tokenUsage'];
++}
++function details(): Details { return { turns: [], incomplete: false, running: false, calls: new Map() }; }
++function msg(id: string, role: SourceMessage['role'], kind: SourceMessage['kind'], text: string, row: Row): SourceMessage {
++  return { id, role, kind, text, timestamp: iso(row.timestamp), attachments: [] };
++}
++function callResultId(output: unknown) {
++  if (typeof output === 'string') {
++    try { output = JSON.parse(output); } catch { return ''; }
++  }
++  return str(obj(output).agent_id) || str(obj(output).thread_id) || str(obj(output).agentId);
++}
++function recordCalls(d: Details) {
++  for (const turn of d.turns) {
++    for (const m of turn.messages) {
++      if (m.kind === 'tool_use' && ['Agent', 'Task', 'spawn_agent', 'multi_agent_v1.spawn_agent'].includes(m.toolName || '') && m.toolCallId) {
++        if (!d.calls.has(m.toolCallId)) d.calls.set(m.toolCallId, '');
++      }
++      if (m.kind === 'tool_result' && m.toolCallId && d.calls.has(m.toolCallId)) {
++        const found = callResultId(m.text);
++        if (found) d.calls.set(m.toolCallId, found);
++      }
++    }
++  }
++}
++const isGap = (r: Row) => r.type === '__unreadable_line';
++const relevantCodex = (r: Row) => isGap(r) || ['turn_context', 'compacted', 'response_item', 'event_msg'].includes(r.type);
++function codexKey(r: Row) {
++  const p = obj(r.payload);
++  const id = str(r.uuid) || str(p.event_id) || (r.type === 'response_item' ? str(p.id) || str(p.call_id) : '');
++  if (id) return [r.type, p.type, id].join('/');
++  if (p.turn_id && ['task_started', 'task_complete', 'turn_aborted', 'turn_started', 'turn_complete'].includes(p.type)) {
++    return p.type + '/' + p.turn_id;
++  }
++  // Exact timestamped event (never a text-only identity).
++  return r.timestamp && !isGap(r) ? hash(JSON.stringify(r)) : '';
++}
++// Rollouts can repeat a contiguous prefix/suffix of another physical segment.
++// Only a unique native/timestamped anchor permits treating records as replays.
++function mergeRollout(acc: Row[], next: Row[]) {
++  if (!acc.length) return next;
++  if (!next.length) return acc;
++  const positions = new Map<string, number>();
++  for (let i = 0; i < acc.length; i++) {
++    const k = codexKey(acc[i]);
++    if (k) positions.set(k, positions.has(k) ? -1 : i);
++  }
++  const nextKeys = next.map(codexKey);
++  const counts = new Map<string, number>();
++  for (const k of nextKeys) if (k) counts.set(k, (counts.get(k) || 0) + 1);
++  const offset = nextKeys.findIndex(k => counts.get(k) === 1 && (positions.get(k) ?? -1) >= 0);
++  if (offset < 0) return acc.concat(next);
++  const start = positions.get(codexKey(next[offset]))! - offset;
++  const lo = Math.max(0, start), hi = Math.min(acc.length, start + next.length);
++  for (let i = lo; i < hi; i++) {
++    if (JSON.stringify(acc[i]) !== JSON.stringify(next[i - start])) throw new Error('Conflicting Codex segment overlap');
++  }
++  return next.slice(0, Math.max(0, -start)).concat(acc, next.slice(Math.max(0, acc.length - start)));
++}
++async function loadRows(lib: Library, parts: Part[]) {
++  let rows: Row[] = [];
++  for (const part of ordered(parts)) {
++    const next: Row[] = [];
++    let nativeId = '';
++    for await (const r of lines(part.file, lib.root)) {
++      if (part.provider === 'codex') {
++        if (r.type === 'session_meta') nativeId ||= str(r.payload?.id);
++        if (relevantCodex(r)) next.push(r);
++      } else {
++        if (r.type === 'user' || r.type === 'assistant') nativeId = str(r.sessionId) || nativeId;
++        next.push(r);
++      }
++    }
++    const expected = part.provider === 'claude' && part.child ? part.parent : part.sourceId;
++    if (expected && nativeId !== expected) throw new Error('Source identity changed during import');
++    if (part.provider === 'codex') rows = mergeRollout(rows, next);
++    else rows = rows.concat(next);
++  }
++  return rows;
++}
++function claudeChain(rows: Row[], child: boolean) {
++  const nodes = new Map<string, Row>();
++  let leaf = '';
++  let damaged = false;
++  let gap = false;
++  let hasLink = false;
++  const linear: Row[] = [];
++  for (const r of rows) {
++    if (isGap(r)) { gap = true; damaged = true; linear.push(r); continue; }
++    if (!child && r.isSidechain) continue;
++    if (!['user', 'assistant', 'system', 'progress', 'attachment'].includes(r.type)) continue;
++    linear.push(r);
++    if (r.uuid) {
++      if (gap) { r._gapBefore = true; gap = false; }
++      nodes.set(r.uuid, r);
++      if (['user', 'assistant', 'system'].includes(r.type)) leaf = r.uuid;
++      hasLink ||= 'parentUuid' in r || 'logicalParentUuid' in r;
++    }
++  }
++  if (!hasLink || !leaf) return { chain: linear, damaged, missingParent: '' };
++  const reversed: Row[] = [];
++  const seen = new Set<string>();
++  let id = leaf;
++  while (id && nodes.has(id)) {
++    if (seen.has(id)) throw new Error('Cycle in Claude history');
++    seen.add(id);
++    const r = nodes.get(id)!;
++    reversed.push(r);
++    if (r._gapBefore) reversed.push({ type: '__unreadable_line' });
++    id = str(r.parentUuid) || str(r.logicalParentUuid);
++  }
++  return { chain: reversed.reverse(), damaged: damaged || !!id, missingParent: id };
++}
++function claudeDecode(rows: Row[], sourceId: string, child: boolean): Details {
++  const d = details();
++  let pending: SourceTurn | undefined;
++  let usage: SourceHistory['tokenUsage'];
++  let response = false;
++  let sequence = 0;
++  for (const r of rows) {
++    const base = str(r.uuid) || [sourceId, iso(r.timestamp), hash(JSON.stringify(r)), sequence++].join('/');
++    if (isGap(r)) { pending = undefined; d.incomplete = true; continue; }
++    const content = r.message?.content;
++    const blocks: Row[] = typeof content === 'string' ? [{ type: 'text', text: content }] : array(content).map(obj);
++    const prompt = r.type === 'user' && !r.isMeta && !r.isCompactSummary && !r.toolUseResult &&
++      !blocks.some(b => b.type === 'tool_result') && blocks.some(b => ['text', 'image', 'document', 'file'].includes(b.type));
++    function finish(status: SourceTurn['status']) {
++      if (pending?.messages.length) {
++        pending.status = status;
++        d.turns.push(pending);
++        if (usage) d.tokenUsage = usage;
++      }
++      pending = undefined;
++      response = false;
++    }
++    // A new human prompt is also a boundary for older records lacking stop_reason.
++    if (prompt) {
++      if (pending && response) finish('completed');
++      if (pending) d.incomplete = true;
++      pending = { id: base, messages: [], status: 'completed' };
++      usage = undefined;
++      response = false;
++    }
++    if (r.type === 'system' && r.subtype === 'turn_duration') { if (response) finish('completed'); continue; }
++    if ((r.isCompactSummary || r.subtype === 'compact_boundary') && !d.turns.length && !pending) d.incomplete = true;
++    if (r.isMeta || r.isCompactSummary || !['user', 'assistant'].includes(r.type)) continue;
++    if (!pending) {
++      // Some agent transcripts start directly with an assistant response.
++      if (child && r.type === 'assistant') {
++        pending = { id: base, messages: [], status: 'completed' };
++        usage = undefined;
++        d.incomplete = true;
++      }
++      else { d.incomplete = true; continue; }
++    }
++    let refs: AttachmentRef[] = [];
++    let userMessage: SourceMessage | undefined;
++    for (const [i, b] of blocks.entries()) {
++      let message: SourceMessage;
++      // Use the native UUID verbatim for a single-block record.
++      const id = blocks.length === 1 || i === 0 ? base : base + '#' + i;
++      if (b.type === 'tool_use') {
++        message = msg(id, 'assistant', 'tool_use', display(b.input), r);
++        message.toolCallId = str(b.id);
++        message.toolName = str(b.name);
++      } else if (b.type === 'tool_result') {
++        message = msg(id, 'tool', 'tool_result', display(b.content), r);
++        message.toolCallId = str(b.tool_use_id);
++        if (r.toolUseResult?.agentId && message.toolCallId) d.calls.set(message.toolCallId, str(r.toolUseResult.agentId));
++      } else if (b.type === 'text') {
++        message = msg(id, r.type === 'user' ? 'user' : 'assistant', 'text', str(b.text), r);
++        if (r.type === 'user') userMessage ||= message;
++      } else if (prompt && ['image', 'document', 'file'].includes(b.type)) {
++        refs.push(attachmentRef(b));
++        continue;
++      } else continue;
++      if (r.parentUuid) message.parentId = str(r.parentUuid);
++      pending.messages.push(message);
++    }
++    if (prompt) refs = refs.concat(array(r.attachments).map(a => attachmentRef(a)));
++    if (refs.length) {
++      if (!userMessage) {
++        userMessage = msg(base, 'user', 'text', '', r);
++        if (r.parentUuid) userMessage.parentId = str(r.parentUuid);
++        pending.messages.push(userMessage);
++      }
++      deferredAttachments.set(userMessage, refs);
++    }
++    if (r.type === 'assistant') {
++      const u = obj(r.message?.usage);
++      if (typeof u.input_tokens === 'number' || typeof u.output_tokens === 'number') {
++        const used = [u.input_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, u.output_tokens]
++          .reduce((sum: number, n: unknown) => sum + (typeof n === 'number' && n >= 0 ? n : 0), 0);
++        usage = { used, total: Number(u.model_context_window) || 0 };
++      }
++      response = !blocks.some(b => b.type === 'tool_use') && blocks.some(b => b.type === 'text') &&
++        !['tool_use', 'pause_turn'].includes(r.message?.stop_reason);
++      if (r.isApiErrorMessage) finish('error');
++      else if (['end_turn', 'stop_sequence', 'max_tokens', 'refusal'].includes(r.message?.stop_reason)) finish('completed');
++    } else if (blocks.some(b => b.type === 'tool_result')) response = false;
++  }
++  d.running = !!pending;
++  return d;
++}
++
++// In current rollouts model input can include several synthetic user messages
++// (project instructions and environment) before the actual user input. Within
++// a marked task, user_message identifies which inputs came from the composer.
++function hiddenModelInputs(rows: Row[]) {
++  const hidden = new WeakSet<Row>();
++  let inputs: Row[] = [];
++  let prompts: string[] = [];
++  let active = false;
++  function close() {
++    if (prompts.length) {
++      for (const r of inputs) {
++        const text = asText(r.payload.content);
++        if (!prompts.some(p => p === text || (p && text.endsWith(p)))) hidden.add(r);
++      }
++    }
++    inputs = [];
++    prompts = [];
++    active = false;
++  }
++  for (const r of rows) {
++    const p = obj(r.payload);
++    if (r.type === 'event_msg' && ['turn_started', 'task_started'].includes(p.type)) {
++      close();
++      active = true;
++    } else if (r.type === 'event_msg' && ['task_complete', 'turn_complete', 'turn_aborted', 'turn_failed'].includes(p.type)) {
++      close();
++    } else if (active && r.type === 'response_item' && p.type === 'message' && p.role === 'user') inputs.push(r);
++    else if (active && r.type === 'event_msg' && p.type === 'user_message' && (!p.kind || p.kind === 'plain')) {
++      prompts.push(str(p.message));
++    }
++  }
++  close();
++  return hidden;
++}
++function codexDecode(rows: Row[], sourceId: string, prefix: SourceTurn[] = []): Details {
++  const d = details();
++  d.turns = prefix.slice();
++  let pending: SourceTurn | undefined;
++  let lifecycle = false;
++  let contextId = '';
++  let bad = false;
++  let prompt: SourceMessage | undefined;
++  let promptOrigin = '';
++  let finalAnswer = false;
++  let explicitFinal = false;
++  const turnEvents = new Map<string, number>();
++  let mirror: { type: string; message: SourceMessage } | undefined;
++  const seen = new Map<string, number>();
++  const hidden = hiddenModelInputs(rows);
++  const childCalls = new Map<string, string>();
++  const countsByTurn = new Map<string, NonNullable<Details['tokenUsage']>>();
++  let count: Details['tokenUsage'];
++  function begin(id: string) {
++    pending = { id, status: 'completed', messages: [] };
++    explicitFinal = false;
++    prompt = undefined; promptOrigin = ''; finalAnswer = false; mirror = undefined; bad = false; count = undefined;
++  }
++  function finish(status: SourceTurn['status']) {
++    if (pending && !bad && prompt) {
++      pending.status = status;
++      d.turns.push(pending);
++      if (count) countsByTurn.set(pending.id, count);
++    } else if (pending?.messages.length || bad) d.incomplete = true;
++    pending = undefined; prompt = undefined; finalAnswer = false; mirror = undefined; lifecycle = false;
++    contextId = ''; bad = false;
++  }
++  for (const [offset, r] of rows.entries()) {
++    const p = obj(r.payload);
++    const kind = str(p.type);
++    const event = r.type === 'event_msg';
++    if (isGap(r)) { bad = true; d.incomplete = true; continue; }
++    if (r.type === 'turn_context') { contextId = str(p.turn_id) || contextId; continue; }
++    if (r.type === 'compacted') {
++      // replacement_history is a model context snapshot, not a transcript append.
++      // In particular it may contain a summary impersonating a user prompt.
++      if (!d.turns.length && !prompt) {
++        d.incomplete = true;
++        // Some backups only retain the compacted snapshot. Recover identifiable
++        // original items through an explicit final answer; never promote the
++        // synthetic summary or an unclosed collection of model input items.
++        const groups: Row[] = [];
++        for (const item of array(p.replacement_history)) {
++          if (item?.role === 'user') groups.length = 0;
++          if (!item || item.type === 'message' &&
++            (!str(item.id) || !['user', 'assistant'].includes(item.role) || asText(item.content) === p.message)) continue;
++          if (!['message', 'function_call', 'function_call_output', 'custom_tool_call', 'custom_tool_call_output'].includes(item.type)) continue;
++          groups.push({ type: 'response_item', timestamp: item.timestamp, payload: item });
++          if (item.role === 'assistant' && item.phase === 'final_answer') {
++            d.turns.push(...codexDecode(groups, sourceId).turns);
++            groups.length = 0;
++          }
++        }
++      }
++      continue;
++    }
++    if (event && kind === 'thread_rolled_back') {
++      const drop = p.num_turns;
++      if (!Number.isSafeInteger(drop) || drop < 0) throw new Error('Invalid Codex rollback');
++      if (!drop) continue;
++      if (pending && prompt) finish('stopped');
++      if (drop > d.turns.length) d.incomplete = true;
++      d.turns.splice(Math.max(0, d.turns.length - drop));
++      pending = undefined; prompt = undefined; contextId = ''; lifecycle = false; mirror = undefined; bad = false;
++      continue;
++    }
++    if (event && ['task_started', 'turn_started'].includes(kind)) {
++      if (pending) {
++        if (!lifecycle && finalAnswer) finish('completed');
++        else if (pending.messages.length) d.incomplete = true;
++      }
++      contextId = str(p.turn_id) || contextId;
++      begin(contextId);
++      lifecycle = true;
++      continue;
++    }
++    if (event && ['task_complete', 'turn_complete', 'turn_aborted', 'turn_failed'].includes(kind)) {
++      if (!pending) { if (p.last_agent_message) d.incomplete = true; continue; }
++      if (p.turn_id && pending.id && p.turn_id !== pending.id && lifecycle) {
++        d.incomplete = true; continue;
++      }
++      if (!lifecycle && str(p.turn_id)) pending.id = p.turn_id;
++      const last = str(p.last_agent_message);
++      if (!last && !pending.messages.some(m => m.role === 'assistant') && !['turn_aborted', 'turn_failed'].includes(kind)) {
++        bad = true;
++      }
++      if (last && !pending.messages.some(m => m.role === 'assistant' && m.kind === 'text' && m.text === last)) {
++        pending.messages.push(msg((pending.id || contextId) + '/final', 'assistant', 'text', last, r));
++      }
++      finish(kind === 'turn_aborted' ? 'stopped' : kind === 'turn_failed' ? 'error' : 'completed');
++      continue;
++    }
++    if (event && kind === 'token_count') {
++      const info = obj(p.info), usage = obj(info.total_token_usage);
++      if (typeof usage.total_tokens === 'number') count = { used: usage.total_tokens, total: Number(info.model_context_window) || 0 };
++      continue;
++    }
++    if (event && ['collab_agent_spawn_end', 'collab_agent_spawn_begin'].includes(kind)) {
++      const child = str(p.new_agent_thread_id) || str(p.agent_id);
++      if (p.call_id && child) childCalls.set(str(p.call_id), child);
++      continue;
++    }
++    const response = r.type === 'response_item';
++    if (!event && !response) continue;
++    const user = event ? kind === 'user_message' && (!p.kind || p.kind === 'plain') : kind === 'message' && p.role === 'user';
++    const assistant = event ? kind === 'agent_message' : kind === 'message' && p.role === 'assistant';
++    const call = response && ['function_call', 'custom_tool_call', 'web_search_call', 'local_shell_call'].includes(kind);
++    const result = response && ['function_call_output', 'custom_tool_call_output'].includes(kind);
++    if (!user && !assistant && !call && !result) continue;
++    let text = event ? str(p.message) : asText(p.content);
++    if (user && response && (hidden.has(r) ||
++      /^<(?:environment_context|permissions instructions|subagent_notification|user_instructions)>/.test(text))) continue;
++    const native = str(r.uuid) || str(p.event_id) || str(p.id);
++    const fingerprint = iso(r.timestamp) ? hash(JSON.stringify(r)) : '';
++    const repeat = (seen.get(fingerprint) || 0) + 1;
++    if (fingerprint) seen.set(fingerprint, repeat);
++    // When the CLI provides a turn ID but omits an item ID, an edited prompt
++    // still occupies the same native event slot within that turn.
++    const scope = [contextId, r.type, kind, str(p.role)].join('/');
++    const position = (turnEvents.get(scope) || 0) + 1;
++    if (contextId) turnEvents.set(scope, position);
++    const fallback = fingerprint ? fingerprint + '/' + repeat :
++      sourceId + '/record/' + offset + '/' + hash(JSON.stringify(r));
++    const id = native || (p.call_id ? kind + '/' + str(p.call_id) : '') ||
++      (contextId ? scope + '/' + position : fallback);
++    if (user) {
++      const refs = event
++        ? [...array(p.images), ...array(p.local_images)].map(a => attachmentRef(a, 'image/*')).concat(array(p.attachments).map(a => attachmentRef(a)))
++        : array(p.content).filter(b => ['input_image', 'local_image', 'input_file'].includes(b?.type))
++          .map(b => attachmentRef(b, b.type === 'input_file' ? 'application/octet-stream' : 'image/*'));
++      if (prompt && promptOrigin !== 'paired' && promptOrigin !== r.type && !mirror && pending && pending.messages.at(-1) === prompt) {
++        // user_message is the human-facing echo of the enriched response_item input.
++        const old = deferredAttachments.get(prompt) || [];
++        if (refs.length && old.length === refs.length) {
++          deferredAttachments.set(prompt, refs.map((ref, i) => ref.base64 !== undefined ? ref :
++            old[i].base64 !== undefined ? { ...old[i], name: ref.name } : ref));
++        } else if (refs.length && (!old.length || event)) deferredAttachments.set(prompt, refs);
++        if (event) prompt.text = text;
++        if (native) prompt.id = native;
++        promptOrigin = 'paired';
++        continue;
++      }
++      if (prompt && !lifecycle) {
++        if (finalAnswer) finish('completed');
++        else { d.incomplete = true; pending = undefined; }
++      }
++      if (!pending) begin(contextId || id);
++      pending!.id ||= contextId || id;
++      const userMessage = msg(id, 'user', 'text', text, r);
++      deferredAttachments.set(userMessage, refs);
++      pending!.messages.push(userMessage);
++      prompt = userMessage; promptOrigin = r.type; mirror = undefined;
++      continue;
++    }
++    if (!pending || !prompt) { d.incomplete = true; continue; }
++    if (assistant) {
++      const echo = mirror && mirror.type !== r.type && mirror.message.text === text;
++      if (!echo) {
++        const m = msg(id, 'assistant', 'text', text, r);
++        pending.messages.push(m);
++        mirror = { type: r.type, message: m };
++      } else {
++        if (native) mirror!.message.id = native;
++        mirror = undefined;
++      }
++      explicitFinal = p.phase === 'final_answer' || (!!echo && explicitFinal);
++      finalAnswer = explicitFinal || (!p.phase && !lifecycle);
++    } else {
++      mirror = undefined; finalAnswer = false; explicitFinal = false;
++      text = display(call ? p.arguments ?? p.input ?? p.action : p.output);
++      const m = msg(id, call ? 'assistant' : 'tool', call ? 'tool_use' : 'tool_result', text, r);
++      m.toolCallId = str(p.call_id) || str(p.id);
++      if (call) m.toolName = str(p.name) || kind;
++      pending.messages.push(m);
++    }
++  }
++  // Older rollouts may use a final_answer item without a task lifecycle. Plain
++  // prose/commentary at EOF does not prove completion.
++  if (pending && !lifecycle && explicitFinal) finish('completed');
++  d.running = !!pending;
++  recordCalls(d);
++  for (const [call, id] of childCalls) if (d.calls.has(call)) d.calls.set(call, id);
++  d.tokenUsage = countsByTurn.get(d.turns.at(-1)?.id || '');
++  return d;
++}
++
++async function claudeHistory(lib: Library, parts: Part[], rows: Row[]) {
++  let { chain, damaged, missingParent } = claudeChain(rows, parts[0].child);
++  let lineage = parts.find(p => p.lineage)?.lineage;
++  const used = new Set(parts.map(p => p.file));
++  // Resolve a referenced UUID only. Old parent tips and sibling branches are
++  // deliberately excluded even if they live in the same project and file.
++  while (missingParent && !parts[0].child) {
++    const candidates = lib.parts.filter(p => !p.child && !used.has(p.file) && mayContain(p, missingParent) &&
++      (lineage ? p.sourceId === lineage.sourceId : p.projectPath === parts[0].projectPath));
++    let inherited: ReturnType<typeof claudeChain> | undefined;
++    let owner = '';
++    for (const p of candidates) {
++      const prefix: Row[] = [];
++      for await (const r of lines(p.file, lib.root)) {
++        prefix.push(r);
++        if (r.uuid !== missingParent) continue;
++        const match = claudeChain(prefix, false);
++        if (match.chain.at(-1)?.uuid !== missingParent) break;
++        if (inherited && JSON.stringify(inherited.chain) !== JSON.stringify(match.chain)) {
++          throw new Error('Ambiguous inherited Claude history');
++        }
++        inherited = match;
++        owner = p.sourceId;
++        used.add(p.file);
++        break;
++      }
++    }
++    if (!inherited) break;
++    if (!lineage) lineage = { sourceId: owner, boundaryId: missingParent };
++    else lineage = { sourceId: lineage.sourceId, boundaryId: lineage.boundaryId || missingParent };
++    chain = inherited.chain.concat(chain);
++    missingParent = inherited.missingParent;
++    damaged = chain.some(isGap) || !!missingParent;
++  }
++  if (!lineage && !parts[0].child) {
++    const conversation = chain.filter(r => ['user', 'assistant'].includes(r.type));
++    const firstOwn = conversation.findIndex(r => r.sessionId === parts[0].sourceId);
++    const boundary = conversation[firstOwn - 1];
++    if (boundary?.sessionId && boundary.uuid) lineage = { sourceId: boundary.sessionId, boundaryId: boundary.uuid };
++  }
++  const d = claudeDecode(chain, parts[0].sourceId, parts[0].child);
++  d.incomplete ||= damaged;
++  const known = new Map(d.calls);
++  d.calls.clear();
++  recordCalls(d);
++  for (const [call, id] of known) if (d.calls.has(call)) d.calls.set(call, id);
++  return { d, lineage };
++}
++function turnContains(t: SourceTurn, id: string) { return t.id === id || t.messages.some(m => m.id === id); }
++function sameContent(a: SourceTurn, b: SourceTurn) {
++  // Attachments are still descriptors here. A different attachment is a
++  // different inherited message even when both visible texts are empty.
++  const signature = (t: SourceTurn) => t.messages.map(m => [m.id, m.role, m.kind, m.text, m.toolCallId, deferredAttachments.get(m)]);
++  return a.id === b.id && a.status === b.status && JSON.stringify(signature(a)) === JSON.stringify(signature(b));
++}
++async function decode(lib: Library, parts: Part[], ancestors = new Set<string>(), includeChildren = true): Promise<SourceHistory> {
++  const info = summary(lib, parts);
++  if (lib.unavailableIds.has(info.sourceId)) throw new Error('A required source segment is unavailable');
++  if (ancestors.has(info.sourceId)) throw new Error('Cycle in source dependencies');
++  const pathIds = new Set(ancestors).add(info.sourceId);
++  const rows = await loadRows(lib, parts);
++  if (!rows.length) throw new Error('Source transcript body is unavailable');
++  let lineage = parts.find(p => p.lineage)?.lineage;
++  let d: Details;
++  if (info.provider === 'claude') ({ d, lineage } = await claudeHistory(lib, parts, rows));
++  else {
++    d = codexDecode(rows, info.sourceId);
++    if (lineage) {
++      const parent = lib.parts.filter(p => p.sourceId === lineage!.sourceId && !p.child);
++      if (!parent.length) d.incomplete = true;
++      else {
++        const inherited = await decode(lib, parent, pathIds, false);
++        const first = d.turns[0];
++        const anchored = first ? inherited.turns.findIndex(t => sameContent(t, first)) : -1;
++        if (anchored >= 0) {
++          let last = 0;
++          while (last + 1 < d.turns.length && anchored + last + 1 < inherited.turns.length &&
++            sameContent(inherited.turns[anchored + last + 1], d.turns[last + 1])) last++;
++          if (lineage.boundaryId && !turnContains(d.turns[last], lineage.boundaryId)) {
++            throw new Error('Incompatible fork boundary');
++          }
++          lineage = { sourceId: lineage.sourceId, boundaryId: d.turns[last].id };
++          d.turns = inherited.turns.slice(0, anchored).concat(d.turns);
++        } else {
++          const last = inherited.turns.findIndex(t => !!lineage?.boundaryId && turnContains(t, lineage.boundaryId));
++          if (last >= 0) d = codexDecode(rows, info.sourceId, inherited.turns.slice(0, last + 1));
++          else d.incomplete = true;
++        }
++        d.incomplete ||= inherited.incomplete;
++      }
++    }
++  }
++  if (!d.turns.length && !d.running && !rows.some(r => r.type === 'compacted' || r.type === 'turn_context')) {
++    throw new Error('No verifiable conversation in source transcript');
++  }
++  const children: SourceChild[] = [];
++  const history = { ...info, turns: d.turns, children, running: d.running, incomplete: d.incomplete, lineage, tokenUsage: d.tokenUsage };
++  if (!includeChildren) return history;
++  recordCalls(d);
++  const groups = new Map<string, Part[]>();
++  const confirmed = new Set([...d.calls.values()].filter(Boolean));
++  const linked = lib.parts.filter(p => p.child && (p.parent === info.sourceId ||
++    (confirmed.has(p.sourceId) && (!p.parent || p.parent === lineage?.sourceId))));
++  // A recorded spawn which was subsequently rolled back or is still running
++  // is not an effective parent call merely because the child file still exists.
++  const hasRecordedSpawn = rows.some(r => array(r.message?.content).some(b => b?.type === 'tool_use' &&
++    ['Agent', 'Task'].includes(b.name)) || (r.payload?.type === 'function_call' &&
++      ['spawn_agent', 'multi_agent_v1.spawn_agent'].includes(r.payload?.name)));
++  const unresolved = [...d.calls.entries()].filter(([, id]) => !id);
++  for (const p of linked) {
++    if ((d.running || hasRecordedSpawn) && !confirmed.has(p.sourceId) && !unresolved.length) continue;
++    if (d.calls.size && !unresolved.length && !confirmed.has(p.sourceId)) continue;
++    const group = groups.get(p.sourceId) || [];
++    group.push(p);
++    groups.set(p.sourceId, group);
++  }
++  for (const [id, group] of groups) {
++    try {
++      const child = await decode(lib, group, pathIds);
++      children.push({ sourceId: id, missing: false, turns: child.turns, incomplete: child.incomplete, running: child.running, children: child.children });
++    } catch (e) {
++      if (!isAbsent(e) && !(e instanceof Error && /No verifiable conversation|body is unavailable/.test(e.message))) throw e;
++      children.push({ sourceId: id, missing: true, turns: [], incomplete: true, running: false, children: [] });
++    }
++  }
++  for (const [call, id] of d.calls) {
++    if (id && children.some(c => c.sourceId === id)) continue;
++    children.push({ sourceId: id || call, missing: true, turns: [], incomplete: true, running: false, children: [] });
++  }
++  return history;
++}
++export async function readSource(provider: SourceProvider, sourceId: string, root?: string): Promise<SourceHistory> {
++  const lib = await library(provider, root);
++  const parts = ordered(lib.parts.filter(p => p.sourceId === sourceId && !p.child && !lib.names.get(sourceId)?.sidechain));
++  if (!parts.length) throw new Error('Source session is unavailable');
++  const history = await decode(lib, parts);
++  async function attachments(branch: Pick<SourceHistory, 'turns' | 'children'>) {
++    for (const turn of branch.turns) {
++      for (const m of turn.messages) {
++        for (const [i, ref] of (deferredAttachments.get(m) || []).entries()) {
++          m.attachments.push(await materialize(ref, m.id + '/attachment/' + i, m, lib, history.projectPath));
++        }
++      }
++    }
++    for (const child of branch.children) await attachments(child);
++  }
++  await attachments(history);
++  return history;
++}
+diff --git a/server/modules/session-copies/tests/source.test.ts b/server/modules/session-copies/tests/source.test.ts
+new file mode 100644
+index 0000000..b2103fe
+--- /dev/null
++++ b/server/modules/session-copies/tests/source.test.ts
+@@ -0,0 +1,389 @@
++import assert from 'node:assert/strict';
++import { createHash } from 'node:crypto';
++import { mkdir, mkdtemp, readFile, readdir, rm, symlink, utimes, writeFile } from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++import test, { type TestContext } from 'node:test';
++import { readSource, scanSource, type SourceHistory } from '../source.js';
++
++const cwd = '/workspace/real/project';
++const stamp = (n: number) => new Date(Date.UTC(2030, 0, 1, 0, 0, n)).toISOString();
++async function fixture(t: TestContext) {
++  const root = await mkdtemp(path.join(os.tmpdir(), 'source-history-'));
++  t.after(() => rm(root, { recursive: true, force: true }));
++  return (await import('node:fs/promises')).realpath(root);
++}
++async function put(root: string, relative: string, rows: unknown[]) {
++  const file = path.join(root, relative);
++  await mkdir(path.dirname(file), { recursive: true });
++  await writeFile(file, rows.map(row => typeof row === 'string' ? row : JSON.stringify(row)).join('\n') + '\n');
++}
++async function manifest(dir: string): Promise<string[]> {
++  const result: string[] = [];
++  for (const name of (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
++    const p = path.join(dir, name.name);
++    if (name.isDirectory()) result.push(...await manifest(p));
++    if (name.isFile()) result.push(p + ' ' + createHash('sha256').update(await readFile(p)).digest('hex'));
++  }
++  return result;
++}
++const texts = (h: Pick<SourceHistory, 'turns'>) => h.turns.flatMap(t => t.messages.map(m => m.text));
++function c(role: 'user' | 'assistant', id: string, parent: string | null, content: unknown, options: Record<string, unknown> = {}) {
++  return {
++    type: role, uuid: id, parentUuid: parent, cwd, sessionId: 'main', timestamp: stamp(1),
++    message: { role, content, stop_reason: role === 'assistant' ? 'end_turn' : null }, ...options
++  };
++}
++const meta = (id: string, extra: Record<string, unknown> = {}) => ({ type: 'session_meta', payload: { id, cwd, ...extra } });
++const event = (n: number, type: string, extra: Record<string, unknown> = {}) => ({ timestamp: stamp(n), type: 'event_msg', payload: { type, ...extra } });
++const item = (n: number, type: string, extra: Record<string, unknown>) => ({ timestamp: stamp(n), type: 'response_item', payload: { type, ...extra } });
++const turn = (id: string, n: number) => [
++  event(n, 'task_started', { turn_id: id }),
++  event(n + 1, 'user_message', { message: 'question ' + id }),
++  item(n + 2, 'message', { id: 'item-' + id, role: 'assistant', content: [{ type: 'output_text', text: 'answer ' + id }] }),
++  event(n + 3, 'task_complete', { turn_id: id, last_agent_message: 'answer ' + id }),
++];
++
++test('Claude uses the selected leaf and its ancestors, preserves tool output and publishes only ended rounds', async t => {
++  const root = await fixture(t);
++  await put(root, 'projects/encoded/main.jsonl', [
++    c('user', 'u1', null, 'original'),
++    c('assistant', 'a1', 'u1', 'first'),
++    c('user', 'discard', 'a1', 'withdrawn'),
++    c('assistant', 'old', 'discard', 'obsolete answer'),
++    c('user', 'u2', 'a1', 'edited'),
++    c('assistant', 'tool', 'u2', [], { message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'read', name: 'Read', input: { path: 'mentioned.txt' } }] } }),
++    c('user', 'result', 'tool', [{ type: 'tool_result', tool_use_id: 'read', content: 'recorded result' }]),
++    c('assistant', 'a2', 'result', 'final'),
++    c('user', 'active', 'a2', 'unfinished prompt'),
++    c('assistant', 'partial', 'active', [], { message: { role: 'assistant', content: 'streaming', stop_reason: null } }),
++    { type: 'custom-title', sessionId: 'main', customTitle: 'Original title' },
++  ]);
++  await put(root, 'projects/encoded/branch.jsonl', [
++    c('user', 'b', 'a1', 'branch only', { sessionId: 'branch' }), c('assistant', 'ba', 'b', 'branch answer', { sessionId: 'branch' }),
++  ]);
++  const before = await manifest(root);
++  const list = await scanSource('claude', root);
++  assert.deepEqual(list.map(s => s.sourceId).sort(), ['branch', 'main']);
++  const main = await readSource('claude', 'main', root);
++  assert.equal(main.title, 'Original title');
++  assert.equal(main.projectPath, cwd);
++  assert.equal(main.lastActivity, stamp(1));
++  assert.equal(main.running, true);
++  assert.equal(main.incomplete, false);
++  assert.deepEqual(texts(main), ['original', 'first', 'edited', '{"path":"mentioned.txt"}', 'recorded result', 'final']);
++  assert.deepEqual(main.turns[1].messages.map(m => [m.id, m.parentId]), [['u2', 'a1'], ['tool', 'u2'], ['result', 'tool'], ['a2', 'result']]);
++  const branch = await readSource('claude', 'branch', root);
++  assert.deepEqual(texts(branch), ['original', 'first', 'branch only', 'branch answer']);
++  assert.deepEqual(branch.lineage, { sourceId: 'main', boundaryId: 'a1' });
++  assert.deepEqual(await manifest(root), before);
++});
++
++test('Claude resolves linked agents, never indexes sidechains or checkpoint files, and marks missing calls', async t => {
++  const root = await fixture(t);
++  const use = (id: string) => ({ type: 'tool_use', id, name: 'Agent', input: { prompt: id } });
++  await put(root, 'encoded/main.jsonl', [
++    c('user', 'u', null, 'dispatch'),
++    c('assistant', 'a', 'u', [use('call1'), use('call2')], { message: { role: 'assistant', content: [use('call1'), use('call2')], stop_reason: 'tool_use' } }),
++    c('user', 'r1', 'a', [{ type: 'tool_result', tool_use_id: 'call1', content: 'done' }], { toolUseResult: { agentId: 'linked' } }),
++    c('user', 'r2', 'r1', [{ type: 'tool_result', tool_use_id: 'call2', content: 'done' }], { toolUseResult: { agentId: 'absent' } }),
++    c('assistant', 'f', 'r2', 'done'),
++  ]);
++  await put(root, 'encoded/main/subagents/agent-linked.jsonl', [
++    c('user', 'su', null, 'agent question', { isSidechain: true }),
++    c('assistant', 'sa', 'su', 'child-only text', { isSidechain: true }),
++  ]);
++  await put(root, 'encoded/agent-orphan.jsonl', [c('assistant', 'orphan', null, 'other agent', { isSidechain: true, sessionId: 'other' })]);
++  await put(root, 'file-history/other.jsonl', [c('user', 'backup', null, 'checkpoint', { sessionId: 'forbidden' })]);
++  assert.deepEqual((await scanSource('claude', root)).map(s => s.sourceId), ['main']);
++  const h = await readSource('claude', 'main', root);
++  assert.deepEqual(h.children.map(c => [c.sourceId, c.missing]), [['linked', false], ['absent', true]]);
++  assert.deepEqual(texts(h.children[0]), ['agent question', 'child-only text']);
++});
++
++test('sent attachment versions stay bound to their messages, missing/changed files never substitute live bytes', async t => {
++  const root = await fixture(t);
++  await mkdir(path.join(root, 'assets'));
++  await writeFile(path.join(root, 'assets', 'same.bin'), 'old file');
++  await utimes(path.join(root, 'assets', 'same.bin'), new Date(stamp(5)), new Date(stamp(5)));
++  const image = (value: string) => ({ type: 'image', name: 'same.png', source: { type: 'base64', media_type: 'image/png', data: Buffer.from(value).toString('base64') } });
++  const file = { type: 'file', name: 'same.bin', path: 'assets/same.bin' };
++  await put(root, 'projects/p/main.jsonl', [
++    c('user', 'u1', null, [image('one'), file]), c('assistant', 'a1', 'u1', 'first'),
++    c('user', 'u2', 'a1', [image('two'), file, { type: 'file', name: 'gone.pdf', path: 'assets/gone.pdf' }], { timestamp: stamp(6) }),
++    c('assistant', 'a2', 'u2', 'second'),
++  ]);
++  const h = await readSource('claude', 'main', root);
++  const [old, later] = h.turns.map(t => t.messages[0].attachments);
++  assert.deepEqual(old.map(a => a.missing), [false, true]);
++  assert.deepEqual(later.map(a => a.missing), [false, false, true]);
++  assert.notEqual(old[0].id, later[0].id);
++  assert.equal(old[0].name, later[0].name);
++  assert.equal(Buffer.from(old[0].dataBase64!, 'base64').toString(), 'one');
++  assert.equal(Buffer.from(later[0].dataBase64!, 'base64').toString(), 'two');
++  assert.equal(Buffer.from(later[1].dataBase64!, 'base64').toString(), 'old file');
++});
++
++test('Codex stitches replayed segments, ignores compact context replacements and applies rollback before publishing', async t => {
++  const root = await fixture(t);
++  const overlap = turn('b', 5);
++  const endpoint = 'archived_sessions/b.jsonl';
++  await put(root, 'sessions/2030/01/01/a.jsonl', [meta('native'), ...turn('a', 1), ...overlap]);
++  await put(root, endpoint, [meta('native'), ...overlap, { type: 'compacted', payload: { message: 'lossy summary', replacement_history: [{ role: 'user', content: 'withdrawn' }] } },
++  ...turn('old', 9), event(13, 'thread_rolled_back', { num_turns: 1 }), ...turn('new', 14),
++  event(18, 'task_started', { turn_id: 'active' }), event(19, 'user_message', { message: 'in flight' }),
++  item(20, 'message', { role: 'assistant', phase: 'commentary', content: [{ type: 'output_text', text: 'writing' }] }),
++  ]);
++  await put(root, 'session_index.jsonl', [{ id: 'native', thread_name: 'Native title' }]);
++  const before = await manifest(root);
++  const list = await scanSource('codex', root);
++  assert.deepEqual(list, [{ provider: 'codex', sourceId: 'native', projectPath: cwd, title: 'Native title', archived: true, lastActivity: stamp(20) }]);
++  const h = await readSource('codex', 'native', root);
++  assert.deepEqual(h.turns.map(t => t.id), ['a', 'b', 'new']);
++  assert.deepEqual(texts(h), ['question a', 'answer a', 'question b', 'answer b', 'question new', 'answer new']);
++  assert.equal(h.running, true);
++  assert.equal(h.incomplete, false);
++  const commonId = h.turns[1].messages[0].id;
++  const backup = await fixture(t);
++  await put(backup, 'native.jsonl', [meta('native'), ...overlap]);
++  assert.equal((await readSource('codex', 'native', backup)).turns[0].messages[0].id, commonId);
++  assert.deepEqual(await manifest(root), before);
++});
++
++test('Codex user fork can replay its own inherited prefix or explicitly reference a parent turn and roll it back', async t => {
++  const root = await fixture(t);
++  await put(root, 'sessions/parent.jsonl', [meta('parent'), ...turn('a', 1), ...turn('b', 5), ...turn('after', 9)]);
++  await put(root, 'sessions/fork.jsonl', [meta('fork', { forked_from_id: 'parent' }), ...turn('b', 5), ...turn('fork-only', 14)]);
++  await put(root, 'sessions/cut.jsonl', [meta('cut', { forked_from_id: 'parent', forked_from_turn_id: 'b' }), event(10, 'thread_rolled_back', { num_turns: 1 }), ...turn('replacement', 14)]);
++  const fork = await readSource('codex', 'fork', root);
++  assert.deepEqual(fork.turns.map(t => t.id), ['a', 'b', 'fork-only']);
++  assert.deepEqual(fork.lineage, { sourceId: 'parent', boundaryId: 'b' });
++  const cut = await readSource('codex', 'cut', root);
++  assert.deepEqual(cut.turns.map(t => t.id), ['a', 'replacement']);
++  assert.equal(cut.incomplete, false);
++});
++
++test('Codex returns only confirmed children, exposes recorded calls, results, image data and terminal states', async t => {
++  const root = await fixture(t);
++  const spawn = (id: string, who: string) => [
++    item(4, 'function_call', { name: 'spawn_agent', call_id: id, arguments: '{"message":"go"}' }),
++    item(5, 'function_call_output', { call_id: id, output: JSON.stringify({ agent_id: who }) }),
++  ];
++  const annotation = { thread_source: 'subagent', source: { subagent: { thread_spawn: { parent_thread_id: 'parent' } } } };
++  await put(root, 'sessions/p.jsonl', [meta('parent'), event(1, 'task_started', { turn_id: 't' }),
++  item(2, 'message', { role: 'user', content: [{ type: 'input_text', text: 'delegate' }, { type: 'input_image', image_url: 'data:image/png;base64,QUJD' }] }),
++  event(2, 'user_message', { message: 'delegate', local_images: ['uploads/screenshot.png'] }),
++  ...spawn('call', 'child'), ...spawn('other-call', 'missing'),
++  event(6, 'token_count', { info: { total_token_usage: { total_tokens: 31 }, model_context_window: 999 } }),
++  item(7, 'message', { id: 'stop-message', role: 'assistant', content: 'received' }), event(8, 'turn_aborted', { turn_id: 't' }),
++  ]);
++  await put(root, 'sessions/c.jsonl', [meta('child', annotation), ...turn('child-only', 1)]);
++  await put(root, 'sessions/o.jsonl', [meta('orphan', { thread_source: 'subagent' }), ...turn('unrelated', 1)]);
++  const h = await readSource('codex', 'parent', root);
++  assert.deepEqual((await scanSource('codex', root)).map(s => s.sourceId), ['parent']);
++  assert.deepEqual(h.children.map(c => [c.sourceId, c.missing]), [['child', false], ['missing', true]]);
++  assert.equal(h.turns[0].status, 'stopped');
++  assert.deepEqual(h.turns[0].messages.map(m => m.role), ['user', 'assistant', 'tool', 'assistant', 'tool', 'assistant']);
++  assert.deepEqual(h.tokenUsage, { used: 31, total: 999 });
++  const [attached] = h.turns[0].messages[0].attachments;
++  assert.deepEqual([attached.name, attached.dataBase64], ['screenshot.png', 'QUJD']);
++  assert.deepEqual(texts(h.children[0]), ['question child-only', 'answer child-only']);
++});
++
++test('known gaps preserve other verified rounds and an unavailable source rejects updates', async t => {
++  const root = await fixture(t);
++  await put(root, 'p/main.jsonl', [
++    c('user', 'u4', 'missing-parent', 'four'), c('assistant', 'a4', 'u4', 'verified'),
++    c('user', 'u5', 'a4', 'lost response'), '{broken line',
++    c('assistant', 'a5', 'u5', 'fragment'),
++    c('user', 'u6', 'a5', 'six'), c('assistant', 'a6', 'u6', 'also verified'),
++  ]);
++  const h = await readSource('claude', 'main', root);
++  assert.equal(h.incomplete, true);
++  assert.deepEqual(texts(h), ['four', 'verified', 'six', 'also verified']);
++  await assert.rejects(readSource('claude', 'wrong', root), /unavailable/);
++  await assert.rejects(readSource('codex', 'main', root), /unavailable/);
++  await assert.rejects(readSource('claude', 'main', path.join(root, 'offline')), /unavailable/);
++});
++
++test('a selected backup cannot read through an external transcript/attachment symlink', async t => {
++  const root = await fixture(t), elsewhere = await fixture(t);
++  await put(elsewhere, 'foreign.jsonl', [meta('foreign'), ...turn('should-skip', 1)]);
++  await mkdir(path.join(root, 'sessions'));
++  await symlink(path.join(elsewhere, 'foreign.jsonl'), path.join(root, 'sessions', 'foreign.jsonl'), 'file');
++  await symlink(path.join(elsewhere, 'foreign.jsonl'), path.join(root, 'outside'), 'file');
++  await put(root, 'sessions/s.jsonl', [meta('visible'), event(1, 'task_started', { turn_id: 'visible-turn' }),
++  event(2, 'user_message', { message: 'attached', attachments: [{ name: 'outside', path: 'outside' }] }),
++  event(3, 'task_complete', { turn_id: 'visible-turn', last_agent_message: 'ok' }),
++  ]);
++  const h = await readSource('codex', 'visible', root);
++  assert.deepEqual((await scanSource('codex', root)).map(s => s.sourceId), ['visible']);
++  assert.equal(h.turns[0].messages[0].attachments[0].missing, true);
++});
++
++test('metadata cache observes append, same-size atomic replacement, rename, archive and removal without reopening unrelated bodies', async t => {
++  const fs = (await import('node:fs/promises')).default;
++  const { syncBuiltinESMExports } = await import('node:module');
++  const root = await fixture(t);
++  const target = 'sessions/one.jsonl';
++  const other = 'sessions/two.jsonl';
++  await put(root, target, [meta('one'), ...turn('a', 1)]);
++  await put(root, other, [meta('two'), ...turn('b', 1)]);
++  await put(root, 'session_index.jsonl', [{ id: 'one', thread_name: 'Indexed' }]);
++  const opened: string[] = [];
++  const original = fs.open;
++  const hook = t.mock.method(fs, 'open', (...args: Parameters<typeof original>) => {
++    opened.push(String(args[0]));
++    return original(...args);
++  });
++  syncBuiltinESMExports();
++  t.after(() => { hook.mock.restore(); syncBuiltinESMExports(); });
++  assert.equal((await scanSource('codex', root)).length, 2);
++  opened.length = 0;
++  await readSource('codex', 'one', root);
++  assert.deepEqual(opened, [path.join(root, target)]);
++  await put(root, other, [meta('two'), ...turn('b', 1), ...turn('more', 10)]);
++  opened.length = 0;
++  assert.equal((await scanSource('codex', root))[0].lastActivity, stamp(13));
++  assert.deepEqual(opened, [path.join(root, other)]);
++  const oldStat = await fs.stat(path.join(root, other));
++  const replacement = 'replacement.jsonl';
++  await put(root, replacement, [meta('alt'), ...turn('b', 1), ...turn('more', 10)]);
++  assert.equal((await fs.stat(path.join(root, replacement))).size, oldStat.size);
++  await fs.utimes(path.join(root, replacement), oldStat.atime, oldStat.mtime);
++  await fs.rename(path.join(root, replacement), path.join(root, other));
++  assert.deepEqual((await scanSource('codex', root)).map(s => s.sourceId).sort(), ['alt', 'one']);
++  await mkdir(path.join(root, 'archived_sessions'));
++  await fs.rename(path.join(root, other), path.join(root, 'archived_sessions', 'two.jsonl'));
++  assert.equal((await scanSource('codex', root)).find(s => s.sourceId === 'alt')?.archived, true);
++  await fs.unlink(path.join(root, target));
++  assert.deepEqual((await scanSource('codex', root)).map(s => s.sourceId), ['alt']);
++});
++
++test('denied rollout does not block unrelated migration; a known required unreadable segment fails closed', async t => {
++  const fs = (await import('node:fs/promises')).default;
++  const { syncBuiltinESMExports } = await import('node:module');
++  const root = await fixture(t);
++  await put(root, 'sessions/good.jsonl', [meta('ready'), ...turn('ok', 1)]);
++  await put(root, 'sessions/a.jsonl', [meta('partial'), ...turn('a', 1)]);
++  await put(root, 'sessions/b.jsonl', [meta('partial'), ...turn('b', 10)]);
++  await scanSource('codex', root);
++  await fs.appendFile(path.join(root, 'sessions/b.jsonl'), '\n');
++  const original = fs.open;
++  const hook = t.mock.method(fs, 'open', (...args: Parameters<typeof original>) => {
++    if (path.basename(String(args[0])) === 'b.jsonl') return Promise.reject(Object.assign(new Error('Permission denied'), { code: 'EACCES' }));
++    return original(...args);
++  });
++  syncBuiltinESMExports();
++  t.after(() => { hook.mock.restore(); syncBuiltinESMExports(); });
++  assert.equal((await readSource('codex', 'ready', root)).turns.length, 1);
++  await assert.rejects(readSource('codex', 'partial', root), /required source segment is unavailable/);
++});
++
++test('Claude displays the actual native title even when prompt history changes after rename', async t => {
++  const root = await fixture(t);
++  const transcript = [c('user', 'u', null, 'first prompt'), c('assistant', 'a', 'u', 'answer')];
++  await put(root, 'projects/proj/main.jsonl', [...transcript, { type: 'ai-title', sessionId: 'main', aiTitle: 'Native auto title' }]);
++  await put(root, 'history.jsonl', [{ sessionId: 'main', display: 'old user prompt' }, { sessionId: 'main', display: 'latest unrelated user prompt' }]);
++  assert.equal((await scanSource('claude', root))[0].title, 'Native auto title');
++  await put(root, 'projects/proj/main.jsonl', [...transcript, { type: 'custom-title', sessionId: 'main', customTitle: 'Manual rename' },
++  { type: 'last-prompt', sessionId: 'main', lastPrompt: 'newest question' }]);
++  assert.equal((await readSource('claude', 'main', root)).title, 'Manual rename');
++});
++
++test('default discovery uses the personal mock homes while the product Claude config is isolated', async t => {
++  const home = await fixture(t);
++  t.mock.method(os, 'homedir', () => home);
++  const codexHome = process.env.CODEX_HOME, productHome = process.env.CLAUDE_CONFIG_DIR;
++  process.env.CODEX_HOME = path.join(home, '.codex');
++  process.env.CLAUDE_CONFIG_DIR = path.join(home, '.claude-igemini');
++  t.after(() => {
++    if (codexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = codexHome;
++    if (productHome === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = productHome;
++  });
++  await put(home, '.claude/projects/p/main.jsonl', [c('user', 'u', null, 'personal'), c('assistant', 'a', 'u', 'personal answer')]);
++  await put(home, '.claude-igemini/projects/p/private.jsonl', [c('user', 'u', null, 'product data', { sessionId: 'private' })]);
++  await put(home, '.codex/sessions/x.jsonl', [meta('codex-personal'), ...turn('complete', 1)]);
++  assert.deepEqual((await scanSource('claude')).map(s => s.sourceId), ['main']);
++  assert.deepEqual((await scanSource('codex')).map(s => s.sourceId), ['codex-personal']);
++  assert.deepEqual(texts(await readSource('claude', 'main')), ['personal', 'personal answer']);
++});
++
++test('a partial compaction-only backup can recover identified original turns with an explicit final answer', async t => {
++  const root = await fixture(t);
++  await put(root, 'partial.jsonl', [meta('partial'), {
++    type: 'compacted', payload: {
++      message: 'lossy summary', replacement_history: [
++        { type: 'message', id: 'original', role: 'user', content: 'kept question' },
++        { type: 'message', id: 'final', role: 'assistant', phase: 'final_answer', content: 'kept answer' },
++        { type: 'message', id: 'summary', role: 'user', content: 'lossy summary' },
++        { type: 'message', id: 'unknown', role: 'assistant', phase: 'commentary', content: 'unconfirmed' },
++      ]
++    }
++  }]);
++  const h = await readSource('codex', 'partial', root);
++  assert.equal(h.incomplete, true);
++  assert.deepEqual(texts(h), ['kept question', 'kept answer']);
++  assert.deepEqual(h.turns[0].messages.map(m => m.id), ['original', 'final']);
++});
++
++test('rolling back the only spawn also drops its recorded child dependency', async t => {
++  const root = await fixture(t);
++  await put(root, 'sessions/main.jsonl', [meta('main'), ...turn('keep', 1), event(5, 'task_started', { turn_id: 'retracted' }),
++  event(6, 'user_message', { message: 'spawn' }),
++  item(7, 'function_call', { name: 'spawn_agent', call_id: 'gone', arguments: '{}' }),
++  item(8, 'function_call_output', { call_id: 'gone', output: '{"agent_id":"child"}' }),
++  event(9, 'task_complete', { turn_id: 'retracted', last_agent_message: 'done' }),
++  event(10, 'thread_rolled_back', { num_turns: 1 })]);
++  await put(root, 'sessions/child.jsonl', [meta('child', { thread_source: 'subagent', parent_thread_id: 'main' }), ...turn('child-only', 1)]);
++  const h = await readSource('codex', 'main', root);
++  assert.deepEqual(h.children, []);
++  assert.deepEqual(texts(h), ['question keep', 'answer keep']);
++});
++
++test('Claude compact boundary keeps its logical parent and takes usage only from a completed effective turn', async t => {
++  const root = await fixture(t);
++  await put(root, 'projects/p/main.jsonl', [c('user', 'first', null, 'early original'), c('assistant', 'a1', 'first', 'early answer'),
++  { type: 'system', subtype: 'compact_boundary', uuid: 'compact', parentUuid: null, logicalParentUuid: 'a1', sessionId: 'main' },
++  c('user', 'summary', 'compact', 'summary', { isCompactSummary: true }),
++  c('user', 'last', 'summary', 'late original'), c('assistant', 'a2', 'last', 'late answer', {
++    message: {
++      role: 'assistant', content: 'late answer',
++      stop_reason: 'end_turn', usage: { input_tokens: 20, cache_read_input_tokens: 11, output_tokens: 3, model_context_window: 1000 }
++    }
++  }),
++  c('user', 'running', 'a2', 'next'), c('assistant', 'pending', 'running', 'typing', { message: { role: 'assistant', content: 'typing', usage: { input_tokens: 100 } } })]);
++  const h = await readSource('claude', 'main', root);
++  assert.deepEqual(texts(h), ['early original', 'early answer', 'late original', 'late answer']);
++  assert.deepEqual(h.tokenUsage, { used: 34, total: 1000 });
++  assert.equal(h.incomplete, false);
++  assert.equal(h.running, true);
++});
++
++test('Codex ignores extra model-input instructions and retains native item IDs from paired message events', async t => {
++  const root = await fixture(t);
++  await put(root, 'sessions/paired.jsonl', [meta('paired'), event(1, 'task_started', { turn_id: 'turn' }),
++  item(2, 'message', { id: 'config', role: 'user', content: '# AGENTS.md instructions for /fixture' }),
++  item(3, 'message', { id: 'actual', role: 'user', content: 'a human question' }),
++  event(3, 'user_message', { message: 'a human question' }),
++  event(4, 'agent_message', { message: 'replied' }),
++  item(4, 'message', { id: 'native-answer', role: 'assistant', content: 'replied' }),
++  event(5, 'task_complete', { turn_id: 'turn', last_agent_message: 'replied' }),
++  ]);
++  const h = await readSource('codex', 'paired', root);
++  assert.deepEqual(texts(h), ['a human question', 'replied']);
++  assert.deepEqual(h.turns[0].messages.map(m => m.id), ['actual', 'native-answer']);
++});
++
++test('editing a user prompt with no item UUID preserves its recorded native turn slot', async t => {
++  const root = await fixture(t);
++  const write = (text: string) => put(root, 'sessions/main.jsonl', [meta('main'),
++  event(1, 'task_started', { turn_id: 'original-turn' }), event(2, 'user_message', { message: text }),
++  event(3, 'task_complete', { turn_id: 'original-turn', last_agent_message: 'response' })]);
++  await write('old prompt');
++  const before = await readSource('codex', 'main', root);
++  await write('edited prompt');
++  const after = await readSource('codex', 'main', root);
++  assert.equal(before.turns[0].messages[0].id, after.turns[0].messages[0].id);
++  assert.deepEqual(texts(after), ['edited prompt', 'response']);
++});

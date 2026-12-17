@@ -1,0 +1,95 @@
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+index df6676a..b0822e6 100644
+--- a/server/modules/websocket/services/round-shell.js
++++ b/server/modules/websocket/services/round-shell.js
+@@ -309,7 +309,10 @@ function handleHook(term,proc,event,reply,connected) {
+ 
+ function controlPipe(term,socket) {
+   const lines = readline.createInterface({input:socket});
+-  socket.on('error',() => socket.destroy());
++  const disconnect = () => socket.destroy();
++  socket.on('error',disconnect);
++  lines.on('error',disconnect);
++  socket.once('close',() => lines.close());
+   lines.once('line',line => {
+     const reply = (response,after) => {
+       if (after) socket.once('close',after);
+diff --git a/server/modules/websocket/tests/session-rounds.test.js b/server/modules/websocket/tests/session-rounds.test.js
+index ad44122..e58bf03 100644
+--- a/server/modules/websocket/tests/session-rounds.test.js
++++ b/server/modules/websocket/tests/session-rounds.test.js
+@@ -1,6 +1,7 @@
+ import assert from 'node:assert/strict';
+ import { EventEmitter } from 'node:events';
+ import fs from 'node:fs';
++import net from 'node:net';
+ import os from 'node:os';
+ import path from 'node:path';
+ import { randomUUID } from 'node:crypto';
+@@ -157,6 +158,37 @@ test('disconnect preserves original menu, explicit takeover reattaches to the sa
+   await until(()=>stale.frames.find(f=>f.type==='error'),'stale terminal rejected');
+ });
+ 
++test('a broken hook pipe only closes that connection and preserves a waiting turn',async context => {
++  const createServer = net.createServer;
++  let listener;
++  context.mock.method(net,'createServer',(...args) => {
++    listener = createServer(...args);
++    return listener;
++  });
++  const id = makeSession();
++  const owner = chat(id,'shell');
++  const tty = shell(id,owner.client);
++  await until(()=>tty.output().includes('fixture TUI ready'),'idle PTY');
++  tty.sendFrame({type:'input',data:'form\r'});
++  await until(()=>owner.state()?.question?.mode==='form','waiting hook');
++  const {roundId,question} = owner.state();
++  for (const code of ['EPIPE','ECONNRESET']) {
++    const socket = new net.Socket();
++    assert.ok(listener.emit('connection',socket));
++    const closed = new Promise(resolve=>socket.once('close',resolve));
++    socket.destroy(Object.assign(new Error(code),{code}));
++    await closed;
++    assert.equal(owner.state().roundId,roundId);
++    assert.equal(owner.state().phase,'waiting');
++    assert.ok(isSessionRunning(id));
++  }
++  owner.frame('round.answer',{roundId,questionId:question.id,allow:true,updatedInput:{answers:{'Your answer?':'ok'}}});
++  await until(()=>owner.state()?.outcome==='completed','published answer');
++  assert.equal(isSessionRunning(id),false);
++  tty.close();
++  owner.ws.close();
++});
++
+ test('disconnected shell form resumes once, a later stop waits for the real child close',async () => {
+   const id=makeSession(), origin=chat(id,'shell'), peer=chat(id,'chat');
+   const tty=shell(id,origin.client);
+diff --git a/tests/session-copies-ui/browser.test.mjs b/tests/session-copies-ui/browser.test.mjs
+index bd692f6..844d0bf 100644
+--- a/tests/session-copies-ui/browser.test.mjs
++++ b/tests/session-copies-ui/browser.test.mjs
+@@ -18,7 +18,7 @@ const copy = (id, title, options = {}) => ({
+ });
+ const message = (id, text) => ({ id, text, role: 'assistant', turnId: 't-' + id, turnStatus: 'completed', timestamp: stamp, attachments: [] });
+ let browser;
+-before(async () => { browser = await chromium.launch({ headless: true }); });
++before(async () => { browser = await chromium.launch({ executablePath: process.env.IGEMINI_TEST_CHROMIUM, headless: true }); });
+ after(async () => { await browser?.close(); });
+ 
+ async function mockApp(t, options = {}) {
+@@ -317,6 +317,7 @@ for (const kind of ['session', 'project']) {
+       }
+     };
+     const dialog = page.getByRole('dialog', { name: kind === 'session' ? 'Delete Session' : 'Remove Project' });
++    if (kind === 'session') await page.getByRole('button', { name: /Fixture project/ }).click();
+     await open();
+     const cleanup = dialog.getByRole('checkbox');
+     const records = dialog.getByRole('button', { name: 'Permanently remove index records only' });
+@@ -353,6 +354,7 @@ for (const kind of ['session', 'project']) {
+     await refreshed;
+     await dialog.waitFor({ state: 'hidden' });
+     assert.equal(deletes().length, 3);
++    if (kind === 'session') await page.getByRole('link', { name: /User title/ }).waitFor({ state: 'hidden' });
+     assert.equal(deletes().at(-1).query.deletedFromDisk, kind === 'project' ? 'true' : 'false');
+   });
+ }

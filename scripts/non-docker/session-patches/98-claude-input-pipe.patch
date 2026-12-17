@@ -1,0 +1,283 @@
+diff --git a/server/claude-sdk.js b/server/claude-sdk.js
+index 276f399..11443b3 100644
+--- a/server/claude-sdk.js
++++ b/server/claude-sdk.js
+@@ -13,6 +13,7 @@
+  */
+ 
+ import crypto from 'crypto';
++import { spawn } from 'node:child_process';
+ import { promises as fs, readFileSync } from 'fs';
+ import os from 'os';
+ import path from 'path';
+@@ -476,6 +477,8 @@ async function queryClaudeSDK(command, options = {}, ws) {
+   const { sessionId, sessionSummary } = options;
+   let capturedSessionId = sessionId;
+   let sessionCreatedSent = false;
++  let inputFailure;
++  let receivedResult = false;
+ 
+   const emitNotification = (event) => {
+     notifyUserIfEnabled({
+@@ -505,11 +508,22 @@ async function queryClaudeSDK(command, options = {}, ws) {
+     });
+ 
+     const round = options.roundRuntime;
+-    if (round) {
+-      if (!sessionId) sdkOptions.sessionId = round.nativeId;
+-      sdkOptions.abortController = round.controller;
+-      sdkOptions.spawnClaudeCodeProcess = round.spawn;
+-    }
++    if (round && !sessionId) sdkOptions.sessionId = round.nativeId;
++    const controller = round?.controller ?? new AbortController();
++    sdkOptions.abortController = controller;
++    sdkOptions.spawnClaudeCodeProcess = ({ command, args, cwd, env, signal }) => {
++      const child = spawn(command, args, {
++        cwd, env, signal, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore']
++      });
++      child.stdin.on('error', (cause) => {
++        if (receivedResult || inputFailure || controller.signal.aborted) return;
++        inputFailure = new Error('The assistant stopped accepting input before the request finished.');
++        console.warn('[Claude SDK] CLI input closed:', cause?.code === 'EPIPE' ? 'EPIPE' : 'stream error');
++        if (child.exitCode === null && child.signalCode === null) controller.abort();
++      });
++      round?.trackChild(child);
++      return child;
++    };
+ 
+     const mcpServers = await loadMcpConfig(options.cwd);
+     if (mcpServers) {
+@@ -639,7 +653,7 @@ async function queryClaudeSDK(command, options = {}, ws) {
+         options: sdkOptions
+       });
+     } catch (hookError) {
+-      if (round) throw hookError;
++      if (round || inputFailure) throw hookError;
+       // Older/newer SDK versions may not accept hook shapes yet.
+       // Keep notification behavior operational via runtime events even if hook registration fails.
+       console.warn('Failed to initialize Claude query with hooks, retrying without hooks:', hookError?.message || hookError);
+@@ -666,7 +680,10 @@ async function queryClaudeSDK(command, options = {}, ws) {
+     console.log('Starting async generator loop for session:', capturedSessionId || 'NEW');
+     let resultFailed = false;
+     for await (const message of queryInstance) {
+-      if (message.type === 'result') resultFailed = message.is_error || message.subtype !== 'success';
++      if (message.type === 'result') {
++        receivedResult = true;
++        resultFailed = message.is_error || message.subtype !== 'success';
++      }
+       // Capture session ID from first message
+       if (message.session_id && !capturedSessionId) {
+ 
+@@ -708,6 +725,8 @@ async function queryClaudeSDK(command, options = {}, ws) {
+       }
+     }
+ 
++    if (inputFailure) throw inputFailure;
++
+     // Clean up session on completion
+     if (capturedSessionId) {
+       removeSession(capturedSessionId);
+@@ -728,8 +747,9 @@ async function queryClaudeSDK(command, options = {}, ws) {
+     });
+     // Complete
+ 
+-  } catch (error) {
+-    console.error('SDK query error:', error);
++  } catch (cause) {
++    const error = inputFailure ?? cause;
++    if (!inputFailure) console.error('SDK query error:', error);
+ 
+     // Clean up session on error
+     if (capturedSessionId) {
+@@ -744,7 +764,7 @@ async function queryClaudeSDK(command, options = {}, ws) {
+     }
+ 
+     // Check if Claude CLI is installed for a clearer error message
+-    const installed = await providerAuthService.isProviderInstalled('claude');
++    const installed = Boolean(inputFailure) || await providerAuthService.isProviderInstalled('claude');
+     const errorContent = !installed
+       ? 'Claude Code is not installed. Please install it first: https://docs.anthropic.com/en/docs/claude-code'
+       : error.message;
+diff --git a/server/modules/websocket/services/round-chat.js b/server/modules/websocket/services/round-chat.js
+index a15faa1..e0e8852 100644
+--- a/server/modules/websocket/services/round-chat.js
++++ b/server/modules/websocket/services/round-chat.js
+@@ -1,5 +1,4 @@
+ import { randomUUID } from 'node:crypto';
+-import { spawn } from 'node:child_process';
+ import { chatRunRegistry } from './chat-run-registry.service.js';
+ import { ack, clientFor } from './round-protocol.js';
+ import { answered, ask, receipt, rejectRequest, startRound, finishRound, workerStarted } from './session-rounds.js';
+@@ -42,11 +41,9 @@ export async function runChat(ws, principal, data, spawnQuery, images) {
+       sessionId:scope.resume ? scope.nativeId : undefined, resume:scope.resume,
+       roundRuntime: {
+         nativeId:scope.nativeId, controller:run.controller,
+-        spawn({command,args,cwd,env,signal}) {
+-          const child = spawn(command,args,{cwd,env,signal,windowsHide:true,stdio:'pipe'});
++        trackChild(child) {
+           closed.push(new Promise(resolve => child.once('close',resolve)));
+           if (child.pid) workerStarted(run,child.pid);
+-          return child;
+         }
+       }
+     },writer);
+diff --git a/server/modules/websocket/tests/claude-input.test.js b/server/modules/websocket/tests/claude-input.test.js
+new file mode 100644
+index 0000000..8cf8e23
+--- /dev/null
++++ b/server/modules/websocket/tests/claude-input.test.js
+@@ -0,0 +1,154 @@
++import assert from 'node:assert/strict';
++import childProcess from 'node:child_process';
++import { randomUUID } from 'node:crypto';
++import { EventEmitter } from 'node:events';
++import fs from 'node:fs';
++import { syncBuiltinESMExports } from 'node:module';
++import os from 'node:os';
++import path from 'node:path';
++import { after, mock, test } from 'node:test';
++import { setTimeout as delay } from 'node:timers/promises';
++
++const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ig-input-')));
++const config = path.join(home, '.claude-igemini');
++const cli = path.join(home, 'fixture.mjs');
++fs.mkdirSync(config);
++fs.writeFileSync(cli, 'setTimeout(() => process.exit(67), 12000);');
++for (const key of Object.keys(process.env)) {
++  if (!['PATH','TMP','TEMP','TMPDIR','LANG','SYSTEMROOT','SYSTEMDRIVE','COMSPEC','PATHEXT','NODE_TEST_CONTEXT'].includes(key.toUpperCase()))
++    delete process.env[key];
++}
++Object.assign(process.env, {HOME:home, USERPROFILE:home, CLAUDE_CONFIG_DIR:config,
++  DATABASE_PATH:path.join(home,'app.db'), CLAUDE_CLI_PATH:cli, ANTHROPIC_MODEL:'sonnet',
++  ANTHROPIC_BASE_URL:'http://127.0.0.1:1', ANTHROPIC_AUTH_TOKEN:'fixture-only'});
++
++const workers = [];
++const spawn = childProcess.spawn;
++mock.method(childProcess, 'spawn', (command, args, options) => {
++  const child = spawn(command, args, options);
++  if (args?.includes(cli)) {
++    const worker = {child, closed:false};
++    workers.push(worker);
++    child.once('close', () => { worker.closed = true; });
++  }
++  return child;
++});
++syncBuiltinESMExports();
++
++const {initializeDatabase, getConnection, closeConnection, sessionsDb} = await import('../../database/index.js');
++const {initializeSessionCopies} = await import('../../session-copies/index.js');
++const {queryClaudeSDK} = await import('../../../claude-sdk.js');
++const {handleChatConnection} = await import('../services/chat-websocket.service.js');
++const {currentRound} = await import('../services/session-rounds.js');
++const {runnable} = await import('../services/round-transcript.js');
++await initializeDatabase();
++initializeSessionCopies();
++const db = getConnection();
++db.prepare("INSERT INTO users(username,password_hash) VALUES ('fixture','fixture')").run();
++after(async () => {
++  mock.restoreAll();
++  syncBuiltinESMExports();
++  for (const {child,closed} of workers) if (!closed) child.kill();
++  await until(()=>workers.every(worker=>worker.closed));
++  closeConnection();
++  fs.rmSync(home,{recursive:true,force:true});
++});
++
++async function until(condition) {
++  for (let attempt=0; attempt<450; attempt++) {
++    if (condition()) return;
++    await delay(20);
++  }
++  assert.fail('CLI worker did not reach the expected state');
++}
++
++function start() {
++  const sessionId = sessionsDb.createAppSession(randomUUID(),'claude',home);
++  const clientId = randomUUID();
++  const frames = [];
++  const socket = Object.assign(new EventEmitter(), {readyState:1,send:data=>frames.push(JSON.parse(data))});
++  handleChatConnection(socket,{user:{id:1}},{spawnFns:{claude:queryClaudeSDK},abortFns:{},getPendingApprovalsForSession:()=>[]});
++  const send = (type,extra) => socket.emit('message',Buffer.from(JSON.stringify({type,sessionId,clientId,requestId:randomUUID(),...extra})));
++  send('round.observe',{side:'chat'});
++  send('chat.send',{content:'fixture',options:{model:'sonnet'}});
++  const state = () => frames.findLast(frame=>frame.kind==='round_state');
++  return {sessionId, send, state, socket};
++}
++
++function failInput(worker, code) {
++  worker.child.stdin.emit('error',Object.assign(new Error('do not expose fixture details'),{code}));
++}
++
++test('broken stdin is local to one round, close precedes unlock and user stop still wins', async () => {
++  const first = start();
++  await until(()=>workers.length===1);
++  const second = start();
++  await until(()=>workers.length===2);
++  const run = currentRound(first.sessionId);
++  const transcript = path.join(config,'projects',home.replace(/[^a-z0-9-]/gi,'-'),run.scope.nativeId+'.jsonl');
++  const history = ['user','assistant'].map(role=>JSON.stringify({type:role,sessionId:run.scope.nativeId,
++    message:{role,content:role==='user' ? 'fixture' : 'partial answer'}})).join('\n')+'\n';
++  fs.mkdirSync(path.dirname(transcript),{recursive:true});
++  fs.writeFileSync(transcript,history);
++  failInput(workers[0],'EPIPE');
++  failInput(workers[0],'ERR_STREAM_DESTROYED');
++  assert.ok(run.controller.signal.aborted);
++  assert.equal(currentRound(first.sessionId),run);
++  assert.equal(currentRound(second.sessionId).controller.signal.aborted,false);
++  second.send('round.stop',{roundId:second.state().roundId});
++  failInput(workers[1],'ECONNRESET');
++  await until(()=>[first,second].every(client=>client.state()?.phase==='idle'));
++  for (const [index,client,expected] of [[0,first,'error'],[1,second,'stopped']]) {
++    assert.equal(workers[index].closed,true);
++    assert.equal(client.state().outcome,expected);
++    assert.equal(sessionsDb.getSessionById(client.sessionId).provider_session_id,index===0 ? run.scope.nativeId : null);
++    const rows = db.prepare('SELECT outcome,pid FROM ig_session_rounds WHERE session=?').all(client.sessionId);
++    assert.deepEqual(rows,[{outcome:expected,pid:null}]);
++    failInput(workers[index],'EPIPE');
++    assert.equal(client.state().outcome,expected);
++    client.socket.emit('close');
++  }
++  assert.equal(runnable(first.sessionId).resume,true);
++  assert.equal(fs.readFileSync(transcript,'utf8'),history);
++});
++
++test('SDK requests without a chat round also reject a broken input channel once', async () => {
++  const count = workers.length;
++  const frames = [];
++  const done = queryClaudeSDK('fixture',{cwd:home,model:'sonnet'},{send:frame=>frames.push(frame)});
++  await until(()=>workers.length>count);
++  failInput(workers[count],'EPIPE');
++  await done;
++  await until(()=>workers[count].closed);
++  assert.deepEqual(frames.filter(frame=>frame.kind==='complete').map(frame=>frame.exitCode),[1]);
++  assert.equal(frames.filter(frame=>frame.kind==='error').length,1);
++  assert.ok(!JSON.stringify(frames).includes('do not expose fixture details'));
++});
++
++test('input errors after a valid result do not turn success into failure', async () => {
++  fs.writeFileSync(cli,`
++    import { createInterface } from 'node:readline';
++    const input = createInterface({input:process.stdin});
++    input.on('line', line => {
++      const message = JSON.parse(line);
++      if (message.type==='control_request') console.log(JSON.stringify({
++        type:'control_response',response:{subtype:'success',request_id:message.request_id,response:{}}
++      }));
++      if (message.type==='user') console.log(JSON.stringify({
++        type:'result',subtype:'success',session_id:'${randomUUID()}',result:'ok',is_error:false
++      }));
++    });
++    setTimeout(()=>process.exit(67),12000).unref();
++  `);
++  const controller = new AbortController();
++  const frames = [];
++  let worker;
++  const roundRuntime = {controller,nativeId:randomUUID(),trackChild:child=>{ worker={child}; }};
++  await queryClaudeSDK('fixture',{cwd:home,model:'sonnet',roundRuntime},{send:frame=>{
++    frames.push(frame);
++    if (frame.kind==='session_created') failInput(worker,'EPIPE');
++  }});
++  assert.equal(frames.filter(frame=>frame.kind==='session_created').length,1);
++  assert.equal(controller.signal.aborted,false);
++  assert.deepEqual(frames.filter(frame=>frame.kind==='complete').map(frame=>frame.exitCode),[0]);
++});

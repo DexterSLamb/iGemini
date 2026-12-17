@@ -1,0 +1,134 @@
+diff --git a/src/components/session-rounds/useComposerDraft.ts b/src/components/session-rounds/useComposerDraft.ts
+--- a/src/components/session-rounds/useComposerDraft.ts
++++ b/src/components/session-rounds/useComposerDraft.ts
+@@ -4,12 +4,23 @@
+ 
+ type Account = string | number | null | undefined;
+ type Selection = { start: number; end: number; direction: 'forward' | 'backward' | 'none' };
+-type Draft = { text: string; images: File[]; revision: string; selection?: Selection; failed?: boolean };
++type Draft = { text: string; images: File[]; revision: string; fork?: string; selection?: Selection; failed?: boolean };
+ const drafts = new Map<string, Draft>();
+ const draftKey = (account: Account, projectId?: string, sessionId?: string | null) =>
+   JSON.stringify(['igemini.chat.draft', account == null ? null : String(account), projectId, sessionId || null]);
+ const prefix = (key: string) => key + ':saved:';
++const revisionToken = (key: string, revision: string) => revision.slice(prefix(key).length).split('#')[0];
+ 
++function recoverWindowRevision(key: string, draft: Draft, revision: string | null, text: string | null) {
++  if (!revision?.startsWith(prefix(key)) || !text || localStorage.getItem(revision) !== null) return;
++  const suffix = '#' + revisionToken(key, revision);
++  if (!revisions(key).some(id => id.endsWith(suffix) && localStorage.getItem(id) !== text)) return;
++  draft.text = text;
++  draft.revision = revision;
++  try { localStorage.setItem(revision, text); }
++  catch { draft.failed = true; }
++}
++
+ function revisions(key: string) {
+   try { return Object.keys(localStorage).filter(id => id.startsWith(prefix(key))).sort().reverse(); }
+   catch { return []; }
+@@ -21,10 +32,11 @@
+   draft.failed = false;
+   if (durable) {
+     try {
+-      const next = text ? prefix(key) + Date.now() + ':' + newRequestId() : '';
++      const next = text ? prefix(key) + Date.now() + ':' + newRequestId() + (draft.fork ? '#' + draft.fork : '') : '';
+       if (next) localStorage.setItem(next, text);
+       if (previous) localStorage.removeItem(previous);
+       draft.revision = next;
++      if (!next) draft.fork = undefined;
+     } catch { draft.failed = true; }
+   }
+   try {
+@@ -50,11 +62,14 @@
+       store(key, draft, previous, durable);
+       if (oldKey !== key && !draft.failed) sessionStorage.removeItem(oldKey);
+     } else if (durable) {
+-      const id = remembered?.startsWith(prefix(key)) && localStorage.getItem(remembered) !== null
+-        ? remembered : revisions(key)[0];
++      recoverWindowRevision(key, draft, remembered, previous);
++      const id = draft.revision || (remembered?.startsWith(prefix(key)) && localStorage.getItem(remembered) !== null
++        ? remembered : revisions(key)[0]);
+       if (id) {
+         draft.revision = id;
+-        draft.text = localStorage.getItem(id) ?? '';
++        draft.text = localStorage.getItem(id) ?? draft.text;
++        const [token, parent] = id.slice(prefix(key).length).split('#');
++        draft.fork = (remembered === id && parent) || token;
+       }
+     }
+   } catch { /* Storage unavailable. */ }
+@@ -87,11 +102,18 @@
+   const [generation, refresh] = useState(0);
+   useEffect(() => {
+     const changed = (event: StorageEvent) => {
+-      if (event.storageArea === localStorage && (!event.key || event.key.startsWith(prefix(key)))) refresh(count => count + 1);
++      if (event.storageArea !== localStorage || (event.key && !event.key.startsWith(prefix(key)))) return;
++      if (event.key === draft.revision && event.newValue === null && event.oldValue === draft.text) {
++        try {
++          if (sessionStorage.getItem(key + ':revision') === draft.revision)
++            recoverWindowRevision(key, draft, draft.revision, sessionStorage.getItem(key));
++        } catch { /* Storage unavailable. */ }
++      }
++      refresh(count => count + 1);
+     };
+     window.addEventListener('storage', changed);
+     return () => window.removeEventListener('storage', changed);
+-  }, [key]);
++  }, [key, draft]);
+   const saved = useMemo(() => durable ? revisions(key) : [], [key, durable, generation]);
+   const alternatives = saved.filter(id => id !== draft.revision && localStorage.getItem(id) !== null);
+   const selectRevision = (id: string) => {
+@@ -103,6 +125,7 @@
+       if (draft.failed) { render(count => count + 1); return; }
+     }
+     draft.revision = id;
++    draft.fork = revisionToken(key, id);
+     draft.text = text;
+     draft.selection = undefined;
+     try { sessionStorage.setItem(key, text); sessionStorage.setItem(key + ':revision', id); } catch { /* Memory remains usable. */ }
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -333,4 +333,42 @@
+   const editor = page.locator('.chat-composer-shell textarea:visible');
+   await until(() => editor.isEditable());
+   assert.equal(await editor.evaluate(node => node.rows), 2);
++});
++
++test('a tab reload keeps its own unsent draft when another window edited its revision', async t => {
++  const first = await openApp(t);
++  const editor = page => page.locator('.chat-composer-shell textarea:visible');
++  await until(() => editor(first.page).isEditable());
++  await editor(first.page).fill('draft A written here');
++  const second = await openApp(t, { shared: first.context });
++  await until(() => editor(second.page).isEditable());
++  assert.equal(await editor(second.page).inputValue(), 'draft A written here');
++  await editor(second.page).fill('first edit in B');
++  await editor(second.page).fill('draft B written there');
++  assert.equal(await editor(first.page).inputValue(), 'draft A written here');
++  await first.page.reload();
++  await until(() => editor(first.page).isEditable());
++  assert.equal(await editor(first.page).inputValue(), 'draft A written here');
++  assert.equal(await editor(second.page).inputValue(), 'draft B written there');
++  const cold = await openApp(t, { storageState: await first.context.storageState() });
++  await until(() => editor(cold.page).isEditable());
++  assert.equal(await editor(cold.page).inputValue(), 'draft B written there');
++  await cold.page.getByLabel('Other drafts for this conversation').selectOption({ label: 'draft A written here' });
++  assert.equal(await editor(cold.page).inputValue(), 'draft A written here');
++  assert(![first, second, cold].some(app => app.requests.some(r => r.frame.type === 'chat.send')));
+ });
++
++test('clearing an inherited draft does not recreate it in a reloaded tab', async t => {
++  const first = await openApp(t);
++  const editor = page => page.locator('.chat-composer-shell textarea:visible');
++  await until(() => editor(first.page).isEditable());
++  await editor(first.page).fill('discard this draft');
++  const second = await openApp(t, { shared: first.context });
++  await until(() => editor(second.page).isEditable());
++  assert.equal(await editor(second.page).inputValue(), 'discard this draft');
++  await editor(second.page).fill('');
++  await first.page.reload();
++  await until(() => editor(first.page).isEditable());
++  assert.equal(await editor(first.page).inputValue(), '');
++  assert(![first, second].some(app => app.requests.some(r => r.frame.type === 'chat.send')));
++});

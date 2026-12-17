@@ -1,0 +1,241 @@
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+--- a/server/modules/websocket/services/round-shell.js
++++ b/server/modules/websocket/services/round-shell.js
+@@ -15,6 +15,7 @@
+ import { send } from './round-protocol.js';
+ import { ManualTerminalReplay, TurnTerminalReplay } from './round-terminal-replay.js';
+ import { claudeArgs, mainSessionEvent, shellToolHook } from './round-shell-hooks.js';
++import { privateConfigRoot } from '../../session-copies/ownership.js';
+ 
+ const consoles = new Map();
+ const attachments = new Map();
+@@ -58,6 +59,47 @@
+   proc.pty.kill('SIGTERM');
+   proc.killTimer = setTimeout(() => { if (!proc.exited) proc.pty.kill('SIGKILL'); },3000);
+   proc.killTimer.unref();
++}
++
++function nativeStatus(proc) {
++  const root = privateConfigRoot();
++  const pid = proc.nativePid ?? proc.pty.pid;
++  if (!root || !Number.isSafeInteger(pid) || pid <= 0) return null;
++  const directory = path.join(root,'sessions');
++  const file = path.join(directory,pid+'.json');
++  let handle;
++  try {
++    if (!fs.lstatSync(directory).isDirectory()) return null;
++    const entry = fs.lstatSync(file);
++    if (!entry.isFile()) return null;
++    handle = fs.openSync(file,fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
++    const stat = fs.fstatSync(handle);
++    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 65536 || stat.ino !== entry.ino || stat.dev !== entry.dev) return null;
++    const state = JSON.parse(fs.readFileSync(handle,'utf8'));
++    return state.kind === 'interactive' && state.pid === pid && state.sessionId === proc.scope.nativeId &&
++      Number.isFinite(state.statusUpdatedAt) ? state : null;
++  } catch { return null; } finally { if (handle !== undefined) fs.closeSync(handle); }
++}
++
++function clearInterrupt(job) {
++  clearInterval(job.interruptTimer);
++  job.interruptTimer = null;
++}
++
++function observeEscape(term,proc,job) {
++  if (job.interruptTimer || job.finishing || job.restarting) return;
++  const pressed = Date.now();
++  const previous = nativeStatus(proc);
++  job.interruptTimer = setInterval(() => {
++    if (term.proc !== proc || term.job !== job || proc.killing || proc.exited || job.finishing ||
++        job.run.stopped || currentRound(term.id) !== job.run) { clearInterrupt(job); return; }
++    const state = nativeStatus(proc);
++    if (state?.status !== 'idle' || state.statusUpdatedAt < pressed ||
++        (previous?.status === 'idle' && state.statusUpdatedAt <= previous.statusUpdatedAt)) return;
++    job.outcome = 'stopped';
++    void finish(job);
++  },200);
++  job.interruptTimer.unref();
+ }
+ 
+ function beginJob(term,scope) {
+@@ -83,12 +125,15 @@
+ }
+ 
+ async function finish(job) {
++  clearInterrupt(job);
+   if (job.finishing) return job.finishing;
+   const {term,run} = job;
+   detachGuests(term,run.token);
+   run.controller.signal.removeEventListener('abort',job.abort);
+   for (const reply of job.answers.values()) reply({allow:false,message:'Turn ended'});
++  const flushUntil = job.outcome === 'stopped' && !run.stopped ? Date.now()+2000 : 0;
+   job.finishing = finishRound(run,job.outcome,() => syncTranscript(job.scope,{
++    expectUser: Date.now() < flushUntil,
+     expectAssistant: job.outcome === 'completed' && !run.stopped && !!term.proc && !term.proc.exited,
+     lastAssistant:job.lastAssistant
+   }));
+@@ -163,6 +208,7 @@
+   const job = term.job;
+   if (!job || job.finishing || job.restarting || proc.restart) { reply({}); return; }
+   if (name === 'Stop' || name === 'StopFailure') {
++    clearInterrupt(job);
+     if (name === 'Stop' && (event.background_tasks?.length || event.session_crons?.length)) { reply({}); return; }
+     job.outcome = name === 'Stop' ? 'completed' : 'error';
+     job.lastAssistant = event.last_assistant_message;
+@@ -425,8 +471,7 @@
+         ['stopping','syncing'].includes(run.phase))) return;
+     const owner = term.offer?.owner ?? term.client;
+     if ((!run || term.manual) && owner !== client) return;
+-    if (msg.type === 'input' && !term.manual && run &&
+-        (msg.data === '\x03' || (msg.data === '\x1b' && run.phase === 'running'))) {
++    if (msg.type === 'input' && !term.manual && run && msg.data === '\x03') {
+       control({type:'round.stop',sessionId:id,roundId:run.token},principal,null);
+       return;
+     }
+@@ -435,6 +480,7 @@
+       proc.pty.resize(term.cols,term.rows);
+       record(term,{type:'round_terminal_size',sessionId:id,cols:term.cols,rows:term.rows});
+     } else if (typeof msg.data === 'string') {
++      if (!term.manual && run && msg.data === '\x1b') observeEscape(term,proc,term.job);
+       proc.pty.write(msg.data);
+     }
+   };
+diff --git a/server/modules/websocket/services/round-transcript.js b/server/modules/websocket/services/round-transcript.js
+--- a/server/modules/websocket/services/round-transcript.js
++++ b/server/modules/websocket/services/round-transcript.js
+@@ -69,10 +69,10 @@
+   }).filter(Boolean).join('\n');
+ }
+ 
+-export async function syncTranscript(scope, {expectAssistant=false,lastAssistant}={}) {
++export async function syncTranscript(scope, {expectAssistant=false,expectUser=false,lastAssistant}={}) {
+   const file = scope.file ? checkPath(scope.file,scope.nativeId) : findFile(scope.nativeId);
+   if (!file) {
+-    if (expectAssistant) throw Error('Waiting for the native transcript');
++    if (expectAssistant || expectUser) throw Error('Waiting for the native transcript');
+     // A failed spawn/early stop did not create a transcript. Keep the app
+     // row usable as a new session on its next intentional send.
+     if (!scope.resume) getConnection().prepare('UPDATE sessions SET provider_session_id=NULL WHERE session_id=? AND provider_session_id=? AND jsonl_path IS NULL')
+@@ -105,6 +105,7 @@
+   // Stop may run before the interactive CLI flushes its final message.
+   if (expectAssistant && (!user || !assistant || (!finalAssistant && lastAssistant &&
+       !assistantText.join('\n').includes(lastAssistant.trim())))) throw Error('Waiting for the final native message');
++  if (expectUser && !user) throw Error('Waiting for the interrupted native turn');
+   registerOwnedFile(scope.id,file);
+   getConnection().prepare('UPDATE sessions SET jsonl_path=?, updated_at=CURRENT_TIMESTAMP WHERE session_id=? AND provider_session_id=?')
+     .run(file,scope.id,scope.nativeId);
+diff --git a/server/modules/websocket/tests/fixtures/mock-round-cli.js b/server/modules/websocket/tests/fixtures/mock-round-cli.js
+--- a/server/modules/websocket/tests/fixtures/mock-round-cli.js
++++ b/server/modules/websocket/tests/fixtures/mock-round-cli.js
+@@ -48,6 +48,11 @@
+     return;
+   }
+   if ((await hook('UserPromptSubmit',{prompt})).decision === 'block') return;
++  if (prompt === 'pre-record') {
++    process.stdout.write('admitted before recording\r\n');
++    if ((await input.next()).value === '\x1b') process.stdout.write('received native escape\r\n');
++    return;
++  }
+   record('user',prompt);
+   if (prompt === 'menu') {
+     process.stdout.write('first frame of this menu job\r\n');
+diff --git a/server/modules/websocket/tests/round-native.test.js b/server/modules/websocket/tests/round-native.test.js
+--- a/server/modules/websocket/tests/round-native.test.js
++++ b/server/modules/websocket/tests/round-native.test.js
+@@ -40,12 +40,19 @@
+   const prompt = '- NATIVE-TEST-'+randomUUID()+'\nSecond line of a pasted draft';
+   const marker = 'COMMITTED-'+randomUUID();
+   const calls = [];
++  let stalled;
+   const model = http.createServer(async (req,res) => {
+     let body=''; for await (const chunk of req) body+=chunk;
+     if (!req.url.startsWith('/v1/messages')) { res.writeHead(404).end(); return; }
+     const data = JSON.parse(body);
+     calls.push(data.messages);
+     const lastUser = data.messages.findLast(m=>m.role==='user');
++    const hold = data.stream && stalled && JSON.stringify(lastUser?.content).includes(stalled.prompt) ? stalled : null;
++    if (hold) {
++      hold.requested = true;
++      res.on('close',() => { hold.closed = true; });
++      if (!hold.partial) return;
++    }
+     const answer = JSON.stringify(lastUser?.content).includes('PEER-QUESTION') ? marker : 'Fixture reply';
+     const message = {id:'msg_'+randomUUID(),type:'message',role:'assistant',model:data.model,
+       content:[{type:'text',text:answer}],stop_reason:'end_turn',stop_sequence:null,usage:{input_tokens:20,output_tokens:3}};
+@@ -54,7 +61,8 @@
+     const emit=(type,fields)=>res.write('event: '+type+'\ndata: '+JSON.stringify({type,...fields})+'\n\n');
+     emit('message_start',{message:{...message,content:[],stop_reason:null}});
+     emit('content_block_start',{index:0,content_block:{type:'text',text:''}});
+-    emit('content_block_delta',{index:0,delta:{type:'text_delta',text:answer}});
++    emit('content_block_delta',{index:0,delta:{type:'text_delta',text:hold?.partial || answer}});
++    if (hold) return;
+     emit('content_block_stop',{index:0}); emit('message_delta',{delta:{stop_reason:'end_turn',stop_sequence:null},usage:message.usage});
+     emit('message_stop',{}); res.end();
+   });
+@@ -127,6 +135,28 @@
+         const records=()=>fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line));
+         assert.equal(records().filter(r=>r.type==='user' && JSON.stringify(r.message?.content).includes('NATIVE-TEST-')).length,1);
+         assert.equal(states.at(-1).outcome,'completed');
++        const resets = () => ws.frames.filter(frame=>frame.type==='output' && frame.data==='\x1bc').length;
++        const consoleBefore = resets();
++        const halted = {prompt:'ESC-'+randomUUID(),partial:seeded ? 'PARTIAL-'+randomUUID() : ''};
++        stalled = halted;
++        type(halted.prompt); await delay(180); type('\r');
++        await until(()=>halted.requested && currentRound(id)?.phase==='running','stalled native request');
++        const statusFiles = () => fs.readdirSync(path.join(config,'sessions')).filter(name=>/^\d+\.json$/.test(name))
++          .flatMap(name=>{try {return [JSON.parse(fs.readFileSync(path.join(config,'sessions',name),'utf8'))];} catch {return [];}});
++        const busy = () => statusFiles().find(entry=>entry.sessionId===runnable(id).nativeId && entry.kind==='interactive' && entry.status==='busy');
++        await until(busy,'native busy state');
++        const pid = busy().pid;
++        if (halted.partial) await delay(900);
++        type('\x1b');
++        await until(()=>halted.closed && !currentRound(id),'native cancellation synchronized');
++        assert.equal(states.at(-1).outcome,'stopped');
++        assert.equal(states.at(-1).committedSide,'shell');
++        assert.equal(resets(),consoleBefore);
++        assert(statusFiles().some(entry=>entry.pid===pid && entry.status==='idle'));
++        assert(records().some(entry=>entry.type==='user' && JSON.stringify(entry.message?.content).includes(halted.prompt)));
++        if (halted.partial) assert(records().some(entry=>entry.type==='assistant' && JSON.stringify(entry.message?.content).includes(halted.partial)));
++        stalled = null;
++        if (!halted.partial) { type('\x15'); await delay(150); }
+         const second='SECOND-'+randomUUID();
+         const before=ws.frames.filter(f=>f.type==='output' && f.data==='\x1bc').length;
+         type(second); await delay(150); type('\r');
+diff --git a/server/modules/websocket/tests/session-rounds.test.js b/server/modules/websocket/tests/session-rounds.test.js
+--- a/server/modules/websocket/tests/session-rounds.test.js
++++ b/server/modules/websocket/tests/session-rounds.test.js
+@@ -294,6 +294,35 @@
+   assert.equal(found.results[0].sessions[0].sessionId,id);
+ });
+ 
++test('Escape waits for this native process to return idle even when no transcript was created',async () => {
++  const id=makeSession(), origin=chat(id,'shell'), tty=shell(id,origin.client);
++  await until(()=>tty.output().includes('fixture TUI ready'),'PTY');
++  tty.sendFrame({type:'input',data:'pre-record\r'});
++  await until(()=>tty.output().includes('admitted before recording'),'native prompt admitted');
++  const sessionId=currentRound(id).scope.nativeId;
++  const {pid}=db.prepare('SELECT pid FROM ig_session_rounds WHERE session=?').get(id);
++  const directory=path.join(config,'sessions');
++  fs.mkdirSync(directory,{recursive:true});
++  const state=(fields={})=>fs.writeFileSync(path.join(directory,pid+'.json'),JSON.stringify({
++    kind:'interactive',pid,sessionId,status:'idle',statusUpdatedAt:Date.now(),...fields}));
++  state({statusUpdatedAt:1});
++  tty.sendFrame({type:'input',data:'\x1b'});
++  await until(()=>tty.output().includes('received native escape'),'Escape delivered without killing the CLI');
++  for (const fields of [{statusUpdatedAt:1},{sessionId:randomUUID()},{pid:pid+1},{status:'busy'}]) {
++    state(fields);
++    await delay(300);
++    assert.equal(currentRound(id)?.phase,'running');
++  }
++  state();
++  await until(()=>!currentRound(id),'empty native interruption published');
++  assert.equal(origin.state().outcome,'stopped');
++  assert.equal(sessionsDb.getSessionById(id).jsonl_path,null);
++  tty.sendFrame({type:'input',data:'next prompt\r'});
++  await until(()=>origin.state()?.outcome==='completed','same terminal accepts another turn');
++  assert.equal(tty.frames.filter(frame=>frame.type==='output' && frame.data==='\x1bc').length,0);
++  tty.close(); origin.ws.close();
++});
++
+ test('service shutdown reaps a disconnected worker and waits for private socket directory removal', async () => {
+   const id=makeSession(), origin=chat(id,'shell');
+   const tty=shell(id,origin.client);

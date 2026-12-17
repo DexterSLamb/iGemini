@@ -1,0 +1,1088 @@
+diff --git a/server/index.js b/server/index.js
+index cd6777d..8321938 100755
+--- a/server/index.js
++++ b/server/index.js
+@@ -1,6 +1,8 @@
+ #!/usr/bin/env node
+ // Load environment variables before other imports execute
+ import './load-env.js';
++import { isPrivateTranscript } from '@/modules/session-copies/ownership.js';
++import { readCopyTokenUsage } from '@/modules/session-copies/index.js';
+ import fs, { promises as fsPromises } from 'fs';
+ import path from 'path';
+ import os from 'os';
+@@ -997,7 +999,6 @@ app.post('/api/projects/:projectId/files/upload', authenticateToken, uploadFiles
+ app.get('/api/projects/:projectId/sessions/:sessionId/token-usage', authenticateToken, async (req, res) => {
+     try {
+         const { projectId, sessionId } = req.params;
+-        const homeDir = os.homedir();
+ 
+         // Allow only safe characters in sessionId
+         const safeSessionId = String(sessionId).replace(/[^a-zA-Z0-9._-]/g, '');
+@@ -1089,116 +1090,14 @@ app.get('/api/projects/:projectId/sessions/:sessionId/token-usage', authenticate
+             }
+         }
+ 
+-        // Handle Codex sessions
+-        if (provider === 'codex') {
+-            const codexSessionsDir = path.join(homeDir, '.codex', 'sessions');
+-
+-            // Find the session file by searching for the session ID
+-            const findSessionFile = async (dir) => {
+-                try {
+-                    const entries = await fsPromises.readdir(dir, { withFileTypes: true });
+-                    for (const entry of entries) {
+-                        const fullPath = path.join(dir, entry.name);
+-                        if (entry.isDirectory()) {
+-                            const found = await findSessionFile(fullPath);
+-                            if (found) return found;
+-                        } else if (entry.name.includes(providerNativeSessionId) && entry.name.endsWith('.jsonl')) {
+-                            return fullPath;
+-                        }
+-                    }
+-                } catch (error) {
+-                    // Skip directories we can't read
+-                }
+-                return null;
+-            };
+-
+-            const sessionFilePath = await findSessionFile(codexSessionsDir);
+-
+-            if (!sessionFilePath) {
+-                return res.status(404).json({ error: 'Codex session file not found', sessionId: safeSessionId });
+-            }
+-
+-            // Read and parse the Codex JSONL file
+-            let fileContent;
+-            try {
+-                fileContent = await fsPromises.readFile(sessionFilePath, 'utf8');
+-            } catch (error) {
+-                if (error.code === 'ENOENT') {
+-                    return res.status(404).json({ error: 'Session file not found', path: sessionFilePath });
+-                }
+-                throw error;
+-            }
+-            const lines = fileContent.trim().split('\n');
+-            let inputTokens = 0;
+-            let outputTokens = 0;
+-            let totalTokens = 0;
+-            let contextWindow = 200000; // Default for Codex/OpenAI
+-
+-            // Find the latest token_count event with info (scan from end)
+-            for (let i = lines.length - 1; i >= 0; i--) {
+-                try {
+-                    const entry = JSON.parse(lines[i]);
+-
+-                    // Codex stores token info in event_msg with type: "token_count"
+-                    if (entry.type === 'event_msg' && entry.payload?.type === 'token_count' && entry.payload?.info) {
+-                        const tokenInfo = entry.payload.info;
+-                        if (tokenInfo.total_token_usage) {
+-                            inputTokens = tokenInfo.total_token_usage.input_tokens || 0;
+-                            outputTokens = tokenInfo.total_token_usage.output_tokens || 0;
+-                            totalTokens = tokenInfo.total_token_usage.total_tokens || inputTokens + outputTokens;
+-                        }
+-                        if (tokenInfo.model_context_window) {
+-                            contextWindow = tokenInfo.model_context_window;
+-                        }
+-                        break; // Stop after finding the latest token count
+-                    }
+-                } catch (parseError) {
+-                    // Skip lines that can't be parsed
+-                    continue;
+-                }
+-            }
+-
+-            return res.json({
+-                used: totalTokens,
+-                total: contextWindow,
+-                inputTokens,
+-                outputTokens,
+-                breakdown: {
+-                    input: inputTokens,
+-                    output: outputTokens
+-                }
+-            });
++        // Personal source libraries are only read during explicit import/update or migration.
++        const jsonlPath = sessionRow.jsonl_path;
++        if (provider !== 'claude' || !jsonlPath || !isPrivateTranscript(jsonlPath, providerNativeSessionId)) {
++            return res.status(404).json({ error: 'iGemini transcript unavailable' });
+         }
+-
+-        // Handle Claude sessions (default)
+-        // Resolve the project path through the DB using the caller-supplied
+-        // `projectId`. Legacy code here called extractProjectDirectory with a
+-        // folder-encoded project name; the migration centralizes that lookup
+-        // in the projects table.
+-        const projectPath = await projectsDb.getProjectPathById(projectId);
+-        if (!projectPath) {
+-            return res.status(404).json({ error: 'Project not found' });
+-        }
+-
+-        // Construct the JSONL file path
+-        // Claude stores session files in ~/.claude/projects/[encoded-project-path]/[session-id].jsonl
+-        // The encoding replaces any non-alphanumeric character (except -) with -
+-        const encodedPath = projectPath.replace(/[^a-zA-Z0-9-]/g, '-');
+-        const projectDir = path.join((process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')), 'projects', encodedPath);
+-
+-        // Prefer the indexed transcript path (already produced by the trusted
+-        // session synchronizer); fall back to the conventional location
+-        // derived from the provider-native session id.
+-        let jsonlPath = sessionRow?.jsonl_path;
+-        if (!jsonlPath) {
+-            jsonlPath = path.join(projectDir, `${providerNativeSessionId}.jsonl`);
+-
+-            // Constrain the constructed path to projectDir (the id is
+-            // caller-influenced in this fallback branch).
+-            const rel = path.relative(path.resolve(projectDir), path.resolve(jsonlPath));
+-            if (rel.startsWith('..') || path.isAbsolute(rel)) {
+-                return res.status(400).json({ error: 'Invalid path' });
+-            }
++        const projectPath = projectsDb.getProjectPathById(projectId);
++        if (projectPath !== sessionRow.project_path) {
++            return res.status(404).json({ error: 'Session not in project' });
+         }
+ 
+         // Read and parse the JSONL file
+@@ -1244,6 +1143,10 @@ app.get('/api/projects/:projectId/sessions/:sessionId/token-usage', authenticate
+             }
+         }
+ 
++        if (inputTokens + outputTokens === 0) {
++            const importedUsage = readCopyTokenUsage(safeSessionId);
++            if (importedUsage) return res.json(importedUsage);
++        }
+         const totalUsed = inputTokens + outputTokens;
+         const cacheTokens = cacheReadTokens + cacheCreationTokens;
+ 
+diff --git a/server/modules/database/repositories/sessions.db.ts b/server/modules/database/repositories/sessions.db.ts
+index 407e4f8..d8929d8 100644
+--- a/server/modules/database/repositories/sessions.db.ts
++++ b/server/modules/database/repositories/sessions.db.ts
+@@ -1,9 +1,12 @@
++import { randomUUID } from 'node:crypto';
++import { transferOwnership } from '@/modules/session-copies/ownership.js';
+ import { getConnection } from '@/modules/database/connection.js';
+ import { projectsDb } from '@/modules/database/repositories/projects.db.js';
+ import { normalizeProjectPath } from '@/shared/utils.js';
+ 
+ type SessionRow = {
+   session_id: string;
++  draft_native_id?: string;
+   provider: string;
+   provider_session_id: string | null;
+   project_path: string | null;
+@@ -83,7 +86,7 @@ export const sessionsDb = {
+ 
+     // First, ensure the project path is recorded in the projects table,
+     // since it's a foreign key in the sessions table.
+-    projectsDb.createProjectPath(normalizedProjectPath);
++    if (!projectsDb.getProjectPath(normalizedProjectPath)) projectsDb.createProjectPath(normalizedProjectPath);
+ 
+     const existing = db
+       .prepare(
+@@ -100,8 +103,8 @@ export const sessionsDb = {
+            updated_at = COALESCE(?, CURRENT_TIMESTAMP),
+            project_path = ?,
+            jsonl_path = ?,
+-           isArchived = 0,
+-           custom_name = COALESCE(?, custom_name)
++           custom_name = CASE WHEN custom_name IS NULL OR custom_name = 'Untitled iGemini Session'
++                              THEN COALESCE(?, custom_name) ELSE custom_name END
+          WHERE session_id = ?`
+       ).run(
+         provider,
+@@ -115,6 +118,10 @@ export const sessionsDb = {
+       return existing.session_id;
+     }
+ 
++    const collision = sessionsDb.getSessionById(providerSessionId);
++    const appId = collision && (collision.provider !== provider || (collision.provider_session_id && collision.provider_session_id !== providerSessionId))
++      ? randomUUID() : providerSessionId;
++
+     // Sessions created outside the app (directly via the provider CLI) are
+     // keyed by the provider-native id for both columns. The ON CONFLICT path
+     // covers legacy rows that predate the provider_session_id mapping.
+@@ -127,10 +134,10 @@ export const sessionsDb = {
+          updated_at = excluded.updated_at,
+          project_path = excluded.project_path,
+          jsonl_path = excluded.jsonl_path,
+-         isArchived = 0,
+-         custom_name = COALESCE(excluded.custom_name, sessions.custom_name)`
++         custom_name = CASE WHEN sessions.custom_name IS NULL OR sessions.custom_name = 'Untitled iGemini Session'
++                            THEN COALESCE(excluded.custom_name, sessions.custom_name) ELSE sessions.custom_name END`
+     ).run(
+-      providerSessionId,
++      appId,
+       provider,
+       providerSessionId,
+       customName ?? null,
+@@ -140,7 +147,7 @@ export const sessionsDb = {
+       updatedAtValue
+     );
+ 
+-    return providerSessionId;
++    return appId;
+   },
+ 
+   /**
+@@ -165,6 +172,36 @@ export const sessionsDb = {
+     return sessionId;
+   },
+ 
++  reserveAppSession(requestKey: string, projectPath: string): string {
++    const db = getConnection();
++    const normalized = normalizeProjectPath(projectPath);
++    return db.transaction(() => {
++      const project = projectsDb.getProjectPath(normalized);
++      if (!project || project.isArchived) throw new Error('Project is unavailable');
++      const previous = db.prepare('SELECT session_id, project_id FROM ig_shell_drafts WHERE request_key=?')
++        .get(requestKey) as { session_id: string; project_id: string } | undefined;
++      if (previous) {
++        if (previous.project_id !== project.project_id) throw new Error('Draft project has changed');
++        return previous.session_id;
++      }
++      const id = randomUUID();
++      db.prepare('INSERT INTO ig_shell_drafts(request_key, session_id, project_id) VALUES (?,?,?)')
++        .run(requestKey, id, project.project_id);
++      return id;
++    }).immediate();
++  },
++
++  // Only direct lookup by a known app ID can see an unsubmitted reservation.
++  // Index/search/watch/migration paths continue to enumerate real sessions.
++  getUnpublishedDraft(sessionId: string): SessionRow | null {
++    const row = getConnection().prepare(`SELECT d.session_id, d.session_id AS draft_native_id, 'claude' AS provider,
++      NULL AS provider_session_id, p.project_path, NULL AS jsonl_path, NULL AS custom_name,
++      p.isArchived, d.created_at, d.created_at AS updated_at
++      FROM ig_shell_drafts d JOIN projects p ON p.project_id=d.project_id
++      WHERE d.session_id=? AND d.published_session IS NULL`).get(sessionId) as SessionRow | undefined;
++    return normalizeSessionRow(row) ?? null;
++  },
++
+   /**
+    * Records the provider-native session id for one app-allocated session.
+    *
+@@ -182,12 +219,14 @@ export const sessionsDb = {
+         .prepare(
+           `SELECT ${SESSION_ROW_COLUMNS} FROM sessions
+            WHERE (session_id = ? OR provider_session_id = ?)
++             AND provider = (SELECT provider FROM sessions WHERE session_id = ?)
+              AND session_id <> ?
+            LIMIT 1`
+         )
+-        .get(providerSessionId, providerSessionId, sessionId) as SessionRow | undefined;
++        .get(providerSessionId, providerSessionId, sessionId, sessionId) as SessionRow | undefined;
+ 
+       if (duplicate) {
++        transferOwnership(duplicate.session_id, sessionId);
+         db.prepare('DELETE FROM sessions WHERE session_id = ?').run(duplicate.session_id);
+         db.prepare(
+           `UPDATE sessions SET
+@@ -232,7 +271,7 @@ export const sessionsDb = {
+       )
+       .get(sessionId) as SessionRow | undefined;
+ 
+-    return normalizeSessionRow(row) ?? null;
++    return normalizeSessionRow(row) ?? sessionsDb.getUnpublishedDraft(sessionId);
+   },
+ 
+   /**
+@@ -242,17 +281,17 @@ export const sessionsDb = {
+    * file names), so it uses this lookup to translate disk artifacts back to
+    * the app-facing session row before broadcasting sidebar updates.
+    */
+-  getSessionByProviderSessionId(providerSessionId: string): SessionRow | null {
++  getSessionByProviderSessionId(providerSessionId: string, provider?: string): SessionRow | null {
+     const db = getConnection();
+     const row = db
+       .prepare(
+         `SELECT ${SESSION_ROW_COLUMNS}
+          FROM sessions
+-         WHERE provider_session_id = ?
++         WHERE provider_session_id = ? AND (? IS NULL OR provider = ?)
+          ORDER BY updated_at DESC
+          LIMIT 1`
+       )
+-      .get(providerSessionId) as SessionRow | undefined;
++      .get(providerSessionId, provider ?? null, provider ?? null) as SessionRow | undefined;
+ 
+     return normalizeSessionRow(row) ?? null;
+   },
+diff --git a/server/modules/database/tests/sessions.db.integration.test.ts b/server/modules/database/tests/sessions.db.integration.test.ts
+index ecc11c9..421f2b4 100644
+--- a/server/modules/database/tests/sessions.db.integration.test.ts
++++ b/server/modules/database/tests/sessions.db.integration.test.ts
+@@ -52,7 +52,7 @@ test('session archive queries hide archived rows from active project views', asy
+   });
+ });
+ 
+-test('createSession reactivates archived rows when the session becomes active again', async () => {
++test('a filesystem rescan preserves a user-archived session', async () => {
+   await withIsolatedDatabase(() => {
+     sessionsDb.createSession('session-reused', 'claude', '/workspace/demo-project', 'First Name');
+     sessionsDb.updateSessionIsArchived('session-reused', true);
+@@ -63,11 +63,11 @@ test('createSession reactivates archived rows when the session becomes active ag
+     const archivedSessions = sessionsDb.getArchivedSessions();
+     const restoredSession = sessionsDb.getSessionById('session-reused');
+ 
+-    assert.equal(activeSessions.length, 1);
+-    assert.equal(activeSessions[0]?.session_id, 'session-reused');
+-    assert.equal(activeSessions[0]?.custom_name, 'Updated Name');
+-    assert.equal(archivedSessions.length, 0);
+-    assert.equal(restoredSession?.isArchived, 0);
++    assert.equal(activeSessions.length, 0);
++    assert.equal(archivedSessions.length, 1);
++    assert.equal(archivedSessions[0]?.session_id, 'session-reused');
++    assert.equal(restoredSession?.isArchived, 1);
++    assert.equal(restoredSession?.custom_name, 'First Name');
+   });
+ });
+ 
+diff --git a/server/modules/projects/index.ts b/server/modules/projects/index.ts
+index 2adbf7a..d9054b3 100644
+--- a/server/modules/projects/index.ts
++++ b/server/modules/projects/index.ts
+@@ -3,4 +3,4 @@ export {
+   getProjectsWithSessions,
+ } from './services/projects-with-sessions-fetch.service.js';
+ export { updateProjectDisplayName } from './services/project-management.service.js';
+-export { deleteOrArchiveProject, deleteSessionJsonlFilesForProjectPath } from './services/project-delete.service.js';
++export { deleteOrArchiveProject } from './services/project-delete.service.js';
+diff --git a/server/modules/projects/projects.routes.ts b/server/modules/projects/projects.routes.ts
+index e08c23d..f315e02 100644
+--- a/server/modules/projects/projects.routes.ts
++++ b/server/modules/projects/projects.routes.ts
+@@ -258,14 +258,18 @@ router.post(
+ 
+ /**
+  * - `force` not set / false: archive project in DB only (`isArchived` = 1; hidden from active list).
+- * - `force=true`: remove DB row, delete session rows for that path, remove all `*.jsonl` under the Claude project dir.
++ * - `force=true`: remove project and session records; optionally clean unreferenced private files.
+  */
+ router.delete(
+   '/:projectId',
+   asyncHandler(async (req, res) => {
+     const projectId = typeof req.params.projectId === 'string' ? req.params.projectId : '';
+     const force = req.query.force === 'true';
+-    await deleteOrArchiveProject(projectId, force);
++    const choice = req.query.deletedFromDisk;
++    if (choice !== undefined && choice !== 'true' && choice !== 'false') {
++      throw new AppError('deletedFromDisk must be true or false', {code: 'INVALID_QUERY_PARAMETER', statusCode: 400});
++    }
++    await deleteOrArchiveProject(projectId, force, choice !== 'false');
+     res.json({ success: true });
+   }),
+ );
+diff --git a/server/modules/projects/services/project-delete.service.ts b/server/modules/projects/services/project-delete.service.ts
+index cbb1c7e..684fc4d 100644
+--- a/server/modules/projects/services/project-delete.service.ts
++++ b/server/modules/projects/services/project-delete.service.ts
+@@ -1,61 +1,9 @@
+-import { promises as fs } from 'node:fs';
+-import path from 'node:path';
+-
+ import { projectsDb, sessionsDb } from '@/modules/database/index.js';
+ import { AppError } from '@/shared/utils.js';
++import { retireSessionFiles } from '@/modules/session-copies/ownership.js';
++import { assertSessionsIdle } from '@/modules/session-copies/idle.js';
+ 
+-function uniqueJsonlPathsFromSessions(
+-  sessions: Array<{ jsonl_path: string | null }>,
+-): string[] {
+-  const seen = new Set<string>();
+-  const result: string[] = [];
+-
+-  for (const row of sessions) {
+-    const raw = row.jsonl_path?.trim();
+-    if (!raw) {
+-      continue;
+-    }
+-    const absolute = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(raw);
+-    if (seen.has(absolute)) {
+-      continue;
+-    }
+-    seen.add(absolute);
+-    result.push(absolute);
+-  }
+-
+-  return result;
+-}
+-
+-async function unlinkJsonlIfExists(filePath: string): Promise<void> {
+-  try {
+-    await fs.unlink(filePath);
+-  } catch (error) {
+-    const code = (error as NodeJS.ErrnoException).code;
+-    if (code === 'ENOENT') {
+-      return;
+-    }
+-    console.warn(`[project-delete] Failed to remove ${filePath}:`, (error as Error).message);
+-  }
+-}
+-
+-/**
+- * Loads all session rows for the project path and removes each distinct `jsonl_path` file on disk.
+- */
+-export async function deleteSessionJsonlFilesForProjectPath(projectPath: string): Promise<void> {
+-  const sessions = sessionsDb.getSessionsByProjectPathIncludingArchived(projectPath);
+-  const paths = uniqueJsonlPathsFromSessions(sessions);
+-
+-  for (const filePath of paths) {
+-    await unlinkJsonlIfExists(filePath);
+-  }
+-}
+-
+-/**
+- * - **Soft delete** (`force` false): set `isArchived` on the `projects` row (hide from the active list; DB only).
+- * - **Force** (`force` true): for each session row for that `project_path`, delete the file at `jsonl_path`
+- *   (when set), then remove session rows and the `projects` row.
+- */
+-export async function deleteOrArchiveProject(projectId: string, force: boolean): Promise<void> {
++export async function deleteOrArchiveProject(projectId: string, force: boolean, deletedFromDisk = true): Promise<void> {
+   const row = projectsDb.getProjectById(projectId);
+   if (!row) {
+     throw new AppError(`Unknown projectId: ${projectId}`, {
+@@ -69,9 +17,12 @@ export async function deleteOrArchiveProject(projectId: string, force: boolean):
+     return;
+   }
+ 
+-  await deleteSessionJsonlFilesForProjectPath(row.project_path);
+-  sessionsDb.deleteSessionsByProjectPath(row.project_path);
+-  projectsDb.deleteProjectById(projectId);
++  const sessions = sessionsDb.getSessionsByProjectPathIncludingArchived(row.project_path);
++  assertSessionsIdle(sessions);
++  retireSessionFiles(sessions, deletedFromDisk, () => {
++    sessionsDb.deleteSessionsByProjectPath(row.project_path);
++    projectsDb.deleteProjectById(projectId);
++  });
+ }
+ 
+ /**
+diff --git a/server/modules/providers/list/claude/claude-session-synchronizer.provider.ts b/server/modules/providers/list/claude/claude-session-synchronizer.provider.ts
+index 139bf75..31d4a91 100644
+--- a/server/modules/providers/list/claude/claude-session-synchronizer.provider.ts
++++ b/server/modules/providers/list/claude/claude-session-synchronizer.provider.ts
+@@ -1,6 +1,6 @@
+-import os from 'node:os';
++import { isPrivateTranscript, isRemovedTranscript, privateConfigRoot, registerOwnedFile } from '@/modules/session-copies/ownership.js';
+ import path from 'node:path';
+-import { readFile } from 'node:fs/promises';
++import { lstat, readFile } from 'node:fs/promises';
+ 
+ import { sessionsDb } from '@/modules/database/index.js';
+ import {
+@@ -23,37 +23,22 @@ type ParsedSession = {
+  */
+ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
+   private readonly provider = 'claude' as const;
+-  private readonly claudeHome = (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'));
+-
+-  /**
+-   * Returns true when a JSONL file is a subagent transcript rather than a
+-   * top-level session.
+-   *
+-   * Claude stores subagent transcripts under a `subagents/` directory, e.g.
+-   * `~/.claude/projects/<encoded-cwd>/<session-id>/subagents/agent-<id>.jsonl`.
+-   * Those files repeat the parent session's `sessionId`, so indexing them as
+-   * standalone sessions overwrites the parent row's `jsonl_path` and corrupts
+-   * the main session record. The recursive scan in `synchronize()` reaches
+-   * them, so both entry points must skip them.
+-   */
+-  private isSubagentTranscript(filePath: string): boolean {
+-    return path.normalize(filePath).split(path.sep).includes('subagents');
+-  }
+-
+   /**
+    * Scans ~/.claude/projects and upserts discovered sessions into DB.
+    */
+   async synchronize(since?: Date): Promise<number> {
+-    const nameMap = await buildLookupMap(path.join(this.claudeHome, 'history.jsonl'), 'sessionId', 'display');
++    const claudeHome = privateConfigRoot();
++    if (!claudeHome || !(await lstat(path.join(claudeHome, 'projects')).catch(() => null))?.isDirectory()) return 0;
++    const nameMap = await buildLookupMap(path.join(claudeHome, 'history.jsonl'), 'sessionId', 'display');
+     const files = await findFilesRecursivelyCreatedAfter(
+-      path.join(this.claudeHome, 'projects'),
++      path.join(claudeHome, 'projects'),
+       '.jsonl',
+       since ?? null
+     );
+ 
+     let processed = 0;
+     for (const filePath of files) {
+-      if (this.isSubagentTranscript(filePath)) {
++      if (!isPrivateTranscript(filePath) || isRemovedTranscript(filePath)) {
+         continue;
+       }
+ 
+@@ -63,7 +48,8 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
+       }
+ 
+       const timestamps = await readFileTimestamps(filePath);
+-      sessionsDb.createSession(
++      if (!isPrivateTranscript(filePath, parsed.sessionId) || isRemovedTranscript(filePath)) continue;
++      const appId = sessionsDb.createSession(
+         parsed.sessionId,
+         this.provider,
+         parsed.projectPath,
+@@ -72,6 +58,7 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
+         timestamps.updatedAt,
+         filePath
+       );
++      registerOwnedFile(appId, filePath);
+       processed += 1;
+     }
+ 
+@@ -85,18 +72,21 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
+     if (!filePath.endsWith('.jsonl')) {
+       return null;
+     }
+-    if (this.isSubagentTranscript(filePath)) {
++    if (!isPrivateTranscript(filePath) || isRemovedTranscript(filePath)) {
+       return null;
+     }
+ 
+-    const nameMap = await buildLookupMap(path.join(this.claudeHome, 'history.jsonl'), 'sessionId', 'display');
++    const claudeHome = privateConfigRoot();
++    if (!claudeHome) return null;
++    const nameMap = await buildLookupMap(path.join(claudeHome, 'history.jsonl'), 'sessionId', 'display');
+     const parsed = await this.processSessionFile(filePath, nameMap);
+     if (!parsed) {
+       return null;
+     }
+ 
+     const timestamps = await readFileTimestamps(filePath);
+-    return sessionsDb.createSession(
++    if (!isPrivateTranscript(filePath, parsed.sessionId) || isRemovedTranscript(filePath)) return null;
++    const appId = sessionsDb.createSession(
+       parsed.sessionId,
+       this.provider,
+       parsed.projectPath,
+@@ -105,6 +95,8 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
+       timestamps.updatedAt,
+       filePath
+     );
++    registerOwnedFile(appId, filePath);
++    return appId;
+   }
+ 
+   /**
+@@ -129,13 +121,13 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
+       };
+     });
+ 
+-    if (!parsed) {
++    if (!parsed || sessionsDb.getUnpublishedDraft(parsed.sessionId)) {
+       return null;
+     }
+ 
+     // App-created sessions are keyed by an app id, so disk-discovered provider
+     // ids must be resolved through the provider-id mapping first.
+-    const existingSession = sessionsDb.getSessionByProviderSessionId(parsed.sessionId)
++    const existingSession = sessionsDb.getSessionByProviderSessionId(parsed.sessionId, this.provider)
+       ?? sessionsDb.getSessionById(parsed.sessionId);
+     const existingSessionName = existingSession?.custom_name;
+     if (existingSessionName && existingSessionName !== 'Untitled iGemini Session') {
+diff --git a/server/modules/providers/services/session-conversations-search.service.ts b/server/modules/providers/services/session-conversations-search.service.ts
+index 1854ead..9bc5349 100644
+--- a/server/modules/providers/services/session-conversations-search.service.ts
++++ b/server/modules/providers/services/session-conversations-search.service.ts
+@@ -1,3 +1,4 @@
++import { isPrivateTranscript } from '@/modules/session-copies/ownership.js';
+ import fsSync, { promises as fs } from 'node:fs';
+ import path from 'node:path';
+ import readline from 'node:readline';
+@@ -466,7 +467,7 @@ function normalizeSearchableSessions(rows: SessionRepositoryRow[]): SearchableSe
+     }
+ 
+     const rawJsonlPath = typeof row.jsonl_path === 'string' ? row.jsonl_path.trim() : '';
+-    if (!rawJsonlPath) {
++    if (!rawJsonlPath || provider !== 'claude' || !row.provider_session_id || !isPrivateTranscript(rawJsonlPath, row.provider_session_id)) {
+       continue;
+     }
+ 
+diff --git a/server/modules/providers/services/session-synchronizer.service.ts b/server/modules/providers/services/session-synchronizer.service.ts
+index 5bb2b86..0a7d58b 100644
+--- a/server/modules/providers/services/session-synchronizer.service.ts
++++ b/server/modules/providers/services/session-synchronizer.service.ts
+@@ -26,7 +26,7 @@ export const sessionSynchronizerService = {
+     const failures: string[] = [];
+ 
+     const results = await Promise.allSettled(
+-      providerRegistry.listProviders().map(async (provider) => ({
++      providerRegistry.listProviders().filter(provider => provider.id === 'claude').map(async (provider) => ({
+         provider: provider.id,
+         processed: await provider.sessionSynchronizer.synchronize(lastScanAt ?? undefined),
+       }))
+@@ -63,6 +63,7 @@ export const sessionSynchronizerService = {
+     provider: LLMProvider,
+     filePath: string
+   ): Promise<{ provider: LLMProvider; indexed: boolean; sessionId: string | null }> {
++    if (provider !== 'claude') return {provider, indexed: false, sessionId: null};
+     const resolvedProvider = providerRegistry.resolveProvider(provider);
+     const sessionId = await resolvedProvider.sessionSynchronizer.synchronizeFile(filePath);
+     return {
+diff --git a/server/modules/providers/services/sessions-watcher.service.ts b/server/modules/providers/services/sessions-watcher.service.ts
+index bc46203..73a610b 100644
+--- a/server/modules/providers/services/sessions-watcher.service.ts
++++ b/server/modules/providers/services/sessions-watcher.service.ts
+@@ -1,4 +1,4 @@
+-import os from 'node:os';
++import { privateConfigRoot, drainRetiredSessionFiles } from '@/modules/session-copies/ownership.js';
+ import path from 'node:path';
+ import { promises as fsPromises } from 'node:fs';
+ 
+@@ -12,25 +12,6 @@ import { generateDisplayName } from '@/modules/projects/index.js';
+ 
+ type WatcherEventType = 'add' | 'change';
+ 
+-const PROVIDER_WATCH_PATHS: Array<{ provider: LLMProvider; rootPath: string }> = [
+-  {
+-    provider: 'claude',
+-    rootPath: path.join((process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')), 'projects'),
+-  },
+-  {
+-    provider: 'cursor',
+-    rootPath: path.join(os.homedir(), '.cursor', 'projects'),
+-  },
+-  {
+-    provider: 'codex',
+-    rootPath: path.join(os.homedir(), '.codex', 'sessions'),
+-  },
+-  {
+-    provider: 'opencode',
+-    rootPath: path.join(os.homedir(), '.local', 'share', 'opencode'),
+-  },
+-];
+-
+ const WATCHER_IGNORED_PATTERNS = [
+   '**/node_modules/**',
+   '**/.git/**',
+@@ -132,8 +113,7 @@ function queuePendingWatcherUpdate(
+  * when the id cannot be resolved to an indexed session row.
+  */
+ async function buildSessionUpsertedEvent(updatedProviderSessionId: string): Promise<string | null> {
+-  const row = sessionsDb.getSessionByProviderSessionId(updatedProviderSessionId)
+-    ?? sessionsDb.getSessionById(updatedProviderSessionId);
++  const row = sessionsDb.getSessionById(updatedProviderSessionId);
+   if (!row || row.isArchived) {
+     return null;
+   }
+@@ -257,47 +237,51 @@ async function onUpdate(
+ export async function initializeSessionsWatcher(): Promise<void> {
+   console.log('Setting up session watchers');
+ 
++  drainRetiredSessionFiles();
++  const privateRoot = privateConfigRoot();
++  if (!privateRoot) return;
+   const initialSync = await sessionSynchronizerService.synchronizeSessions();
+   console.log('Initial session synchronization complete', {
+     processedByProvider: initialSync.processedByProvider,
+     failures: initialSync.failures,
+   });
+ 
+-  for (const { provider, rootPath } of PROVIDER_WATCH_PATHS) {
+-    try {
+-      await fsPromises.mkdir(rootPath, { recursive: true });
+-
+-      const watcher = chokidar.watch(rootPath, {
+-        ignored: WATCHER_IGNORED_PATTERNS,
+-        persistent: true,
+-        ignoreInitial: true,
+-        followSymlinks: false,
+-        depth: 6,
+-        usePolling: true,
+-        interval: 6_000,
+-        binaryInterval: 6_000,
+-      });
++  const provider = 'claude' as const;
++  const rootPath = path.join(privateRoot, 'projects');
++  try {
++    await fsPromises.mkdir(rootPath, { recursive: true });
++
++    if (!(await fsPromises.lstat(rootPath)).isDirectory()) return;
++    const watcher = chokidar.watch(rootPath, {
++      ignored: WATCHER_IGNORED_PATTERNS,
++      persistent: true,
++      ignoreInitial: true,
++      followSymlinks: false,
++      depth: 6,
++      usePolling: true,
++      interval: 6_000,
++      binaryInterval: 6_000,
++    });
+ 
+-      watcher
+-        .on('add', (filePath: string) => {
+-          void onUpdate('add', filePath, provider);
+-        })
+-        .on('change', (filePath: string) => {
+-          void onUpdate('change', filePath, provider);
+-        })
+-        .on('error', (error: unknown) => {
+-          const message = error instanceof Error ? error.message : String(error);
+-          console.error(`Session watcher error for provider "${provider}"`, { error: message });
+-        });
+-
+-      watchers.push(watcher);
+-    } catch (error) {
+-      const message = error instanceof Error ? error.message : String(error);
+-      console.error(`Failed to initialize session watcher for provider "${provider}"`, {
+-        rootPath,
+-        error: message,
++    watcher
++      .on('add', (filePath: string) => {
++        void onUpdate('add', filePath, provider);
++      })
++      .on('change', (filePath: string) => {
++        void onUpdate('change', filePath, provider);
++      })
++      .on('error', (error: unknown) => {
++        const message = error instanceof Error ? error.message : String(error);
++        console.error(`Session watcher error for provider "${provider}"`, { error: message });
+       });
+-    }
++
++    watchers.push(watcher);
++  } catch (error) {
++    const message = error instanceof Error ? error.message : String(error);
++    console.error(`Failed to initialize session watcher for provider "${provider}"`, {
++      rootPath,
++      error: message,
++    });
+   }
+ }
+ 
+diff --git a/server/modules/providers/services/sessions.service.ts b/server/modules/providers/services/sessions.service.ts
+index 6836e87..1eb412a 100644
+--- a/server/modules/providers/services/sessions.service.ts
++++ b/server/modules/providers/services/sessions.service.ts
+@@ -1,5 +1,6 @@
+ import { randomUUID } from 'node:crypto';
+-import fsp from 'node:fs/promises';
++import { isPrivateTranscript, retireSessionFiles } from '@/modules/session-copies/ownership.js';
++import { assertSessionsIdle } from '@/modules/session-copies/idle.js';
+ import path from 'node:path';
+ 
+ import { projectsDb, sessionsDb } from '@/modules/database/index.js';
+@@ -32,22 +33,6 @@ type ArchivedSessionListItem = {
+   isProjectArchived: boolean;
+ };
+ 
+-/**
+- * Removes one file if it exists.
+- */
+-async function removeFileIfExists(filePath: string): Promise<boolean> {
+-  try {
+-    await fsp.unlink(filePath);
+-    return true;
+-  } catch (error) {
+-    const code = (error as NodeJS.ErrnoException).code;
+-    if (code === 'ENOENT') {
+-      return false;
+-    }
+-    throw error;
+-  }
+-}
+-
+ /**
+  * Archive rows need a stable project label even when the owning project is not
+  * part of the active sidebar payload. This lightweight resolver keeps the
+@@ -120,7 +105,10 @@ export const sessionsService = {
+    * for the lifetime of the conversation. The provider-native id is mapped to
+    * this row later, when the provider runtime announces it mid-run.
+    */
+-  createAppSession(provider: LLMProvider, projectPath: string): CreateAppSessionResult {
++  createAppSession(provider: LLMProvider, projectPath: string, draftKey?: unknown): CreateAppSessionResult {
++    if (provider !== 'claude') {
++      throw new AppError('Choose Import sessions to open a personal session.', {code: 'IMPORT_REQUIRED', statusCode: 400});
++    }
+     const normalizedProjectPath = projectPath.trim();
+     if (!normalizedProjectPath) {
+       throw new AppError('projectPath is required.', {
+@@ -129,6 +117,16 @@ export const sessionsService = {
+       });
+     }
+ 
++    if (draftKey !== undefined) {
++      if (typeof draftKey !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(draftKey)) {
++        throw new AppError('Invalid draft key.', { code: 'INVALID_DRAFT_KEY', statusCode: 400 });
++      }
++      const project = projectsDb.getProjectPath(normalizedProjectPath);
++      if (!project || project.isArchived) {
++        throw new AppError('Project is unavailable.', { code: 'PROJECT_UNAVAILABLE', statusCode: 409 });
++      }
++      return {sessionId: sessionsDb.reserveAppSession(draftKey, normalizedProjectPath), provider, projectPath: normalizedProjectPath};
++    }
+     const sessionId = randomUUID();
+     sessionsDb.createAppSession(sessionId, provider, normalizedProjectPath);
+ 
+@@ -160,6 +158,11 @@ export const sessionsService = {
+       });
+     }
+ 
++    if (session.provider === 'codex' || (session.provider === 'claude' && session.jsonl_path
++        && !isPrivateTranscript(session.jsonl_path, session.provider_session_id ?? undefined))) {
++      throw new AppError('Session migration pending.', {code: 'MIGRATION_PENDING', statusCode: 409});
++    }
++
+     // App-created sessions that never produced a provider transcript yet
+     // (e.g. first message still streaming) simply have no history.
+     if (!session.provider_session_id) {
+@@ -254,18 +257,10 @@ export const sessionsService = {
+       };
+     }
+ 
+-    let removedFromDisk = false;
+-    if (options.deletedFromDisk && session.jsonl_path) {
+-      removedFromDisk = await removeFileIfExists(session.jsonl_path);
+-    }
+-
+-    const deleted = sessionsDb.deleteSessionById(sessionId);
+-    if (!deleted) {
+-      throw new AppError(`Session "${sessionId}" was not found.`, {
+-        code: 'SESSION_NOT_FOUND',
+-        statusCode: 404,
+-      });
+-    }
++    assertSessionsIdle([session]);
++    const removedFromDisk = retireSessionFiles([session], Boolean(options.deletedFromDisk), () => {
++      sessionsDb.deleteSessionById(sessionId);
++    });
+ 
+     return {
+       sessionId,
+diff --git a/server/modules/session-copies/idle.ts b/server/modules/session-copies/idle.ts
+new file mode 100644
+index 0000000..34b4565
+--- /dev/null
++++ b/server/modules/session-copies/idle.ts
+@@ -0,0 +1,11 @@
++import { isSessionRunning } from '@/modules/websocket/services/session-rounds.js';
++import { AppError } from '@/shared/utils.js';
++
++export function assertSessionsIdle(rows: {session_id: string; custom_name?: string | null}[]): void {
++  const busy = rows.filter(row => isSessionRunning(row.session_id));
++  if (busy.length) {
++    throw new AppError('Session in progress: ' + busy.map(row => row.custom_name || row.session_id).join(', '), {
++      code: 'SESSION_BUSY', statusCode: 409, details: {sessionIds: busy.map(row => row.session_id)}
++    });
++  }
++}
+diff --git a/server/modules/session-copies/ownership.ts b/server/modules/session-copies/ownership.ts
+new file mode 100644
+index 0000000..ad25908
+--- /dev/null
++++ b/server/modules/session-copies/ownership.ts
+@@ -0,0 +1,128 @@
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { getConnection } from '@/modules/database/connection.js';
++
++export function privateConfigRoot(): string | null {
++  const root = process.env.CLAUDE_CONFIG_DIR;
++  if (!root || !path.isAbsolute(root)) return null;
++  const expected = path.join(os.homedir(), '.claude-igemini');
++  if (path.relative(expected, root) !== '') return null;
++  try {
++    if (!fs.lstatSync(expected).isDirectory()) return null;
++    if (path.relative(path.join(fs.realpathSync(os.homedir()), '.claude-igemini'), fs.realpathSync(root))) return null;
++    return expected;
++  } catch { return null; }
++}
++
++// Never infer ownership from a path supplied by a client or a legacy sessions row.
++function identity(file: string) {
++  const root = privateConfigRoot();
++  if (!root || !path.isAbsolute(file) || path.normalize(file) !== file) return null;
++  const parts = path.relative(root, file).split(path.sep);
++  if (parts.length < 2 || !['projects', 'session-copies'].includes(parts[0])) return null;
++  try {
++    let parent = root;
++    for (const component of parts.slice(0, -1)) {
++      parent = path.join(parent, component);
++      if (!fs.lstatSync(parent).isDirectory()) return null;
++    }
++    const info = fs.lstatSync(file, { bigint: true });
++    if (!info.isFile() || info.nlink !== 1n) return null;
++    return { dev: String(info.dev), ino: String(info.ino) };
++  } catch { return null; }
++}
++
++export function isPrivateTranscript(file: string, nativeId?: string): boolean {
++  const root = privateConfigRoot();
++  if (!root || !identity(file)) return false;
++  const parts = path.relative(root, file).split(path.sep);
++  return parts.length === 3 && parts[0] === 'projects' && parts[2].endsWith('.jsonl')
++    && (!nativeId || parts[2] === nativeId + '.jsonl');
++}
++
++let initialized: ReturnType<typeof getConnection> | undefined;
++function ledger() {
++  const db = getConnection();
++  if (initialized !== db) {
++    db.exec(`
++      CREATE TABLE IF NOT EXISTS ig_owned_files (
++        session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
++        path TEXT NOT NULL, dev TEXT NOT NULL, ino TEXT NOT NULL, PRIMARY KEY(session_id,path)
++      );
++      CREATE INDEX IF NOT EXISTS ig_owned_paths ON ig_owned_files(path);
++      CREATE TABLE IF NOT EXISTS ig_pending_unlink (
++        path TEXT PRIMARY KEY, dev TEXT NOT NULL, ino TEXT NOT NULL
++      );
++      CREATE TABLE IF NOT EXISTS ig_removed_transcripts (
++        path TEXT PRIMARY KEY
++      )
++    `);
++    if (!db.inTransaction) initialized = db;
++  }
++  return db;
++}
++
++export function registerOwnedFile(sessionId: string, file: string): void {
++  const id = identity(file);
++  if (!id) throw new Error('Cannot register file outside the isolated iGemini library.');
++  ledger().prepare('INSERT OR REPLACE INTO ig_owned_files VALUES (?,?,?,?)').run(sessionId, file, id.dev, id.ino);
++}
++
++export function isRemovedTranscript(file: string): boolean {
++  return !!ledger().prepare('SELECT 1 FROM ig_removed_transcripts WHERE path=?').get(file);
++}
++
++export function transferOwnership(fromId: string, toId: string): void {
++  const db = ledger();
++  db.prepare('INSERT OR IGNORE INTO ig_owned_files SELECT ?,path,dev,ino FROM ig_owned_files WHERE session_id=?').run(toId, fromId);
++  db.prepare('DELETE FROM ig_owned_files WHERE session_id=?').run(fromId);
++}
++
++type Receipt = {path: string; dev: string; ino: string};
++type Indexed = {session_id: string; jsonl_path: string | null; provider_session_id: string | null; provider: string};
++
++// Queue verified files in the same SQLite transaction that removes the owning rows.
++export function retireSessionFiles(rows: Indexed[], removeFiles: boolean, removeRows: () => void): boolean {
++  const db = ledger();
++  const affected = new Set<string>();
++  const transcripts = new Set<string>();
++  db.transaction(() => {
++    for (const row of rows) {
++      if (row.jsonl_path && row.provider === 'claude' && row.provider_session_id
++          && isPrivateTranscript(row.jsonl_path, row.provider_session_id)) {
++        transcripts.add(row.jsonl_path);
++      }
++      if (removeFiles) {
++        for (const r of db.prepare('SELECT path,dev,ino FROM ig_owned_files WHERE session_id=?').all(row.session_id) as Receipt[]) {
++          db.prepare('INSERT OR REPLACE INTO ig_pending_unlink VALUES (?,?,?)').run(r.path,r.dev,r.ino);
++          affected.add(r.path);
++        }
++      }
++      db.prepare('DELETE FROM ig_owned_files WHERE session_id=?').run(row.session_id);
++    }
++    removeRows();
++    for (const file of transcripts) {
++      if (!db.prepare('SELECT 1 FROM sessions WHERE jsonl_path=? UNION ALL SELECT 1 FROM ig_owned_files WHERE path=? LIMIT 1').get(file,file)) {
++        db.prepare('INSERT OR IGNORE INTO ig_removed_transcripts VALUES (?)').run(file);
++      }
++    }
++  })();
++  return drainRetiredSessionFiles().some(file => affected.has(file));
++}
++
++// Restartable cleanup. A replaced file, a symlink, or an independently referenced file survives.
++export function drainRetiredSessionFiles(): string[] {
++  const db = ledger();
++  const removed: string[] = [];
++  for (const row of db.prepare('SELECT path,dev,ino FROM ig_pending_unlink').all() as Receipt[]) {
++    const current = identity(row.path);
++    const referenced = db.prepare('SELECT 1 FROM ig_owned_files WHERE path=? UNION ALL SELECT 1 FROM sessions WHERE jsonl_path=? LIMIT 1').get(row.path,row.path);
++    if (!referenced && current && current.dev === row.dev && current.ino === row.ino) {
++      try { fs.unlinkSync(row.path); removed.push(row.path); }
++      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') continue; }
++    }
++    db.prepare('DELETE FROM ig_pending_unlink WHERE path=?').run(row.path);
++  }
++  return removed;
++}
+diff --git a/server/modules/session-copies/tests/protection.test.ts b/server/modules/session-copies/tests/protection.test.ts
+new file mode 100644
+index 0000000..42bdaff
+--- /dev/null
++++ b/server/modules/session-copies/tests/protection.test.ts
+@@ -0,0 +1,78 @@
++import assert from 'node:assert/strict';
++import { createHash } from 'node:crypto';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import test from 'node:test';
++import { closeConnection } from '@/modules/database/connection.js';
++import { initializeDatabase } from '@/modules/database/init-db.js';
++import { projectsDb, sessionsDb } from '@/modules/database/index.js';
++import { isPrivateTranscript, registerOwnedFile, retireSessionFiles, isRemovedTranscript } from '@/modules/session-copies/ownership.js';
++import { ClaudeSessionSynchronizer } from '@/modules/providers/list/claude/claude-session-synchronizer.provider.js';
++
++test('permanent delete retires only registered private files with no remaining references', async (t) => {
++  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'igemini-ownership-'));
++  const saved = new Map(['HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'DATABASE_PATH'].map(k => [k, process.env[k]]));
++  process.env.HOME = process.env.USERPROFILE = temp;
++  process.env.CLAUDE_CONFIG_DIR = path.join(temp, '.claude-igemini');
++  process.env.DATABASE_PATH = path.join(temp, 'db.sqlite');
++  closeConnection();
++  t.after(() => {
++    closeConnection();
++    for (const [k, v] of saved) {
++      if (v === undefined) delete process.env[k]; else process.env[k] = v;
++    }
++    fs.rmSync(temp, {recursive:true, force:true});
++  });
++  await initializeDatabase();
++  const project = path.join(temp, 'project');
++  function write(relative: string, text: string) {
++    const file = path.join(temp, relative);
++    fs.mkdirSync(path.dirname(file), {recursive: true});
++    fs.writeFileSync(file, text);
++    return file;
++  }
++  function sum(file: string) { return createHash('sha256').update(fs.readFileSync(file)).digest('hex'); }
++  const original = write('.codex/sessions/source.jsonl', 'source');
++  const hash = sum(original);
++  const native = write('.claude-igemini/projects/project/native.jsonl', JSON.stringify({sessionId:'native',cwd:project}));
++  const attachment = write('.claude-igemini/session-copies/assets/image', 'attachment');
++  const indexer = new ClaudeSessionSynchronizer();
++  const valid = await indexer.synchronizeFile(native);
++  assert.ok(valid);
++  const sharedBy = sessionsDb.createAppSession('other', 'claude', project);
++  registerOwnedFile(valid, attachment);
++  registerOwnedFile(sharedBy, attachment);
++  const old = sessionsDb.createSession('external', 'codex', project, 'old', undefined, undefined, original);
++  const wrong = sessionsDb.createSession('relative', 'claude', project, 'relative', undefined, undefined, path.relative(process.cwd(),original));
++  assert.throws(() => registerOwnedFile(old, original));
++  assert.equal(isPrivateTranscript(native, 'other'), false);
++  if (process.platform !== 'win32') {
++    const link = path.join(path.dirname(native), 'link.jsonl');
++    fs.symlinkSync(original, link);
++    assert.throws(() => registerOwnedFile(old, link));
++    assert.equal(await indexer.synchronizeFile(link), null);
++  }
++  sessionsDb.updateSessionIsArchived(valid,true);
++  projectsDb.updateProjectIsArchived(project,true);
++  assert.equal(await indexer.synchronizeFile(native),valid);
++  assert.equal(sessionsDb.getSessionById(valid)?.isArchived,1);
++  assert.equal(projectsDb.getProjectPath(project)?.isArchived,1);
++  for (const id of [old, wrong, valid, sharedBy]) {
++    const row = sessionsDb.getSessionById(id)!;
++    retireSessionFiles([row], true, () => { sessionsDb.deleteSessionById(id); });
++    if (id !== sharedBy) assert.ok(fs.existsSync(attachment));
++  }
++  assert.equal(fs.existsSync(native),false);
++  assert.equal(fs.existsSync(attachment),false);
++  assert.equal(sum(original),hash);
++  const recordOnly = write('.claude-igemini/projects/project/kept.jsonl', JSON.stringify({sessionId:'kept',cwd:project}));
++  const id = await indexer.synchronizeFile(recordOnly);
++  assert.ok(id);
++  const row = sessionsDb.getSessionById(id)!;
++  retireSessionFiles([row],false,() => { sessionsDb.deleteSessionById(id); });
++  assert.ok(fs.existsSync(recordOnly));
++  assert.ok(isRemovedTranscript(recordOnly));
++  assert.equal(await indexer.synchronizeFile(recordOnly),null);
++  assert.equal(sessionsDb.getSessionById(id),null);
++});

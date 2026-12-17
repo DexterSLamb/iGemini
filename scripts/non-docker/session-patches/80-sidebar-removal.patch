@@ -1,0 +1,139 @@
+diff --git a/src/hooks/useProjectsState.ts b/src/hooks/useProjectsState.ts
+--- a/src/hooks/useProjectsState.ts
++++ b/src/hooks/useProjectsState.ts
+@@ -366,6 +366,7 @@
+   activeSessions,
+ }: UseProjectsStateArgs) {
+   const [projects, setProjects] = useState<Project[]>([]);
++  const removalRevision = useRef(0);
+   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
+   const [selectedSession, setSelectedSession] = useState<ProjectSession | null>(null);
+   const [attentionSessionIds, setAttentionSessionIds] = useState<Set<string>>(new Set());
+@@ -460,12 +461,14 @@
+   }, []);
+ 
+   const fetchProjects = useCallback(async ({ showLoadingState = true }: FetchProjectsOptions = {}) => {
++    const revision = removalRevision.current;
+     try {
+       if (showLoadingState) {
+         setIsLoadingProjects(true);
+       }
+       const response = await api.projects();
+       const projectData = (await response.json()) as Project[];
++      if (revision !== removalRevision.current) return;
+ 
+       setProjects((prevProjects) => {
+         const projectsWithTaskMaster = mergeTaskMasterCache(projectData, prevProjects);
+@@ -892,9 +895,10 @@
+ 
+   const handleSessionDelete = useCallback(
+     (sessionIdToDelete: string) => {
++      removalRevision.current++;
+       clearSessionAttention(sessionIdToDelete);
+ 
+-      if (selectedSession?.id === sessionIdToDelete) {
++      if (selectedSessionRef.current?.id === sessionIdToDelete) {
+         setSelectedSession(null);
+         navigate('/');
+       }
+@@ -902,59 +906,43 @@
+       setProjects((prevProjects) =>
+         prevProjects.map((project) => removeSessionFromProject(project, sessionIdToDelete)),
+       );
++      setSelectedProject(project => project && removeSessionFromProject(project, sessionIdToDelete));
+     },
+-    [clearSessionAttention, navigate, selectedSession?.id],
++    [clearSessionAttention, navigate],
+   );
+ 
+   const handleSidebarRefresh = useCallback(async () => {
++    const revision = removalRevision.current;
+     try {
+       const response = await api.projects();
++      if (!response.ok) throw new Error(`Projects request failed: ${response.status}`);
+       const freshProjects = (await response.json()) as Project[];
+-      const projectsWithTaskMaster = mergeTaskMasterCache(freshProjects, projects);
+-      const mergedProjects = mergeExpandedSessionPages(projects, projectsWithTaskMaster);
+-
+-      setProjects((prevProjects) =>
+-        projectsHaveChanges(prevProjects, mergedProjects) ? mergedProjects : prevProjects,
+-      );
+-
+-      if (!selectedProject) {
+-        return;
+-      }
+-
+-      const refreshedProject = mergedProjects.find((project) => project.projectId === selectedProject.projectId);
+-      if (!refreshedProject) {
+-        return;
+-      }
+-
+-      if (serialize(refreshedProject) !== serialize(selectedProject)) {
+-        setSelectedProject(refreshedProject);
+-      }
+-
+-      if (!selectedSession) {
+-        return;
+-      }
+-
+-      const refreshedSession = getProjectSessions(refreshedProject).find(
+-        (session) => session.id === selectedSession.id,
+-      );
+-
+-      if (refreshedSession) {
+-        // Keep provider metadata stable when refreshed payload doesn't include __provider.
+-        const normalizedRefreshedSession =
+-          refreshedSession.__provider || !selectedSession.__provider
+-            ? refreshedSession
+-            : { ...refreshedSession, __provider: selectedSession.__provider };
+-
+-        if (serialize(normalizedRefreshedSession) !== serialize(selectedSession)) {
+-          setSelectedSession(normalizedRefreshedSession);
+-        }
+-      }
++      if (revision !== removalRevision.current) return;
++      setProjects(previous => {
++        const next = mergeExpandedSessionPages(previous, mergeTaskMasterCache(freshProjects, previous));
++        return projectsHaveChanges(previous, next) ? next : previous;
++      });
++      setSelectedProject(previous => {
++        if (!previous) return previous;
++        const fresh = freshProjects.find(project => project.projectId === previous.projectId);
++        if (!fresh) return previous;
++        const [next] = mergeExpandedSessionPages([previous], mergeTaskMasterCache([fresh], [previous]));
++        return serialize(next) === serialize(previous) ? previous : next;
++      });
++      setSelectedSession(previous => {
++        if (!previous) return previous;
++        const fresh = freshProjects.flatMap(getProjectSessions).find(session => session.id === previous.id);
++        if (!fresh) return previous;
++        const next = fresh.__provider || !previous.__provider ? fresh : { ...fresh, __provider: previous.__provider };
++        return serialize(next) === serialize(previous) ? previous : next;
++      });
+     } catch (error) {
+       console.error('Error refreshing sidebar:', error);
+     }
+-  }, [projects, selectedProject, selectedSession]);
++  }, []);
+ 
+   const loadMoreProjectSessions = useCallback(async (projectId: string) => {
++    const revision = removalRevision.current;
+     const project = projects.find((candidate) => candidate.projectId === projectId);
+     if (!project) {
+       return;
+@@ -984,6 +972,7 @@
+     }
+ 
+     const sessionsPage = (await response.json()) as ProjectSessionPage;
++    if (revision !== removalRevision.current) return;
+ 
+     let mergedProjectForSelection: Project | null = null;
+     setProjects((previousProjects) =>
+@@ -1007,6 +996,7 @@
+   // after the migration away from folder-derived project names.
+   const handleProjectDelete = useCallback(
+     (projectId: string) => {
++      removalRevision.current++;
+       if (selectedProject?.projectId === projectId) {
+         setSelectedProject(null);
+         setSelectedSession(null);

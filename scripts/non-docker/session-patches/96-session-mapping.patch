@@ -1,0 +1,55 @@
+diff --git a/server/modules/database/migrations.ts b/server/modules/database/migrations.ts
+--- a/server/modules/database/migrations.ts
++++ b/server/modules/database/migrations.ts
+@@ -61,6 +61,7 @@
+-      INSERT INTO sessions (session_id, provider, custom_name, created_at, updated_at)
++      INSERT INTO sessions (session_id, provider_session_id, provider, custom_name, created_at, updated_at)
+       SELECT
++        session_id,
+         session_id,
+         COALESCE(provider, 'claude'),
+         custom_name,
+         COALESCE(created_at, CURRENT_TIMESTAMP),
+@@ -395,10 +396,9 @@
+   const columnNames = sessionsTableInfo.map((column) => column.name);
+ 
+-  addColumnToTableIfNotExists(db, 'sessions', columnNames, 'provider_session_id', 'TEXT');
+-  db.exec(`
+-    UPDATE sessions
+-    SET provider_session_id = session_id
+-    WHERE provider_session_id IS NULL
+-  `);
++  if (columnNames.includes('provider_session_id')) return;
++  db.transaction(() => {
++    addColumnToTableIfNotExists(db, 'sessions', columnNames, 'provider_session_id', 'TEXT');
++    db.exec('UPDATE sessions SET provider_session_id = session_id WHERE provider_session_id IS NULL');
++  })();
+ };
+ 
+@@ -451,4 +451,4 @@
+     rebuildSessionsTableWithProjectSchema(db);
+-    migrateLegacySessionNames(db);
+     addProviderSessionIdMapping(db);
++    migrateLegacySessionNames(db);
+     ensureProjectsForSessionPaths(db);
+diff --git a/server/modules/database/tests/sessions-provider-mapping.test.ts b/server/modules/database/tests/sessions-provider-mapping.test.ts
+--- a/server/modules/database/tests/sessions-provider-mapping.test.ts
++++ b/server/modules/database/tests/sessions-provider-mapping.test.ts
+@@ -44,6 +44,17 @@
+   });
+ });
+ 
++test('restart preserves unbound app sessions and existing native mappings', async () => {
++  await withIsolatedDatabase(async () => {
++    sessionsDb.createAppSession('not-started', 'claude', '/workspace/demo');
++    sessionsDb.createSession('native', 'claude', '/workspace/demo', 'Native');
++    closeConnection();
++    await initializeDatabase();
++    assert.equal(sessionsDb.getSessionById('not-started')?.provider_session_id, null);
++    assert.equal(sessionsDb.getSessionById('native')?.provider_session_id, 'native');
++  });
++});
++
+ test('app sessions get the provider id assigned without creating a duplicate row', async () => {
+   await withIsolatedDatabase(() => {
+     sessionsDb.createAppSession('app-id-1', 'claude', '/workspace/demo');

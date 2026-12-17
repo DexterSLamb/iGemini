@@ -1,0 +1,312 @@
+diff --git a/server/modules/websocket/services/round-shell-input.js b/server/modules/websocket/services/round-shell-input.js
+new file mode 100644
+--- /dev/null
++++ b/server/modules/websocket/services/round-shell-input.js
+@@ -0,0 +1,30 @@
++const end = '</task-notification>';
++const header = /^<task-notification>\s*<task-id>([^<>\s]+)<\/task-id>\s*<tool-use-id>([^<>\s]+)<\/tool-use-id>/;
++
++export function consumeBackgroundWake(registered,prompt) {
++  if (!registered.size || typeof prompt !== 'string' || !prompt.startsWith('<task-notification>')) return false;
++  let rest = prompt.trimEnd();
++  const matched = new Set();
++  while (rest) {
++    const match = header.exec(rest);
++    const close = rest.indexOf(end);
++    if (!match || close < match[0].length || registered.get(match[1]) !== match[2] || matched.has(match[1])) return false;
++    if (rest.slice(match[0].length,close).includes('<task-notification>')) return false;
++    matched.add(match[1]);
++    rest = rest.slice(close+end.length).trimStart();
++  }
++  for (const id of matched) registered.delete(id);
++  return true;
++}
++
++export function terminalInput(proc,data,holdSubmit) {
++  return data.split(/(\x1b\[20[01]~)/).map(part => {
++    if (part === '\x1b[200~') proc.pasting = true;
++    else if (part === '\x1b[201~') proc.pasting = false;
++    else if (holdSubmit && !proc.pasting && !part.includes('\x1b') && part.includes('\r')) {
++      const draft = part.replace(/(?:\r\n?)+$/,'');
++      return /[\r\n]/.test(draft) ? '\x1b[200~'+draft+'\x1b[201~' : draft;
++    }
++    return part;
++  }).join('');
++}
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+--- a/server/modules/websocket/services/round-shell.js
++++ b/server/modules/websocket/services/round-shell.js
+@@ -16,6 +16,7 @@
+ import { ManualTerminalReplay, TurnTerminalReplay } from './round-terminal-replay.js';
+ import { claudeArgs, mainSessionEvent, shellToolHook } from './round-shell-hooks.js';
+ import { privateConfigRoot } from '../../session-copies/ownership.js';
++import { consumeBackgroundWake, terminalInput } from './round-shell-input.js';
+ 
+ const consoles = new Map();
+ const attachments = new Map();
+@@ -104,7 +105,7 @@
+ 
+ function beginJob(term,scope) {
+   const run = startRound(term.id,term.principal,term.client,'shell',randomUUID(),scope);
+-  const job = {term,scope,run,answers:new Map(),outcome:'error',
++  const job = {term,scope,run,answers:new Map(),backgroundTools:new Map(),outcome:'error',
+     abort:() => stopProcess(term.proc)};
+   term.job = job;
+   attachments.set(run.token,term);
+@@ -135,11 +136,18 @@
+   job.finishing = finishRound(run,job.outcome,() => syncTranscript(job.scope,{
+     expectUser: Date.now() < flushUntil,
+     expectAssistant: job.outcome === 'completed' && !run.stopped && !!term.proc && !term.proc.exited,
+-    lastAssistant:job.lastAssistant
++    lastAssistant:job.lastAssistant, afterPromptId:job.wakePromptId
+   }));
+   await job.finishing;
+   if (term.job === job) term.job = null;
+   evictWhenUnused(term);
++}
++
++function takeBackgroundWake(term,proc,job,prompt) {
++  if (!job || term.proc !== proc || proc.stale || proc.restart || job.restarting ||
++      job.finishing || job.run.stopped || currentRound(term.id) !== job.run ||
++      job.run.phase !== 'running') return false;
++  return consumeBackgroundWake(job.backgroundTools,prompt);
+ }
+ 
+ function promptHook(term,proc,event,reply) {
+@@ -159,10 +167,17 @@
+       throw e;
+     }
+     forgetInput(proc);
++    job.nativePromptId = event.prompt_id;
+     job.restarting = null;
+     delete job.prompt;
+     workerStarted(job.run,proc.nativePid ?? proc.pty.pid);
+     answered(job.run,'startup-'+job.run.token);
++    reply({});
++    return;
++  }
++  if (typeof event.prompt_id === 'string' && takeBackgroundWake(term,proc,job,event.prompt)) {
++    job.nativePromptId = job.wakePromptId = event.prompt_id;
++    clearInterrupt(job);
+     reply({});
+     return;
+   }
+@@ -176,6 +191,7 @@
+   }
+   if (!proc.stale) scope.offset = proc.offset;
+   job = beginJob(term,scope);
++  job.nativePromptId = event.prompt_id;
+   if (proc.stale) {
+     // The native editor held a draft/menu when another client committed.
+     // Only this authenticated hook gives us the *submitted* text. Retire
+@@ -207,6 +223,10 @@
+   }
+   const job = term.job;
+   if (!job || job.finishing || job.restarting || proc.restart) { reply({}); return; }
++  if (name === 'PostToolUse' && typeof event.prompt_id === 'string' && event.prompt_id === job.nativePromptId &&
++      typeof event.tool_response?.backgroundTaskId === 'string' && typeof event.tool_use_id === 'string') {
++    job.backgroundTools.set(event.tool_response.backgroundTaskId,event.tool_use_id);
++  }
+   if (name === 'Stop' || name === 'StopFailure') {
+     clearInterrupt(job);
+     if (name === 'Stop' && (event.background_tasks?.length || event.session_crons?.length)) { reply({}); return; }
+@@ -481,7 +501,8 @@
+       record(term,{type:'round_terminal_size',sessionId:id,cols:term.cols,rows:term.rows});
+     } else if (typeof msg.data === 'string') {
+       if (!term.manual && run && msg.data === '\x1b') observeEscape(term,proc,term.job);
+-      proc.pty.write(msg.data);
++      const bytes = term.manual ? msg.data : terminalInput(proc,msg.data,run?.phase === 'running');
++      if (bytes) proc.pty.write(bytes);
+     }
+   };
+ }
+diff --git a/server/modules/websocket/services/round-transcript.js b/server/modules/websocket/services/round-transcript.js
+--- a/server/modules/websocket/services/round-transcript.js
++++ b/server/modules/websocket/services/round-transcript.js
+@@ -69,7 +69,7 @@
+   }).filter(Boolean).join('\n');
+ }
+ 
+-export async function syncTranscript(scope, {expectAssistant=false,expectUser=false,lastAssistant}={}) {
++export async function syncTranscript(scope, {expectAssistant=false,expectUser=false,lastAssistant,afterPromptId}={}) {
+   const file = scope.file ? checkPath(scope.file,scope.nativeId) : findFile(scope.nativeId);
+   if (!file) {
+     if (expectAssistant || expectUser) throw Error('Waiting for the native transcript');
+@@ -84,6 +84,7 @@
+   let user = false, assistant = false;
+   const assistantText = [];
+   let finalAssistant = false;
++  let inFinalLeg = !expectAssistant || !afterPromptId;
+   const parts = [];
+   try {
+     for await (const line of lines) {
+@@ -91,11 +92,13 @@
+       let record;
+       try { record = JSON.parse(line); } catch { continue; } // only complete JSONL events
+       if (record.sessionId !== scope.nativeId || record.isSidechain || !record.message) continue;
+-      if (record.type === 'user') user = true;
+-      else if (record.type === 'assistant') assistant = true;
+-      else continue;
++      if (record.type === 'user') {
++        user = true;
++        if (afterPromptId && record.promptId === afterPromptId) inFinalLeg = true;
++      } else if (record.type !== 'assistant') continue;
+       const text = terminalText(record);
+-      if (record.type === 'assistant') {
++      if (inFinalLeg && record.type === 'assistant') {
++        assistant = true;
+         if (text) assistantText.push(text);
+         if (['end_turn','stop_sequence','max_tokens','refusal'].includes(record.message.stop_reason)) finalAssistant = true;
+       }
+diff --git a/server/modules/websocket/tests/round-background.test.js b/server/modules/websocket/tests/round-background.test.js
+new file mode 100644
+--- /dev/null
++++ b/server/modules/websocket/tests/round-background.test.js
+@@ -0,0 +1,113 @@
++import assert from 'node:assert/strict';
++import {randomUUID} from 'node:crypto';
++import {EventEmitter} from 'node:events';
++import fs from 'node:fs';
++import http from 'node:http';
++import os from 'node:os';
++import path from 'node:path';
++import {test} from 'node:test';
++import {setTimeout as delay} from 'node:timers/promises';
++
++const cli = process.env.IGEMINI_TEST_CLAUDE_CLI;
++class Terminal extends EventEmitter {
++  readyState=1;
++  text='';
++  send(frame) { const msg=JSON.parse(frame); if (msg.type==='output') this.text+=msg.data; }
++  close() { this.readyState=3; this.emit('close'); }
++}
++async function until(check,label) {
++  for (let attempt=0;attempt<400;attempt++) { if (check()) return; await delay(50); }
++  throw Error('Timeout: '+label);
++}
++test('background Bash wakes its original Shell turn while peers stay read only', {skip:!cli,timeout:75000},async () => {
++  const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ig-wake-test-')));
++  const cwd=path.join(home,'project'),config=path.join(home,'.claude-igemini');
++  fs.mkdirSync(config); fs.mkdirSync(cwd);
++  for (const name of Object.keys(process.env)) {
++    if (!['PATH','TMP','TEMP','TMPDIR','SYSTEMROOT','SYSTEMDRIVE','COMSPEC','PATHEXT','LANG'].includes(name.toUpperCase())) delete process.env[name];
++  }
++  Object.assign(process.env,{HOME:home,USERPROFILE:home,CLAUDE_CONFIG_DIR:config,CLAUDE_CLI_PATH:cli,
++    XDG_CONFIG_HOME:home,CODEX_HOME:path.join(home,'.codex'),DATABASE_PATH:path.join(home,'test.db'),
++    ANTHROPIC_AUTH_TOKEN:'fixture',ANTHROPIC_MODEL:'sonnet',CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1',DISABLE_AUTOUPDATER:'1'});
++  fs.writeFileSync(path.join(config,'.claude.json'),JSON.stringify({hasCompletedOnboarding:true,theme:'dark',
++    lastOnboardingVersion:'2.1.220',bypassPermissionsModeAccepted:true,projects:{[cwd]:{hasTrustDialogAccepted:true}}}));
++  const prompt='start fixture '+randomUUID(),wake='WAKE-ACK',draft='operator-draft-'+randomUUID();
++  const following='下一轮-'+randomUUID();
++  let toolIssued=false,foreground=false,notifications=0,drafts=0,followups=0,releaseDraft;
++  const model=http.createServer(async(req,res)=>{
++    let raw=''; for await (const chunk of req) raw+=chunk;
++    if (!req.url.startsWith('/v1/messages')) { res.writeHead(404).end(); return; }
++    const data=JSON.parse(raw),last=data.messages.findLast(message=>message.role==='user');
++    const main=data.stream && data.tools?.some(tool=>tool.name==='Bash');
++    const has=(piece)=>last?.role==='user' && (typeof last.content==='string'?last.content.includes(piece):
++      (last.content||[]).some(block=>block.type==='text' && block.text.includes(piece)));
++    const tool=main && !toolIssued && has(prompt);
++    let answer='fixture-ready';
++    if (tool) toolIssued=true;
++    else if (main && has('<task-notification>')) { notifications++; answer=wake; }
++    else if (main && has(following)) { followups++; answer='followup-received'; }
++    else if (main && has(draft)) { drafts++; await new Promise(resolve=>{releaseDraft=resolve;}); answer='draft-received'; }
++    else if (main && last?.content?.some?.(block=>block.type==='tool_result')) { foreground=true; answer='Waiting for fixture'; }
++    const input={command:'while [ ! -f fixture-ready ]; do sleep 0.2; done; printf fixture-done',description:'Synthetic background task',run_in_background:true};
++    const block=tool?{type:'tool_use',name:'Bash',id:'toolu_fixture_background',input}:{type:'text',text:answer};
++    const usage={input_tokens:40,output_tokens:10};
++    const stop=tool?'tool_use':answer==='draft-received'?'stop_sequence':'end_turn';
++    const message={id:'msg_'+randomUUID(),type:'message',role:'assistant',model:data.model,content:[block],stop_reason:stop,stop_sequence:stop==='stop_sequence'?'END':null,usage};
++    if(!data.stream){res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(message));return;}
++    res.writeHead(200,{'content-type':'text/event-stream'});
++    const emit=(type,fields={})=>res.write('event: '+type+'\ndata: '+JSON.stringify({type,...fields})+'\n\n');
++    emit('message_start',{message:{...message,content:[],stop_reason:null}});
++    emit('content_block_start',{index:0,content_block:tool?{...block,input:{}}:{type:'text',text:''}});
++    emit('content_block_delta',{index:0,delta:tool?{type:'input_json_delta',partial_json:JSON.stringify(input)}:{type:'text_delta',text:answer}});
++    emit('content_block_stop',{index:0}); emit('message_delta',{delta:{stop_reason:message.stop_reason,stop_sequence:message.stop_sequence},usage});
++    emit('message_stop'); res.end();
++  });
++  await new Promise((resolve,reject)=>model.once('error',reject).listen(0,'127.0.0.1',resolve));
++  process.env.ANTHROPIC_BASE_URL='http://127.0.0.1:'+model.address().port;
++  const {initializeDatabase,sessionsDb,projectsDb}=await import('../../database/index.js');
++  const {initializeSessionCopies}=await import('../../session-copies/index.js');
++  const {attachConsole,shutdownRoundTerminals}=await import('../services/round-shell.js');
++  const {currentRound,observe}=await import('../services/session-rounds.js');
++  const owner=randomUUID(),peer=randomUUID(),terminal=new Terminal();
++  let detach;
++  try {
++    await initializeDatabase(); initializeSessionCopies();
++    projectsDb.createProjectPath(cwd); const id=sessionsDb.reserveAppSession(randomUUID(),cwd);
++    const states=[]; detach=observe(id,1,peer,state=>states.push(state));
++    const write=await attachConsole(terminal,1,{sessionId:id,clientId:owner,cols:100,rows:32});
++    const type=data=>write({type:'input',data});
++    await until(()=>terminal.text.includes('2.1.220'),'pinned welcome');
++    await delay(450);
++    if(terminal.text.includes('Yes, I trust this folder')){type('\r');await delay(650);}
++    type(prompt);await delay(170);type('\r');
++    await until(()=>foreground,'background command started');
++    await delay(700);
++    const run=currentRound(id);assert(run);
++    const guest=new Terminal(),other=await attachConsole(guest,1,{sessionId:id,clientId:peer,cols:100,rows:32});
++    other({type:'input',data:'other-client\r'});
++    type(draft);await delay(200);type('\r');
++    fs.writeFileSync(path.join(cwd,'fixture-ready'),'done');
++    await until(()=>notifications>0 || terminal.text.includes('RUN_IN_PROGRESS'),'notification delivered or blocked');
++    assert(!terminal.text.includes('RUN_IN_PROGRESS'),'unexpected hook rejection');
++    await until(()=>!currentRound(id),'wake published');
++    assert.equal(notifications,1);assert.equal(drafts,0);
++    assert.equal(states.at(-1).outcome,'completed');
++    assert.equal(states.filter(s=>s.side==='shell' && s.roundId!==run.token).length,0);
++    const body=fs.readFileSync(sessionsDb.getSessionById(id).jsonl_path,'utf8');
++    assert(body.includes(wake));assert(!body.includes('other-client'));
++    type('\r');
++    await until(()=>drafts===1 && releaseDraft,'draft manually submitted after publication');
++    type('\x1b[200~'+following+'\nsecond line\x1b[201~');await delay(160);type('\r');
++    releaseDraft();
++    await until(()=>!currentRound(id),'foreground stop_sequence published');
++    assert.equal(followups,0);
++    type('\r');
++    await until(()=>followups===1 && !currentRound(id),'queued text required a fresh Enter');
++    assert(!terminal.text.includes('RUN_IN_PROGRESS')); guest.close();
++  } finally {
++    releaseDraft?.();
++    fs.writeFileSync(path.join(cwd,'fixture-ready'),'done');
++    terminal.close(); detach?.(); await shutdownRoundTerminals();
++    model.closeAllConnections(); model.close(); fs.rmSync(home,{recursive:true,force:true});
++  }
++});
+diff --git a/server/modules/websocket/tests/round-shell-input.test.js b/server/modules/websocket/tests/round-shell-input.test.js
+new file mode 100644
+--- /dev/null
++++ b/server/modules/websocket/tests/round-shell-input.test.js
+@@ -0,0 +1,29 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {consumeBackgroundWake,terminalInput} from '../services/round-shell-input.js';
++
++test('background task receipts are scoped, single-use and batch validation is atomic',()=>{
++  const registered=new Map([['task-a','use-a'],['task-b','use-b']]);
++  const notice=(task,tool)=>'<task-notification>\n<task-id>'+task+'</task-id>\n<tool-use-id>'+tool+'</tool-use-id>\n<status>completed</status>\n</task-notification>';
++  const first=notice('task-a','use-a'),second=notice('task-b','use-b');
++  for(const text of ['继续',first+'\nextra',first+'\n'+first,notice('task-a','wrong'),first+'\n'+notice('unknown','use-b')]){
++    assert.equal(consumeBackgroundWake(registered,text),false);
++    assert.equal(registered.size,2);
++  }
++  assert.equal(consumeBackgroundWake(registered,first+'\n'+second),true);
++  assert.equal(consumeBackgroundWake(registered,first),false);
++});
++
++test('hold submit in a busy editor without modifying native paste, Esc, menu or idle input',()=>{
++  const proc={};
++  const input=(text,busy=true)=>terminalInput(proc,text,busy);
++  assert.equal(input('继续\r'),'继续');
++  assert.equal(input('\r\n'),'');
++  assert.equal(input('\n'),'\n');
++  assert.equal(input('\x1b'),'\x1b');
++  assert.equal(input('\x1b[B'),'\x1b[B');
++  assert.equal(input('\x1b[200~'),'\x1b[200~');
++  assert.equal(input('第一行\r第二行'),'第一行\r第二行');
++  assert.equal(input('\x1b[201~\r'),'\x1b[201~');
++  assert.equal(input('\r',false),'\r');
++});
