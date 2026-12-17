@@ -42,6 +42,7 @@ $SessionPatchDir = Join-Path $RepoRoot 'scripts\non-docker'
 $SingleProviderPatch = Join-Path $RepoRoot 'scripts\common\patch-cloudcli-single-provider.py'
 $RuntimePruner = Join-Path $RepoRoot 'scripts\common\prune-cloudcli-runtime.mjs'
 $PythonRuntimePruner = Join-Path $RepoRoot 'scripts\common\prune-python-runtime.py'
+$PdfDir = Join-Path $RepoRoot 'scripts\common\pdf'
 $Patch     = Join-Path $RepoRoot 'vendor\igemini-claudecodeui.patch'
 $IconPng   = Join-Path $RepoRoot 'assets\igemini-icon.png'
 $ToolsSrc  = Join-Path $RepoRoot 'scripts\windows\tools'
@@ -117,17 +118,17 @@ Native { & $PyExe $getpip --no-warn-script-location } 'get-pip'
 $pipArgs = @('-m','pip','install','--no-warn-script-location','--no-compile','--retries','5','--timeout','60')
 if($Proxy){ $pipArgs += @('--proxy',$Proxy) }
 # -i 主索引（默认清华更快；CI/海外用 -PyIndex https://pypi.org/simple）；pymupdf 的 mupdf dll 在 wheel 里
-$pipArgs += @('-i',$PyIndex,'--extra-index-url','https://pypi.org/simple','pymupdf','pdfplumber','python-docx','openpyxl','markdown','pandas')
+$pipArgs += @('-i',$PyIndex,'--extra-index-url','https://pypi.org/simple','--only-binary=pymupdf,onnxruntime','-r',(Join-Path $PdfDir 'requirements.txt'),'python-docx','openpyxl','markdown','pandas')
 Native { & $PyExe @pipArgs } 'pip install wheels'
 # 干净机确认 import 全过（fitz 原生 dll、pdfplumber 依赖的 Pillow/cffi、pandas/numpy）。
 # 【不用 Native】——它合并 stderr 不按退出码中止；这里要【硬中止】，否则 pandas 等 pip 网络失败会静默产出残缺包。
-& $PyExe -c "import fitz, pdfplumber, docx, openpyxl, markdown, pandas; print('py-deps OK')"
+& $PyExe -c "import pymupdf, pdfplumber, docx, openpyxl, markdown, pandas; print('py-deps OK')"
 if($LASTEXITCODE -ne 0){ throw 'python 依赖 import 失败（pandas/numpy 等可能因 pip 网络失败未装上）—— 终止构建，避免产出不含 pandas 的残缺安装包' }
 & $PyExe -B $PythonRuntimePruner --root $PyDir --platform win32 --arch x64
 if($LASTEXITCODE -ne 0){ throw 'Python 运行时裁剪失败' }
-& $PyExe -B -c "import fitz, pdfplumber, docx, openpyxl, markdown, pandas; print('py-deps after prune OK')"
+& $PyExe -B -c "import pymupdf, pdfplumber, docx, openpyxl, markdown, pandas; print('py-deps after prune OK')"
 if($LASTEXITCODE -ne 0){ throw 'Python 裁剪后依赖 import 失败' }
-& $PyExe -B -c "import fitz,io,pdfplumber;d=fitz.open();p=d.new_page();p.insert_text((72,72),'iGemini runtime probe');b=d.tobytes();d.close();q=pdfplumber.open(io.BytesIO(b));assert len(q.pages)==1 and 'iGemini' in (q.pages[0].extract_text() or '');q.close();print('python-runtime-probe=ok')"
+& $PyExe -B (Join-Path $PdfDir 'verify.py')
 if($LASTEXITCODE -ne 0){ throw 'Python 裁剪后 PDF 读写能力测试失败' }
 
 # ---------------------------------------------------------------------------
@@ -254,6 +255,7 @@ Native { & (Join-Path $Stage 'runtime\node\npx.cmd') --version } '裁剪后 npx 
 # ---------------------------------------------------------------------------
 Say "[6/7] capability tools + .cmd wrappers"
 Copy-Item (Join-Path $ToolsSrc '*.py') (Join-Path $Stage 'tools') -Force
+Copy-Item (Join-Path $PdfDir 'parsedoc.py') (Join-Path $Stage 'tools') -Force
 $shEnc = New-Object System.Text.UTF8Encoding($false)   # 无 BOM
 foreach($py in Get-ChildItem (Join-Path $Stage 'tools') -Filter *.py){
   $name = $py.BaseName
