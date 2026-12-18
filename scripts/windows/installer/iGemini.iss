@@ -68,8 +68,8 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; \
   Check: NeedsAddPath('{app}\claude\bin')
 
 [Icons]
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\shell\iGemini.exe"; IconFilename: "{app}\shell\igemini.ico"
-Name: "{group}\{#AppName}";       Filename: "{app}\shell\iGemini.exe"; IconFilename: "{app}\shell\igemini.ico"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\shell\iGemini.exe"; IconFilename: "{app}\shell\igemini.ico"; AppUserModelID: "iGemini.Desktop"
+Name: "{group}\{#AppName}";       Filename: "{app}\shell\iGemini.exe"; IconFilename: "{app}\shell\igemini.ico"; AppUserModelID: "iGemini.Desktop"
 ; 登录自启：启动文件夹快捷方式 → wscript 跑 launcher.vbs（VBS 以隐藏窗口起 powershell→run-server）。
 ; 为什么不直接 powershell -WindowStyle Hidden：它藏不住 powershell 自己的主控制台窗（先建窗再隐藏的老毛病），
 ; 用户会看到一个常驻命令窗；wscript + VBS 的 Run(cmd,0,False) 从一开始就真隐藏、连子进程一起隐。卸载随 [Icons] 清除。

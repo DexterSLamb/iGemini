@@ -411,6 +411,71 @@ namespace iGemini
         }
     }
 
+    static class TaskbarIcon
+    {
+        const uint RelaunchCommand = 2, RelaunchIcon = 3, RelaunchName = 4, AppId = 5;
+        static readonly Guid AppModel = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        struct PropertyKey
+        {
+            public Guid Format;
+            public uint Id;
+        }
+
+        [StructLayout(LayoutKind.Explicit, Size = 24)]
+        struct PropVariant
+        {
+            [FieldOffset(0)] public ushort Type;
+            [FieldOffset(8)] public IntPtr Text;
+        }
+
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IPropertyStore
+        {
+            void GetCount(out uint count);
+            void GetAt(uint index, out PropertyKey key);
+            void GetValue(ref PropertyKey key, out PropVariant value);
+            void SetValue(ref PropertyKey key, ref PropVariant value);
+            void Commit();
+        }
+
+        [DllImport("shell32.dll", ExactSpelling = true, PreserveSig = false)]
+        static extern void SHGetPropertyStoreForWindow(IntPtr window, ref Guid iid, out IPropertyStore store);
+
+        static void Set(IPropertyStore store, uint id, string text)
+        {
+            PropertyKey key = new PropertyKey { Format = AppModel, Id = id };
+            PropVariant value = new PropVariant();
+            if (text != null)
+            {
+                value.Type = (ushort)VarEnum.VT_LPWSTR;
+                value.Text = Marshal.StringToCoTaskMemUni(text);
+            }
+            try { store.SetValue(ref key, ref value); }
+            finally { Marshal.FreeCoTaskMem(value.Text); }
+        }
+
+        public static void Apply(IntPtr window, bool clear)
+        {
+            string icon = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "igemini-taskbar.ico");
+            if (!clear && !File.Exists(icon)) return;
+            IPropertyStore store = null;
+            try
+            {
+                Guid iid = typeof(IPropertyStore).GUID;
+                SHGetPropertyStoreForWindow(window, ref iid, out store);
+                if (clear) Set(store, AppId, null);
+                Set(store, RelaunchCommand, clear ? null : "\"" + Application.ExecutablePath + "\"");
+                Set(store, RelaunchName, clear ? null : "iGemini");
+                Set(store, RelaunchIcon, clear ? null : icon + ",0");
+                if (!clear) Set(store, AppId, "iGemini.Desktop");
+            }
+            catch (COMException error) { Debug.WriteLine(error.Message); }
+            finally { if (store != null) Marshal.ReleaseComObject(store); }
+        }
+    }
+
     public class MainForm : Form
     {
         const string Url = "http://localhost:8888";
@@ -426,6 +491,7 @@ namespace iGemini
         const int SC_ABOUT = 0x9010;
         const int SC_KEYS  = 0x9020;
         const int WM_SYSCOMMAND = 0x112;
+        const int WM_DESTROY = 0x0002;
         const int MF_STRING = 0x0, MF_SEPARATOR = 0x800;
         [DllImport("user32.dll")] static extern IntPtr GetSystemMenu(IntPtr hWnd, bool bRevert);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool AppendMenu(IntPtr hMenu, int uFlags, int uIDNewItem, string lpNewItem);
@@ -446,6 +512,7 @@ namespace iGemini
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            TaskbarIcon.Apply(Handle, false);
             IntPtr h = GetSystemMenu(this.Handle, false);
             AppendMenu(h, MF_SEPARATOR, 0, null);
             AppendMenu(h, MF_STRING, SC_KEYS, "配置密钥…");
@@ -454,6 +521,7 @@ namespace iGemini
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == WM_DESTROY) TaskbarIcon.Apply(m.HWnd, true);
             if (m.Msg == WM_SYSCOMMAND)
             {
                 int c = m.WParam.ToInt32() & 0xFFF0;

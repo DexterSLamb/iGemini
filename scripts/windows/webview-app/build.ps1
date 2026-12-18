@@ -48,36 +48,63 @@ for ($row = 0; $row -lt $srcBmp.Height; $row++) {
   }
 }
 if ($right -lt 0) { throw 'Empty iGemini icon' }
-$side = [Math]::Max($right - $left + 1, $bottom - $top + 1) / 0.98
-$source = [Drawing.RectangleF]::new(($left + $right + 1 - $side)/2, ($top + $bottom + 1 - $side)/2, $side, $side)
-function ResizePng([int]$s) {
+$centerX = ($left + $right + 1) / 2
+$centerY = ($top + $bottom + 1) / 2
+$diameter = [Math]::Max($right - $left + 1, $bottom - $top + 1)
+function IconBounds([double]$side) {
+  return [Drawing.RectangleF]::new($centerX - $side/2, $centerY - $side/2, $side, $side)
+}
+function ResizePng([int]$s, [Drawing.Bitmap]$image, [Drawing.RectangleF]$bounds) {
   $b = New-Object System.Drawing.Bitmap($s, $s, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
   $g = [System.Drawing.Graphics]::FromImage($b)
   $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
   $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
   $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
   $g.Clear([System.Drawing.Color]::Transparent)
-  $g.DrawImage($srcBmp, [Drawing.RectangleF]::new(0, 0, $s, $s), $source, [Drawing.GraphicsUnit]::Pixel)
+  $g.DrawImage($image, [Drawing.RectangleF]::new(0, 0, $s, $s), $bounds, [Drawing.GraphicsUnit]::Pixel)
   $g.Dispose()
   $ms = New-Object System.IO.MemoryStream; $b.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose(); return $ms.ToArray()
 }
 $sizes = 16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 256
 # ⚠️ 必须用 List[byte[]]，不能 $sizes | ForEach-Object { ResizePng $_ } —— 管道会把每个 byte[] 摊平成单字节流，
 # 于是 $frames[$i] 变成单个字节、.Length=1，ICONDIR 目录写成 size=1/偏移逐字节 → .ico 损坏（只 16x16 凑巧能渲染）。
-$frames = New-Object 'System.Collections.Generic.List[byte[]]'
-foreach ($s in $sizes) { $frames.Add((ResizePng $s)) }
-$srcBmp.Dispose()
-$out = New-Object System.IO.MemoryStream; $bw = New-Object System.IO.BinaryWriter($out)
-$bw.Write([UInt16]0); $bw.Write([UInt16]1); $bw.Write([UInt16]$sizes.Count)
-$off = 6 + 16 * $sizes.Count
-for ($i = 0; $i -lt $sizes.Count; $i++) {
-  $s = $sizes[$i]; $d = $frames[$i]
-  $bw.Write([Byte]$(if ($s -ge 256) { 0 } else { $s })); $bw.Write([Byte]$(if ($s -ge 256) { 0 } else { $s }))
-  $bw.Write([Byte]0); $bw.Write([Byte]0); $bw.Write([UInt16]1); $bw.Write([UInt16]32)
-  $bw.Write([UInt32]$d.Length); $bw.Write([UInt32]$off); $off += $d.Length
+function Write-Icon([string]$name, [Drawing.Bitmap]$image, [Drawing.RectangleF]$bounds) {
+  $frames = New-Object 'System.Collections.Generic.List[byte[]]'
+  foreach ($size in $sizes) { $frames.Add((ResizePng $size $image $bounds)) }
+  $out = New-Object System.IO.MemoryStream
+  $bw = New-Object System.IO.BinaryWriter($out)
+  try {
+    $bw.Write([UInt16]0); $bw.Write([UInt16]1); $bw.Write([UInt16]$sizes.Count)
+    $off = 6 + 16 * $sizes.Count
+    for ($index = 0; $index -lt $sizes.Count; $index++) {
+      $edge = [Byte]($sizes[$index] % 256)
+      $bw.Write($edge); $bw.Write($edge)
+      $bw.Write([Byte]0); $bw.Write([Byte]0); $bw.Write([UInt16]1); $bw.Write([UInt16]32)
+      $bw.Write([UInt32]$frames[$index].Length); $bw.Write([UInt32]$off)
+      $off += $frames[$index].Length
+    }
+    foreach ($frame in $frames) { $bw.Write($frame) }
+    $bw.Flush()
+    [IO.File]::WriteAllBytes((Join-Path $here $name), $out.ToArray())
+  } finally { $bw.Dispose() }
 }
-foreach ($f in $frames) { $bw.Write($f) }; $bw.Flush()
-[IO.File]::WriteAllBytes((Join-Path $here 'igemini.ico'), $out.ToArray())
+
+Write-Icon 'igemini.ico' $srcBmp (IconBounds ($diameter / 0.98))
+$innerDisc = IconBounds ($diameter * 1212 / 1328)
+$taskbar = [Drawing.Bitmap]::new($srcBmp.Width, $srcBmp.Height, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$mask = [Drawing.Graphics]::FromImage($taskbar)
+$texture = [Drawing.TextureBrush]::new($srcBmp)
+try {
+  $mask.Clear([Drawing.Color]::Transparent)
+  $mask.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+  $mask.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+  $mask.FillEllipse($texture, $innerDisc)
+} finally {
+  $mask.Dispose()
+  $texture.Dispose()
+  $srcBmp.Dispose()
+}
+try { Write-Icon 'igemini-taskbar.ico' $taskbar $innerDisc } finally { $taskbar.Dispose() }
 
 # 3) 编译（csc 自带于 .NET Framework；/codepage:65001 让源码里的中文正确）
 # 必须预拼成【带引号的字符串】传参：/out:(Join-Path ...) 这种「裸词紧跟子表达式」

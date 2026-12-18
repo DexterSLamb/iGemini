@@ -274,7 +274,7 @@ foreach($py in Get-ChildItem (Join-Path $Stage 'tools') -Filter *.py){
 Say "[7/7] iGemini.exe shell + launcher + legal"
 & (Join-Path $RepoRoot 'scripts\windows\webview-app\build.ps1') -Version $Version   # 产出 iGemini.exe + 3 个 DLL + igemini.ico（版本编进壳）
 $wv = Join-Path $RepoRoot 'scripts\windows\webview-app'
-foreach($f in 'iGemini.exe','igemini.ico','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll','WebView2Loader.dll'){
+foreach($f in 'iGemini.exe','igemini.ico','igemini-taskbar.ico','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll','WebView2Loader.dll'){
   Copy-Item (Join-Path $wv $f) (Join-Path $Stage 'shell') -Force }
 # 安装界面品牌图。large.bmp = 欢迎/完成页左侧【全幅渐变侧栏】(WizardImageFile)：紫→青渐变铺满 +
 # orb 居上 + off-white "iGemini" 字样(按 Wizard97/Inno 规范，watermark 应铺满整栏、避免白底飘球)。
