@@ -159,15 +159,15 @@ try {
   Native { git apply --binary --check $Patch } 'git apply --check'   # dry-run：patch 冲突/空/格式错立刻暴露
   Native { git apply --binary $Patch } 'git apply'                   # 94 文件白标；冲突即上游漂移 → 见 vendor/README.md
   # iGemini 隔离补丁（不进共享白标 patch）：覆盖 session/auth/skills/MCP/agent 等直接读盘路径。
-  & $PyExe (Join-Path $RepoRoot 'scripts\common\patch-cloudcli-claude-config.py') $ccBuild
+  & $PyExe -B (Join-Path $RepoRoot 'scripts\common\patch-cloudcli-claude-config.py') $ccBuild
   if($LASTEXITCODE -ne 0){ throw 'CLAUDE_CONFIG_DIR 源码补丁失败' }
-  & $PyExe $ProductIdentityPatch $ccBuild
+  & $PyExe -B $ProductIdentityPatch $ccBuild
   if($LASTEXITCODE -ne 0){ throw 'iGemini 原生产品身份补丁失败' }
-  & $PyExe $ShellIdentityPatch $ccBuild
+  & $PyExe -B $ShellIdentityPatch $ccBuild
   if($LASTEXITCODE -ne 0){ throw 'iGemini Shell 原生产品身份补丁失败' }
-  & $PyExe $SingleProviderPatch $ccBuild
+  & $PyExe -B $SingleProviderPatch $ccBuild
   if($LASTEXITCODE -ne 0){ throw 'iGemini 单助手产品补丁失败' }
-  & $PyExe (Join-Path $SessionPatchDir 'apply-session-patches.py') $ccBuild
+  & $PyExe -B (Join-Path $SessionPatchDir 'apply-session-patches.py') $ccBuild
   if($LASTEXITCODE -ne 0){ throw 'iGemini 会话补丁失败' }
   $env:ELECTRON_SKIP_BINARY_DOWNLOAD = '1'                            # WebView2 壳不用 Electron 二进制
   $env:VITE_IGEMINI_VERSION = $Version                               # 网页关于/更新提示使用 iGemini 产品版本
@@ -352,6 +352,8 @@ scripts/windows/installer/build-installer.ps1 会应用剩余的构建期改动�
 # ---------------------------------------------------------------------------
 # 汇总 + 可选直接打 setup.exe
 # ---------------------------------------------------------------------------
+& $PyExe -IBS (Join-Path $Installer 'python-manifest.py') write $PyDir (Join-Path $Stage 'runtime\python.sha256')
+if($LASTEXITCODE -ne 0){ throw 'Python 运行时清单生成失败' }
 $mb = [math]::Round(((Get-ChildItem $Stage -Recurse -Force | Measure-Object Length -Sum).Sum/1MB),0)
 Say "staging 就绪：$Stage  (落盘 ${mb} MB)"
 $iscc = @((Get-Command iscc -EA SilentlyContinue).Source,

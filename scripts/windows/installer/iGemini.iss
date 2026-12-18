@@ -52,8 +52,11 @@ cn.LicenseLabel=请阅读以下软件许可协议。
 cn.LicenseLabel3=您必须同意本协议条款，才能继续安装。
 
 [Files]
+Source: "python-manifest.py"; Flags: dontcopy
+Source: "{#StageDir}\runtime\python.sha256"; Flags: dontcopy
 ; 主体：装 staging\* 到 {app}，但排除 branding\（那是装界面用的图，不进安装目录）
-Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "branding\*"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "branding\*,\runtime\python.sha256,\run-server.ps1"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "{#StageDir}\run-server.ps1"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: VerifyPythonRuntime
 ; #1：装前停进程脚本，dontcopy，PrepareToInstall 里取出来跑
 Source: "preinstall-stop.ps1"; Flags: dontcopy
 
@@ -75,10 +78,12 @@ Name: "{userstartup}\iGemini-Web"; Filename: "{sys}\wscript.exe"; Parameters: ""
 [Run]
 ; key 在【安装前】的填 key 页已写入 .config，所以这里起服务即带着 key。
 ; 去掉 postinstall → 安装末尾【自动静默】起服务，不在 Finish 页弹「运行 powershell」勾选项
-Filename: "{sys}\wscript.exe"; Parameters: """{app}\launcher.vbs"""; Flags: nowait
-Filename: "{app}\shell\iGemini.exe"; Description: "{cm:LaunchProgram,iGemini}"; Flags: nowait postinstall skipifsilent
+Filename: "{sys}\wscript.exe"; Parameters: """{app}\launcher.vbs"""; Flags: nowait; Check: PythonReady
+Filename: "{app}\shell\iGemini.exe"; Description: "{cm:LaunchProgram,iGemini}"; Flags: nowait postinstall skipifsilent; Check: PythonReady
 
 [Code]
+#include "python-runtime.iss"
+
 var
   KeyPage: TInputQueryWizardPage;
   ConfigNote: TNewStaticText;   // 填 key 页底部的 8pt 灰色 .config 路径注释
@@ -138,6 +143,11 @@ end;
 procedure CurPageChanged(CurPageID: Integer);
 begin
   ApplySpec(CurPageID);
+  if (CurPageID = wpFinished) and not PythonReady then begin
+    WizardForm.FinishedHeadingLabel.Caption := PythonText('iGemini installation incomplete', 'iGemini 安装未完成');
+    WizardForm.FinishedLabel.Caption := PythonText('Python verification failed. Close all iGemini tools and run Setup again.',
+      'Python 校验失败，请关闭所有 iGemini 工具后重新运行安装程序。');
+  end;
 end;
 
 procedure WriteKey(Rel, Val: String);
@@ -183,6 +193,8 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var RC: Integer;
 begin
+  Result := PythonUpgradeError;
+  if Result <> '' then exit;
   try
     ExtractTemporaryFile('preinstall-stop.ps1');
     Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
@@ -196,7 +208,10 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var ClaudeMd: String;
 begin
+  if CurStep = ssInstall then BeginPythonUpgrade;
   if CurStep <> ssPostInstall then exit;
+  CommitPythonUpgrade;
+  if not PythonReady then exit;
   // 部署版 CLAUDE.md 只进 iGemini 隔离目录，不覆盖用户日常 Claude Code 指引。
   ClaudeMd := GetEnv('USERPROFILE') + '\.claude-igemini\CLAUDE.md';
   ForceDirectories(ExtractFileDir(ClaudeMd));
@@ -205,4 +220,9 @@ begin
     RenameFile(ClaudeMd, ClaudeMd + '.bak');
   end;
   FileCopy(ExpandConstant('{app}\deployed-claude-md.md'), ClaudeMd, False);
+end;
+
+procedure DeinitializeSetup;
+begin
+  RollbackPythonUpgrade;
 end;

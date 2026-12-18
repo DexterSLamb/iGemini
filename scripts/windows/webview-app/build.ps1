@@ -35,20 +35,38 @@ if (-not (Test-Path (Join-Path $here 'WebView2Loader.dll'))) {
 # 2) 生成多尺寸 32bpp PNG-in-ICO（手工拼，绕开 .NET Icon.Save 会降成 16 色的坑）
 Add-Type -AssemblyName System.Drawing
 $srcBmp = New-Object System.Drawing.Bitmap($IconPng)
+$left = $srcBmp.Width
+$top = $srcBmp.Height
+$right = $bottom = -1
+for ($row = 0; $row -lt $srcBmp.Height; $row++) {
+  for ($column = 0; $column -lt $srcBmp.Width; $column++) {
+    if ($srcBmp.GetPixel($column, $row).A -eq 0) { continue }
+    if ($column -lt $left) { $left = $column }
+    if ($column -gt $right) { $right = $column }
+    if ($row -lt $top) { $top = $row }
+    if ($row -gt $bottom) { $bottom = $row }
+  }
+}
+if ($right -lt 0) { throw 'Empty iGemini icon' }
+$side = [Math]::Max($right - $left + 1, $bottom - $top + 1) / 0.98
+$source = [Drawing.RectangleF]::new(($left + $right + 1 - $side)/2, ($top + $bottom + 1 - $side)/2, $side, $side)
 function ResizePng([int]$s) {
   $b = New-Object System.Drawing.Bitmap($s, $s, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
   $g = [System.Drawing.Graphics]::FromImage($b)
   $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
   $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+  $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
   $g.Clear([System.Drawing.Color]::Transparent)
-  $g.DrawImage($srcBmp, (New-Object System.Drawing.Rectangle(0, 0, $s, $s))); $g.Dispose()
+  $g.DrawImage($srcBmp, [Drawing.RectangleF]::new(0, 0, $s, $s), $source, [Drawing.GraphicsUnit]::Pixel)
+  $g.Dispose()
   $ms = New-Object System.IO.MemoryStream; $b.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose(); return $ms.ToArray()
 }
-$sizes = 16, 24, 32, 48, 64, 128, 256
+$sizes = 16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 256
 # ⚠️ 必须用 List[byte[]]，不能 $sizes | ForEach-Object { ResizePng $_ } —— 管道会把每个 byte[] 摊平成单字节流，
 # 于是 $frames[$i] 变成单个字节、.Length=1，ICONDIR 目录写成 size=1/偏移逐字节 → .ico 损坏（只 16x16 凑巧能渲染）。
 $frames = New-Object 'System.Collections.Generic.List[byte[]]'
 foreach ($s in $sizes) { $frames.Add((ResizePng $s)) }
+$srcBmp.Dispose()
 $out = New-Object System.IO.MemoryStream; $bw = New-Object System.IO.BinaryWriter($out)
 $bw.Write([UInt16]0); $bw.Write([UInt16]1); $bw.Write([UInt16]$sizes.Count)
 $off = 6 + 16 * $sizes.Count
