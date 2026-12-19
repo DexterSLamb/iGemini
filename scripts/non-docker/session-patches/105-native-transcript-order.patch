@@ -1,0 +1,242 @@
+diff --git a/server/modules/websocket/services/round-transcript.js b/server/modules/websocket/services/round-transcript.js
+index ec1389d..c83caef 100644
+--- a/server/modules/websocket/services/round-transcript.js
++++ b/server/modules/websocket/services/round-transcript.js
+@@ -129,26 +129,54 @@ async function scanTranscript(file,scope,visit) {
+   } finally { await handle.close(); }
+ }
+ 
+-function trackPrompt(promptId) {
++function startsPrompt(record) {
++  return record.promptId && record.type === 'user' && record.message && !record.interruptedMessageId &&
++    !(Array.isArray(record.message.content) && record.message.content.some(block => block?.type === 'tool_result'));
++}
++
++function scanPrompt(file,scope,promptId,early,visit) {
++  if (!promptId) return scanTranscript(file,scope,visit);
+   const branches = new Map();
++  const waiting = new Map();
++  const pendingInterruptions = new Set();
+   let active = false;
+   let seen = false;
+-  return record => {
++  return scanTranscript(file,scope,record => {
++    const receipt = early?.(record);
+     const parentId = record.parentUuid ?? record.logicalParentUuid;
+-    let linked = branches.get(parentId);
+-    if (record.promptId) {
+-      const startsLeg = record.type === 'user' && record.message && !record.interruptedMessageId &&
+-        !(Array.isArray(record.message.content) && record.message.content.some(block => block?.type === 'tool_result'));
+-      if (startsLeg) {
+-        active = linked = record.promptId === promptId;
++    if (startsPrompt(record)) {
++      pendingInterruptions.clear();
++    } else if (parentId && !branches.has(parentId)) {
++      if (record.interruptedMessageId) pendingInterruptions.add(record);
++      const children = waiting.get(parentId) ?? [];
++      children.push(record.type === 'attachment' ? {type:record.type,uuid:record.uuid,parentUuid:parentId,promptId:record.promptId} : record);
++      waiting.set(parentId,children);
++      return;
++    }
++    const ready = [record];
++    while (ready.length) {
++      const item = ready.pop();
++      const parent = item.parentUuid ?? item.logicalParentUuid;
++      let linked = branches.get(parent);
++      if (startsPrompt(item)) {
++        active = linked = item.promptId === promptId;
+         if (active) seen = true;
+-        if (active && parentId && !branches.has(parentId)) branches.set(parentId,false);
+-      } else linked = record.promptId === promptId && linked !== false;
++        if (active && parent && !branches.has(parent)) branches.set(parent,false);
++      } else if (item.promptId) {
++        linked = item.promptId === promptId && linked !== false;
++      }
++      if (!seen && linked === undefined) linked = false;
++      if (item.uuid) branches.set(item.uuid,linked);
++      if (visit(item,{matches:linked ?? active,linked},item === record && receipt)) return true;
++      const children = waiting.get(item.uuid);
++      if (!children) continue;
++      waiting.delete(item.uuid);
++      for (let index = children.length - 1; index >= 0; index--) {
++        const child = children[index];
++        if (!child.interruptedMessageId || pendingInterruptions.delete(child)) ready.push(child);
++      }
+     }
+-    if (!seen && linked === undefined) linked = false;
+-    if (record.uuid) branches.set(record.uuid,linked);
+-    return {matches:linked ?? active,linked};
+-  };
++  });
+ }
+ 
+ function isNativeInterruption(record,linked,messages) {
+@@ -188,12 +216,11 @@ export async function hasNativeInterruption(scope,promptId,idleAfterEscape=false
+   if (typeof promptId !== 'string' || !promptId) return false;
+   const file = transcriptFile(scope);
+   if (!file) return false;
+-  const locate = trackPrompt(promptId);
+   const messages = new Map();
+   const early = idleAfterEscape ? earlyInterruptReceipt(promptId) : null;
+   let found = false;
+-  await scanTranscript(file,scope,record => {
+-    found = isNativeInterruption(record,locate(record).linked,messages) || !!early?.(record);
++  await scanPrompt(file,scope,promptId,early,(record,leg,receipt) => {
++    found = isNativeInterruption(record,leg.linked,messages) || !!receipt;
+     return found;
+   });
+   return found;
+@@ -211,15 +238,13 @@ export async function syncTranscript(scope, {expectAssistant=false,expectUser=fa
+       .run(scope.id,scope.nativeId);
+     return { hasConversation:false, text:'' };
+   }
+-  const locate = afterPromptId ? trackPrompt(afterPromptId) : null;
+   const messages = stopAtInterruption && typeof afterPromptId === 'string' && afterPromptId ? new Map() : null;
+   const early = messages && idleAfterEscape ? earlyInterruptReceipt(afterPromptId) : null;
+   let interrupted = false;
+   let user = false, assistant = false, finalMessage;
+   const parts = [];
+-  const offset = await scanTranscript(file,scope,record => {
+-    const leg = locate?.(record);
+-    interrupted = !!messages && (isNativeInterruption(record,leg.linked,messages) || !!early?.(record));
++  const offset = await scanPrompt(file,scope,afterPromptId,early,(record,leg,receipt) => {
++    interrupted = !!messages && (isNativeInterruption(record,leg.linked,messages) || !!receipt);
+     const matches = !leg || leg.matches || interrupted;
+     if (!record.message || (record.type !== 'user' && record.type !== 'assistant')) return;
+     if (user && !matches) return;
+@@ -227,7 +252,7 @@ export async function syncTranscript(scope, {expectAssistant=false,expectUser=fa
+     if (text) parts.push(record.type+'> '+text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g,''));
+     if (!matches) return;
+     if (record.type === 'user') {
+-      if (!afterPromptId || record.promptId === afterPromptId || interrupted) user = true;
++      if (!afterPromptId || (startsPrompt(record) && record.promptId === afterPromptId) || interrupted) user = true;
+       finalMessage = undefined;
+     } else {
+       assistant = true;
+diff --git a/server/modules/websocket/tests/round-transcript-boundary.test.js b/server/modules/websocket/tests/round-transcript-boundary.test.js
+index 8b2f2cc..6e44e97 100644
+--- a/server/modules/websocket/tests/round-transcript-boundary.test.js
++++ b/server/modules/websocket/tests/round-transcript-boundary.test.js
+@@ -48,6 +48,102 @@ const marker = (parentUuid,interruptedMessageId,promptId) =>
+   ({...user('marker',promptId,parentUuid,'[Request interrupted by user]'),interruptedMessageId});
+ const completed = {afterPromptId:'B',expectAssistant:true,lastAssistant:'final'};
+ 
++function menuTurn() {
++  return [
++    user('question','B','earlier'),
++    {type:'attachment',uuid:'bridge',parentUuid:'question'},
++    {type:'assistant',uuid:'ask',logicalParentUuid:'bridge',
++      message:{id:'menu',content:[{type:'tool_use',name:'AskUserQuestion',input:{}}],stop_reason:'tool_use'}},
++    user('result','B','ask',[{type:'tool_result',content:'choice'}]),
++    {type:'attachment',uuid:'tail',parentUuid:'result'},
++    answer('answer','tail','final')
++  ];
++}
++
++test('native prompt ownership follows the parent chain even when the CLI flushes children first',async () => {
++  for (const order of [[0,1,2,3,4,5],[2,0,1,3,4,5],[5,4,3,2,1,0],[0,2,5,3,1,4]]) {
++    const {scope,append,file} = fixture();
++    const turn = menuTurn();
++    append(...order.map(index=>turn[index]));
++    const before = fs.readFileSync(file);
++    const expected = {hasConversation:true,offset:before.length,
++      text:'user> prompt\nassistant> AskUserQuestion {}\nuser> choice\nassistant> final'};
++    assert.deepEqual(await syncTranscript(scope,completed),expected);
++    assert.deepEqual(fs.readFileSync(file),before);
++  }
++});
++
++test('late parents cannot borrow a sibling, foreign prompt, sidechain, cycle or unfinished record',async () => {
++  const {scope,append,file,line} = fixture();
++  const [question,bridge,ask,result,tail,final] = menuTurn();
++  const writes = persistence.writes;
++  append(question,ask,result,tail,final,{...bridge,isSidechain:true},{...bridge,sessionId:randomUUID()},
++    answer('cycle','self','final'),{type:'attachment',uuid:'self',parentUuid:'cycle'},
++    answer('sibling','earlier','final'),answer('wrong','other','final'),user('other','C','question'));
++  fs.appendFileSync(file,line(bridge));
++  await assert.rejects(syncTranscript(scope,completed),/final native message/);
++  assert.equal(persistence.writes,writes);
++  fs.appendFileSync(file,'\n');
++  await assert.rejects(syncTranscript(scope,{...completed,lastAssistant:'different'}),/final native message/);
++  assert.equal((await syncTranscript(scope,completed)).text.split('\n').length,4);
++});
++
++test('an out-of-order tool cannot attach a foreign answer through a matching tool result',async () => {
++  const {scope,append} = fixture();
++  const [question,bridge,ask,result,tail,final] = menuTurn();
++  append(ask,question,result,tail,final,{...bridge,parentUuid:'other'},user('other','C','question'));
++  await assert.rejects(syncTranscript(scope,completed),/final native message/);
++});
++
++test('out-of-order partial tool output keeps the physical escape boundary before a second prompt',async () => {
++  const {scope,append,file} = fixture();
++  const [question,bridge,ask] = menuTurn();
++  append(ask,question,bridge,marker('ask','menu','B'));
++  const boundary = fs.statSync(file).size;
++  append(user('next','C','marker'),answer('later','next','after'));
++  assert.equal(await hasNativeInterruption(scope,'B'),true);
++  const result = await syncTranscript(scope,{afterPromptId:'B',expectUser:true,stopAtInterruption:true});
++  assert.equal(result.offset,boundary);
++  assert.match(result.text,/AskUserQuestion/);
++  assert.doesNotMatch(result.text,/after/);
++  assert.equal((await syncTranscript({...scope,offset:boundary},{...completed,afterPromptId:'C',lastAssistant:'after'})).hasConversation,true);
++});
++
++test('deep reverse ancestry resolves without recursion and does not persist across snapshots',async () => {
++  const {scope,append} = fixture();
++  const depth = 12000;
++  append(answer('answer',String(depth),'final'));
++  append(...Array.from({length:depth},(_,index)=>({type:'attachment',uuid:String(depth-index),parentUuid:String(depth-index-1)})));
++  await assert.rejects(syncTranscript(scope,completed),/final native message/);
++  append(user('0','B',null));
++  assert.equal((await syncTranscript(scope,completed)).text,'user> prompt\nassistant> final');
++});
++
++test('a delayed interruption parent must be verified and cannot consume a later prompt',async () => {
++  for (const mode of ['current','foreign','crossed']) {
++    const {scope,append,file} = fixture();
++    append(user('question','B',null),marker('partial','tool','B'));
++    assert.equal(await hasNativeInterruption(scope,'B'),false);
++    if (mode==='crossed') append(user('next','C','question'));
++    append({...answer('partial',mode==='foreign'?'other':'question','part',null),
++      message:{id:'tool',content:'part'}});
++    const end = fs.statSync(file).size;
++    append(user('later','C','partial'),answer('other-answer','later','final'));
++    assert.equal(await hasNativeInterruption(scope,'B'),mode==='current');
++    if (mode==='current') {
++      const result = await syncTranscript(scope,{afterPromptId:'B',stopAtInterruption:true,expectUser:true});
++      assert.equal(result.offset,end);
++      assert.equal(result.text,'user> prompt\nassistant> part\nuser> [Request interrupted by user]');
++    }
++  }
++});
++
++test('a prompt id on an orphan tool result cannot stand in for the question',async () => {
++  const {scope,append} = fixture();
++  append(user('tool','B',null,[{type:'tool_result',content:'choice'}]),answer('done','tool','final'));
++  await assert.rejects(syncTranscript(scope,completed),/final native message/);
++});
++
+ function earlyFixture() {
+   const testCase = fixture();
+   const promptId = randomUUID(), rootId = randomUUID(), leaf = randomUUID();
+diff --git a/tests/session-round-ui/live.mjs b/tests/session-round-ui/live.mjs
+index 8381c14..9abc7b5 100644
+--- a/tests/session-round-ui/live.mjs
++++ b/tests/session-round-ui/live.mjs
+@@ -156,13 +156,13 @@ async function sourceManifest() {
+   return manifest;
+ }
+ function activePid(id, roundId) {
+-  const db = new DatabaseSync(env.DATABASE_PATH,{readOnly:true});
++  const db = new DatabaseSync(env.DATABASE_PATH,{readOnly:true,timeout:3000});
+   try {
+     return db.prepare('SELECT pid FROM ig_session_rounds WHERE session=? AND token=? AND outcome IS NULL').get(id,roundId)?.pid;
+   } finally { db.close(); }
+ }
+ async function transcriptHash(id) {
+-  const db = new DatabaseSync(env.DATABASE_PATH,{readOnly:true});
++  const db = new DatabaseSync(env.DATABASE_PATH,{readOnly:true,timeout:3000});
+   let filename;
+   try { filename=db.prepare('SELECT jsonl_path FROM sessions WHERE session_id=?').get(id)?.jsonl_path; }
+   finally { db.close(); }

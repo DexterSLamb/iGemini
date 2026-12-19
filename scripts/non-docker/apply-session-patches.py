@@ -25,6 +25,9 @@ PATCHES = (
     "97-restart-recovery.patch",
     "98-claude-input-pipe.patch",
     "99-shell-hook-pipe.patch",
+    "100-chat-queue.patch",
+    "105-native-transcript-order.patch",
+    "110-terminal-viewport-lifecycle.patch",
 )
 
 

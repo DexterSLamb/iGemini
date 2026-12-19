@@ -1,0 +1,130 @@
+diff --git a/src/components/shell/hooks/useShellTerminal.ts b/src/components/shell/hooks/useShellTerminal.ts
+index de5a607..a5c0504 100644
+--- a/src/components/shell/hooks/useShellTerminal.ts
++++ b/src/components/shell/hooks/useShellTerminal.ts
+@@ -58,6 +58,22 @@ const ClipboardAddonCtor = ClipboardAddon as unknown as new (
+   provider?: IClipboardProvider,
+ ) => ClipboardAddon;
+ 
++type Xterm55Viewport = {
++  syncScrollArea: (immediate?: boolean) => void;
++  _innerRefresh: () => void;
++};
++
++function disposeShellTerminal(terminal: Terminal) {
++  const { _core } = terminal as unknown as { _core?: { viewport?: Xterm55Viewport } };
++  const viewport = _core?.viewport;
++  terminal.dispose();
++  if (viewport) {
++    const ignoreLateRefresh = () => undefined;
++    viewport.syncScrollArea = ignoreLateRefresh;
++    viewport._innerRefresh = ignoreLateRefresh;
++  }
++}
++
+ type UseShellTerminalOptions = {
+   terminalContainerRef: RefObject<HTMLDivElement>;
+   terminalRef: MutableRefObject<Terminal | null>;
+@@ -113,7 +129,7 @@ export function useShellTerminal({
+     }
+ 
+     if (terminalRef.current) {
+-      terminalRef.current.dispose();
++      disposeShellTerminal(terminalRef.current);
+       terminalRef.current = null;
+     }
+ 
+@@ -239,18 +255,16 @@ export function useShellTerminal({
+       return true;
+     });
+ 
+-    window.setTimeout(() => {
+-      const currentFitAddon = fitAddonRef.current;
+-      const currentTerminal = terminalRef.current;
+-      if (!currentFitAddon || !currentTerminal) {
++    const initialFitTimer = window.setTimeout(() => {
++      if (terminalRef.current !== nextTerminal || fitAddonRef.current !== nextFitAddon) {
+         return;
+       }
+ 
+-      currentFitAddon.fit();
++      nextFitAddon.fit();
+       sendSocketMessage(wsRef.current, {
+         type: 'resize',
+-        cols: currentTerminal.cols,
+-        rows: currentTerminal.rows,
++        cols: nextTerminal.cols,
++        rows: nextTerminal.rows,
+       });
+     }, TERMINAL_INIT_DELAY_MS);
+ 
+@@ -282,6 +296,7 @@ export function useShellTerminal({
+     resizeObserver.observe(terminalContainer);
+ 
+     return () => {
++      window.clearTimeout(initialFitTimer);
+       terminalContainer.removeEventListener('copy', handleTerminalCopy);
+       resizeObserver.disconnect();
+       if (resizeTimeoutRef.current !== null) {
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index f7b5f8f..6531196 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -297,6 +297,57 @@ test('real composer preserves a racing draft, stops remotely and unlocks only af
+   await until(async () => await composer.inputValue() === '');
+ });
+ 
++for (const phase of ['open', 'reset']) test('disposed original terminal ignores late xterm viewport work after ' + phase, async t => {
++  const app = await openApp(t);
++  const { page, requests, publish, sessionId } = app;
++  const waiting = { phase: 'waiting', roundId: 'original-pty', side: 'shell', ownerConnected: true, isOwner: true,
++    question: { id: 'question', mode: 'terminal', toolName: 'Claude' } };
++  publish(waiting);
++  await page.evaluate(phase => {
++    const method = phase === 'open' ? 'setTimeout' : 'requestAnimationFrame';
++    const schedule = window[method];
++    const held = [];
++    window[method] = function(callback, ...args) {
++      if (typeof callback === 'function' && callback.toString().includes('.syncScrollArea(')) {
++        held.push(callback);
++        return 0;
++      }
++      return schedule.call(window, callback, ...args);
++    };
++    window.viewportPending = () => held.length > 0;
++    window.releaseViewport = () => {
++      window[method] = schedule;
++      for (const callback of held) callback();
++      return held.length;
++    };
++  }, phase);
++  const original = page.getByRole('button', { name: 'Open original terminal' });
++  const terminal = page.locator('[aria-label="Original terminal"] .xterm-helper-textarea');
++  await original.click();
++  await terminal.waitFor({ state: 'attached' });
++  const first = await until(() => requests.find(entry => entry.frame.type === 'init' && entry.frame.attach));
++  app.send(first.peer, { type: 'round_terminal_mode', sessionId, mode: 'claude' });
++  app.send(first.peer, { type: 'round_attached', sessionId, roundId: waiting.roundId });
++  app.send(first.peer, { type: 'output', data: '\x1bcOriginal menu' });
++  app.send(first.peer, { type: 'round_terminal_ready', sessionId, roundId: waiting.roundId, truncated: false });
++  await page.getByText('Connected to original terminal', { exact: true }).waitFor();
++  await page.waitForFunction(() => window.viewportPending());
++  publish({ ...waiting, isOwner: false });
++  await terminal.waitFor({ state: 'detached' });
++  assert.ok(await page.evaluate(() => window.releaseViewport()) > 0);
++  publish(waiting);
++  await terminal.waitFor({ state: 'attached' });
++  const next = await until(() => requests.find(entry => entry.frame.type === 'init' && entry.frame.attach && entry.peer !== first.peer));
++  app.send(next.peer, { type: 'round_terminal_mode', sessionId, mode: 'claude' });
++  app.send(next.peer, { type: 'round_attached', sessionId, roundId: waiting.roundId });
++  app.send(next.peer, { type: 'output', data: 'Restored menu' });
++  app.send(next.peer, { type: 'round_terminal_ready', sessionId, roundId: waiting.roundId, truncated: false });
++  await page.getByText('Connected to original terminal', { exact: true }).waitFor();
++  await terminal.press('ArrowDown');
++  await until(() => requests.some(entry => entry.peer === next.peer && entry.frame.type === 'input'));
++  assert.equal(requests.filter(entry => entry.frame.type === 'input').length, 1);
++});
++
+ test('operator reconnect, explicit handoff, and raw menu keys use the original terminal only', async t => {
+   const app = await openApp(t);
+   const { page, requests, publish, sessionId } = app;

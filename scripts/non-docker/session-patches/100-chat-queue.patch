@@ -1,0 +1,1141 @@
+diff --git a/server/modules/websocket/services/chat-websocket.service.ts b/server/modules/websocket/services/chat-websocket.service.ts
+index 0e44c20..2d28de4 100644
+--- a/server/modules/websocket/services/chat-websocket.service.ts
++++ b/server/modules/websocket/services/chat-websocket.service.ts
+@@ -304,6 +304,7 @@ export function handleChatConnection(
+         return;
+       }
+       switch (messageType) {
++        case 'chat.queue':
+         case 'chat.send':
+           await handleChatSend(ws, userId, data, dependencies);
+           return;
+diff --git a/server/modules/websocket/services/round-chat.js b/server/modules/websocket/services/round-chat.js
+index e0e8852..9305b8b 100644
+--- a/server/modules/websocket/services/round-chat.js
++++ b/server/modules/websocket/services/round-chat.js
+@@ -1,29 +1,36 @@
+ import { randomUUID } from 'node:crypto';
+ import { chatRunRegistry } from './chat-run-registry.service.js';
+ import { ack, clientFor } from './round-protocol.js';
+-import { answered, ask, receipt, rejectRequest, startRound, finishRound, workerStarted } from './session-rounds.js';
++import { answered, ask, enqueueChat, receipt, rejectRequest, startRound, finishRound, workerStarted } from './session-rounds.js';
+ import { runnable, bindNative, syncTranscript } from './round-transcript.js';
+ 
+-export async function runChat(ws, principal, data, spawnQuery, images) {
++export async function runChat(ws, principal, data, spawnQuery, images, queuedFrom) {
+   const id = data.sessionId;
+   let run, scope, stream, client, request;
+   let canRemember = false;
+   let outcome = 'error';
+   const closed = [];
+   try {
+-    client = clientFor(ws,id,data.clientId);
++    client = queuedFrom ? data.clientId : clientFor(ws,id,data.clientId);
+     request = data.requestId || randomUUID();
+-    const prior = receipt(id,principal,client,request);
++    const prior = receipt(id,principal,client,request,queuedFrom);
+     if (prior) { ack(ws,data,prior.token,prior.error); return; }
+-    canRemember = true;
++    canRemember = !queuedFrom;
++    if (!queuedFrom && data.type === 'chat.queue') {
++      enqueueChat(data, principal, client, images);
++      ack(ws, data, data.roundId);
++      return;
++    }
+     scope = runnable(id);
+-    run = startRound(id,principal,client,'chat',request,scope);
++    run = startRound(id,principal,client,'chat',request,scope,undefined,queuedFrom);
+     bindNative(scope);
+     stream = chatRunRegistry.startRun({ appSessionId:id, provider:'claude',
+       providerSessionId:scope.nativeId, connection:ws, userId:principal });
+     if (!stream) throw Error('RUN_IN_PROGRESS');
+     stream.roundId = run.token;
+-    ack(ws,data,run.token);
++    if (queuedFrom) stream.writer.send({kind:'text', role:'user', id:request, provider:'claude',
++      content:data.content, images, timestamp:new Date().toISOString()});
++    else ack(ws,data,run.token);
+     let failed = false;
+     const writer = Object.create(stream.writer);
+     writer.send = msg => {
+@@ -57,8 +64,12 @@ export async function runChat(ws, principal, data, spawnQuery, images) {
+   } finally {
+     if (run) {
+       await Promise.all(closed);
+-      const status = await finishRound(run,outcome,() => syncTranscript(scope));
+-      if (stream) chatRunRegistry.completeRunIfCurrent(stream,{exitCode:status === 'error' ? 1 : 0, aborted:run.stopped});
++      await finishRound(run,outcome,() => syncTranscript(scope),status => {
++        if (stream) chatRunRegistry.completeRunIfCurrent(stream,{exitCode:status === 'error' ? 1 : 0, aborted:run.stopped});
++        const next = run.next;
++        if (status === 'completed' && next && run.owner === next.data.clientId)
++          void runChat(stream.writer.ws, principal, next.data, spawnQuery, next.images, run.token);
++      });
+     }
+   }
+ }
+diff --git a/server/modules/websocket/services/session-rounds.js b/server/modules/websocket/services/session-rounds.js
+index 22f9b90..bf7919e 100644
+--- a/server/modules/websocket/services/session-rounds.js
++++ b/server/modules/websocket/services/session-rounds.js
+@@ -48,6 +48,11 @@ function journal() {
+       CREATE TABLE IF NOT EXISTS ig_round_rejections(
+         session TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+         actor TEXT NOT NULL, request TEXT NOT NULL, error TEXT NOT NULL, PRIMARY KEY(session,actor,request)
++      );
++      CREATE TABLE IF NOT EXISTS ig_chat_queue(
++        session TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
++        principal TEXT NOT NULL, actor TEXT NOT NULL, request TEXT NOT NULL,
++        parent TEXT NOT NULL, content TEXT NOT NULL, images TEXT NOT NULL
+       )`);
+   }
+   return database;
+@@ -112,12 +117,18 @@ function sendState(target) {
+   const { id, principal, client, send } = target;
+   const run = live.get(id);
+   const lost = !run && orphan(id);
+-  const prior = journal().prepare('SELECT revision,outcome,side FROM ig_session_rounds WHERE session=? AND outcome IS NOT NULL ORDER BY revision DESC LIMIT 1').get(id);
++  const prior = journal().prepare('SELECT revision,outcome,side,actor,request FROM ig_session_rounds WHERE session=? AND outcome IS NOT NULL ORDER BY revision DESC LIMIT 1').get(id);
+   const visible = run && run.principal === principal;
++  const owner = visible && run.owner === client;
++  const queued = (!run || (owner && run.side === 'chat')) && queuedMessage(id, principal);
+   const offer = !run && !lost && availableOffer(id,principal,client);
+   send({ ...(offer ? {terminalOffer:{id:offer.token,isOwner:offer.claimed && offer.owner === client}} : {}), kind: 'round_state', clientId: client, sessionId: id,
+     roundId: run?.token ?? lost?.token ?? null, phase: run?.phase ?? (recovering.has(id) ? 'syncing' : lost ? 'stopping' : 'idle'),
+-    side: run?.side ?? null, isOwner: Boolean(visible && run.owner === client),
++    side: run?.side ?? null, isOwner: Boolean(owner),
++    ...(owner && run.side === 'chat' ? { activeRequest: run.request } : {}),
++    ...(prior?.actor === hash(JSON.stringify([principal,client])) ? { committedRequest: prior.request } : {}),
++    ...(queued ? { queued: { requestId:queued.request, content:queued.content, images:JSON.parse(queued.images),
++      automatic: Boolean(owner && run.next && !run.stopped) } } : {}),
+     nativeEditor: Boolean(visible && !run.stopped && run.owner === client && run.hasNativeEditor?.(client)),
+     ownerConnected: Boolean(run && connected(run)), revision: prior?.revision ?? 0, committedSide:prior?.side ?? null,
+     outcome: prior?.outcome ?? null, question: visible ? (run.questions[0] ?? null) : null });
+@@ -153,9 +164,10 @@ export function observe(id, principal, client, send) {
+   };
+ }
+ 
+-export function receipt(id, principal, client, request) {
++export function receipt(id, principal, client, request, queuedFrom) {
+   const args = [id,hash(JSON.stringify([principal,client])),validateClient(request)];
+   return journal().prepare('SELECT token FROM ig_session_rounds WHERE session=? AND actor=? AND request=?').get(...args)
++    ?? (queuedFrom ? null : journal().prepare('SELECT parent AS token FROM ig_chat_queue WHERE session=? AND actor=? AND request=?').get(...args))
+     ?? journal().prepare('SELECT error FROM ig_round_rejections WHERE session=? AND actor=? AND request=?').get(...args);
+ }
+ 
+@@ -163,7 +175,49 @@ export function rejectRequest(id,principal,client,request,error) {
+   journal().prepare('INSERT OR IGNORE INTO ig_round_rejections(session,actor,request,error) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM sessions WHERE session_id=?)')
+     .run(id,hash(JSON.stringify([principal,client])),request,error,id);
+ }
+-export function startRound(id, principal, client, side, request, scope, hasNativeEditor) {
++function queuedMessage(id, principal) {
++  return journal().prepare('SELECT * FROM ig_chat_queue WHERE session=? AND principal=?').get(id, JSON.stringify(principal));
++}
++
++export function enqueueChat(data, principal, client, images) {
++  const { sessionId:id, roundId, requestId, content } = data;
++  const run = live.get(id);
++  if (data.clientId !== client || !mayOperate(run, principal, client) || run.token !== roundId ||
++      run.side !== 'chat' || run.phase !== 'running')
++    throw Error('STALE_ROUND');
++  if (typeof content !== 'string' || !content.trim() || (data.options?.images?.length ?? 0) !== images.length)
++    throw Error('INVALID_QUEUED_MESSAGE');
++  const db = journal();
++  if (queuedMessage(id, principal)) throw Error('QUEUE_FULL');
++  db.prepare('INSERT INTO ig_chat_queue(session,principal,actor,request,parent,content,images) VALUES (?,?,?,?,?,?,?)')
++    .run(id, JSON.stringify(principal), hash(JSON.stringify([principal,client])), validateClient(requestId),
++      run.token, content, JSON.stringify(images));
++  run.next = { data, images };
++  publish(id);
++}
++
++function changeQueued(data, principal, run) {
++  const queued = queuedMessage(data.sessionId, principal);
++  if (!queued || queued.request !== data.queuedId ||
++      (run && (!mayOperate(run, principal, data.clientId) || run.token !== data.roundId || run.side !== 'chat')))
++    throw Error('STALE_QUEUE');
++  if (data.type === 'round.pauseQueued') {
++    if (run) run.next = null;
++    publish(data.sessionId);
++    return queued.parent;
++  }
++  const db = journal();
++  db.transaction(() => {
++    db.prepare('INSERT OR IGNORE INTO ig_round_rejections(session,actor,request,error) VALUES (?,?,?,?)')
++      .run(data.sessionId, queued.actor, queued.request, 'QUEUE_CANCELLED');
++    db.prepare('DELETE FROM ig_chat_queue WHERE session=? AND request=?').run(data.sessionId, queued.request);
++  })();
++  if (run) run.next = null;
++  publish(data.sessionId);
++  return queued.parent;
++}
++
++export function startRound(id, principal, client, side, request, scope, hasNativeEditor, queuedFrom) {
+   validateClient(client);
+   validateClient(request);
+   if (principal == null) throw Error('Authentication required');
+@@ -171,12 +225,17 @@ export function startRound(id, principal, client, side, request, scope, hasNativ
+   const token = randomUUID();
+   const db = journal();
+   db.transaction(() => {
++    if (queuedFrom) {
++      const claim = db.prepare('DELETE FROM ig_chat_queue WHERE session=? AND actor=? AND request=? AND parent=?')
++        .run(id, hash(JSON.stringify([principal,client])), request, queuedFrom);
++      if (!claim.changes) throw Error('STALE_QUEUE');
++    }
+     const row = db.prepare('INSERT INTO ig_session_rounds(session,token,actor,request,side) VALUES (?,?,?,?,?)')
+       .run(id,token,hash(JSON.stringify([principal,client])),request,side);
+     db.prepare('INSERT INTO ig_round_boundaries(revision,native,offset,resume) VALUES (?,?,?,?)')
+       .run(row.lastInsertRowid,scope.nativeId,scope.offset,Number(scope.resume));
+   })();
+-  const run = { id, token, scope, offset:scope.offset, principal, owner: client, side, hasNativeEditor, phase: 'running', questions: [],
++  const run = { id, token, request, scope, offset:scope.offset, principal, owner: client, side, hasNativeEditor, phase: 'running', questions: [],
+     controller: new AbortController(), stopped: false };
+   live.set(id, run);
+   publish(id);
+@@ -201,6 +260,7 @@ export function mayOperate(run, principal, client) {
+ }
+ export function control(data, principal, answer) {
+   const run = live.get(data.sessionId);
++  if (data.type === 'round.removeQueued' || data.type === 'round.pauseQueued') return changeQueued(data, principal, run);
+   const offer = startupOffers.get(data.roundId);
+   if (!run && data.type === 'round.takeover' && offer && offer.id === data.sessionId &&
+       offer.principal === principal && offer.wasConnected && !connected(offer)) {
+@@ -217,6 +277,7 @@ export function control(data, principal, answer) {
+     run.controller.abort();
+   } else if (data.type === 'round.takeover') {
+     if (run.phase !== 'waiting' || connected(run)) throw Error('TAKEOVER_UNAVAILABLE');
++    run.next = null;
+     run.owner = data.clientId;
+   } else if (data.type === 'round.answer') {
+     const q = run.questions[0];
+@@ -231,25 +292,31 @@ export function control(data, principal, answer) {
+ 
+ // Native Stop ends an interactive turn. SDK exit and worker termination
+ // also enter here. Keep the lease through authoritative transcript publication.
+-export async function finishRound(run, outcome, sync) {
++export async function finishRound(run, outcome, sync, onCommit) {
+   if (live.get(run.id) !== run || run.phase === 'syncing') return;
+   run.phase = 'syncing';
+   run.questions = [];
+   publish(run.id);
++  let status;
+   for (;;) {
+     try {
+       const result = await sync();
+       if (outcome === 'completed' && !result.hasConversation) outcome = 'error';
+-      const status = run.stopped ? 'stopped' : outcome;
++      status = run.stopped ? 'stopped' : outcome;
+       journal().prepare('UPDATE ig_session_rounds SET outcome=?,pid=NULL WHERE session=? AND token=?')
+         .run(status, run.id, run.token);
+       live.delete(run.id);
+       roundEvents.emit('commit', run.id, result, status, run);
+-      publish(run.id);
+-      return status;
++      break;
+     } catch (e) {
+       console.warn('[Rounds] Transcript publication pending:', e.message);
+       await new Promise(resolve => setTimeout(resolve, 1500));
+     }
+   }
++  try {
++    onCommit?.(status);
++  } finally {
++    if (!live.has(run.id)) publish(run.id);
++  }
++  return status;
+ }
+diff --git a/server/modules/websocket/tests/session-rounds.test.js b/server/modules/websocket/tests/session-rounds.test.js
+index e58bf03..d805951 100644
+--- a/server/modules/websocket/tests/session-rounds.test.js
++++ b/server/modules/websocket/tests/session-rounds.test.js
+@@ -68,6 +68,127 @@ after(async () => {
+   fs.rmSync(temp,{recursive:true,force:true});
+ });
+ 
++function queueFixture() {
++  const id = makeSession();
++  const starts = [];
++  const worker = async (content, options, writer) => {
++    const gate = Promise.withResolvers();
++    starts.push({content, options, writer, finish:gate.resolve});
++    const exitCode = await gate.promise;
++    const nativeId = options.roundRuntime.nativeId;
++    const file = path.join(config,'projects',project.replace(/[^a-z0-9-]/gi,'-'),nativeId+'.jsonl');
++    fs.mkdirSync(path.dirname(file),{recursive:true});
++    const row = (role,text) => JSON.stringify({type:role,sessionId:nativeId,message:{role,content:text}});
++    fs.appendFileSync(file,[row('user',content),row('assistant','reply '+content)].join('\n')+'\n');
++    writer.send({kind:'complete',exitCode});
++  };
++  const owner = chat(id,'chat',worker);
++  owner.frame('chat.send',{content:'first'});
++  const queued = {requestId:randomUUID(),roundId:owner.state().roundId,content:'second',options:{model:'snapshot'}};
++  return {id, owner, starts, queued, worker};
++}
++
++test('queue: owner only, one slot, atomic handoff, replay and no idle window for Shell',async () => {
++  const {id, owner, starts, queued, worker} = queueFixture();
++  const peer = chat(id,'shell',worker);
++  const lastAck = client => client.ws.frames.filter(frame => frame.kind==='round_ack').at(-1);
++  peer.frame('chat.queue',{...queued,requestId:randomUUID()});
++  assert.equal(lastAck(peer).accepted,false);
++  owner.frame('chat.queue',{...queued,roundId:randomUUID(),requestId:randomUUID()});
++  assert.equal(lastAck(owner).accepted,false);
++  owner.frame('chat.queue',{...queued,requestId:randomUUID(),options:{images:[{path:'../not-uploaded.png'}]}});
++  assert.equal(lastAck(owner).accepted,false);
++  owner.frame('chat.queue',queued);
++  owner.frame('chat.queue',queued);
++  assert.equal(lastAck(owner).accepted,true);
++  owner.frame('chat.queue',{...queued,content:'not a replacement',requestId:randomUUID()});
++  assert.equal(lastAck(owner).accepted,false);
++  assert.equal(owner.state().queued.content,'second');
++  assert.equal(peer.state().queued,undefined);
++  const before = peer.ws.frames.length;
++  assert.equal(starts.length,1);
++  starts[0].finish(0);
++  await until(()=>starts.length===2,'queue drain');
++  assert.equal(starts[1].content,'second');
++  assert.equal(starts[1].options.model,'snapshot');
++  assert.equal(starts[1].options.resume,true);
++  assert.equal(starts[1].options.sessionId,starts[0].options.roundRuntime.nativeId);
++  assert(!peer.ws.frames.slice(before).some(frame=>frame.phase==='idle'));
++  assert.equal(peer.state().committedSide,'chat');
++  assert.equal(peer.state().phase,'running');
++  assert.equal(owner.state().queued,undefined);
++  assert.equal(owner.ws.frames.filter(frame=>frame.role==='user' && frame.content==='second').length,1);
++  peer.frame('chat.send',{content:'blocked'});
++  assert.equal(lastAck(peer).accepted,false);
++  owner.frame('chat.queue',queued);
++  owner.frame('round.removeQueued',{queuedId:queued.requestId,roundId:queued.roundId});
++  assert.equal(lastAck(owner).accepted,false);
++  starts[1].finish(0);
++  await until(()=>!isSessionRunning(id),'queue finished');
++  owner.frame('chat.queue',queued);
++  assert.equal(starts.length,2);
++  assert.equal(db.prepare('SELECT count(*) AS n FROM ig_session_rounds WHERE session=?').get(id).n,2);
++});
++
++test('queue: cancel and edit fence stale requests, switching away does not abandon the accepted message',async () => {
++  const {id, owner, starts, queued, worker} = queueFixture();
++  owner.frame('chat.queue',queued);
++  const rejected = {...queued,requestId:randomUUID(),content:'full'};
++  owner.frame('chat.queue',rejected);
++  owner.frame('round.removeQueued',{queuedId:queued.requestId,roundId:queued.roundId});
++  assert(!owner.state().queued);
++  owner.frame('chat.queue',queued);
++  owner.frame('chat.queue',rejected);
++  assert(!owner.state().queued);
++  const replacement = {...queued,requestId:randomUUID(),content:'edited'};
++  owner.frame('chat.queue',replacement);
++  owner.frame('round.removeQueued',{queuedId:queued.requestId,roundId:queued.roundId});
++  assert.equal(owner.state().queued.content,'edited');
++  owner.ws.close();
++  starts[0].finish(0);
++  await until(()=>starts.length===2,'detached queue drain');
++  const restored = chat(id,'chat',worker,owner.client);
++  restored.frame('chat.queue',replacement);
++  assert.equal(restored.state().activeRequest,replacement.requestId);
++  starts[1].finish(0);
++  await until(()=>!isSessionRunning(id),'resumed');
++  assert.deepEqual(starts.map(entry=>entry.content),['first','edited']);
++});
++
++for (const outcome of ['stopped','error','takeover','editing']) {
++  test('queue: '+outcome+' saves a manual draft without later automatic replay',async () => {
++    const {id, owner, starts, queued, worker} = queueFixture();
++    owner.frame('chat.queue',queued);
++    const peer = chat(id,'chat',worker);
++    if (outcome === 'editing') {
++      const change = {roundId:queued.roundId,queuedId:queued.requestId};
++      peer.frame('round.pauseQueued',change);
++      assert.equal(owner.state().queued.automatic,true);
++      owner.frame('round.pauseQueued',change);
++      assert.equal(owner.state().queued.automatic,false);
++    }
++    if (outcome === 'stopped') peer.frame('round.stop',{roundId:queued.roundId});
++    if (outcome === 'takeover') {
++      starts[0].writer.send({kind:'permission_request',requestId:randomUUID(),toolName:'test'});
++      owner.ws.close();
++      peer.frame('round.takeover',{roundId:queued.roundId});
++      assert.equal(peer.state().isOwner,true);
++    }
++    starts[0].finish(outcome === 'error' ? 1 : 0);
++    await until(()=>!isSessionRunning(id),'lease ended');
++    assert.equal(starts.length,1);
++    assert.equal(peer.state().queued.automatic,false);
++    const fresh = chat(id,'chat',worker);
++    assert.equal(fresh.state().queued.content,'second');
++    fresh.frame('chat.send',{content:'explicit'});
++    starts[1].finish(0);
++    await until(()=>!isSessionRunning(id),'manual turn');
++    assert.equal(starts.length,2);
++    fresh.frame('round.removeQueued',{queuedId:queued.requestId});
++    assert(!fresh.state().queued);
++  });
++}
++
+ test('two-way continuation in the same terminal, committed tool records, atomic admission and replay',async () => {
+   const id = makeSession();
+   const a = chat(id,'shell');
+diff --git a/src/components/chat/hooks/useChatComposerState.ts b/src/components/chat/hooks/useChatComposerState.ts
+index 4e967dc..2b15789 100644
+--- a/src/components/chat/hooks/useChatComposerState.ts
++++ b/src/components/chat/hooks/useChatComposerState.ts
+@@ -10,7 +10,7 @@ import type {
+ import { useDropzone } from 'react-dropzone';
+ 
+ import { authenticatedFetch } from '../../../utils/api';
+-import { newRequestId, type RoundObserver } from '../../session-rounds/roundObserver';
++import { newRequestId, type QueuedMessage, type RoundObserver } from '../../session-rounds/roundObserver';
+ import { readChatAttempt, saveChatAttempt, clearChatAttempt } from '../../session-rounds/chatAttempt';
+ import { reserveShellDraft } from '../../standalone-shell/draftSession';
+ import { useComposerDraft } from '../../session-rounds/useComposerDraft';
+@@ -145,21 +145,11 @@ const createFakeSubmitEvent = () => {
+   return { preventDefault: () => undefined } as unknown as FormEvent<HTMLFormElement>;
+ };
+ 
+-export type QueuedDraft = {
+-  content: string;
+-  images: File[];
+-  /**
+-   * Send options snapshotted at queue time. Persisted with the draft so the
+-   * app-level auto-send can dispatch the message with the right model and
+-   * permission settings while another session is being viewed.
+-   */
+-  options?: QueuedSendOptions;
+-};
++export type QueuedDraft = Pick<QueuedMessage, 'content' | 'images' | 'automatic'> & { requestId?: string };
+ 
+ const restoreQueuedDraft = (sessionKey: string): QueuedDraft | null => {
+   const saved = readQueuedMessage(sessionKey);
+-  // Image attachments can't survive a reload; only text and options persist.
+-  return saved ? { content: saved.content, images: [], options: saved.options } : null;
++  return saved ? { content: saved.content, images: [], automatic: false } : null;
+ };
+ 
+ const getNotificationSessionSummary = (
+@@ -229,12 +219,27 @@ export function useChatComposerState({
+     ((event: FormEvent<HTMLFormElement> | MouseEvent | TouchEvent | KeyboardEvent<HTMLTextAreaElement>) => Promise<void>) | null
+   >(null);
+   const inputValueRef = useRef(input);
+-  const [queuedDraft, setQueuedDraft] = useState<QueuedDraft | null>(() => {
++  const [queueNotice, setQueueNotice] = useState<'imageError' | 'command' | 'changed' | null>(null);
++  const [legacyDraft, setLegacyDraft] = useState<QueuedDraft | null>(() => {
+     if (typeof window === 'undefined' || !sessionKey) {
+       return null;
+     }
+     return restoreQueuedDraft(sessionKey);
+   });
++  const state = round.snapshot().state;
++  const queuedDraft = state?.queued ?? legacyDraft;
++  const receiptKey = JSON.stringify(['igemini.chat.attempt', round.clientId, draftKey]);
++  useEffect(() => {
++    const attempt = readChatAttempt(receiptKey);
++    if (!attempt?.queued || attempt.sessionId !== sessionKey || !state) return;
++    if (![state.queued?.requestId, state.activeRequest, state.committedRequest].includes(attempt.requestId)) return;
++    clearChatAttempt(receiptKey, attempt.requestId);
++    if (input === attempt.text && (!attachedImages.length || attempt.files === attachedImages)) {
++      setInput('');
++      inputValueRef.current = '';
++      setAttachedImages([]);
++    }
++  }, [state, receiptKey, sessionKey, input, attachedImages, setInput, setAttachedImages]);
+   const handleBuiltInCommand = useCallback(
+     (result: CommandExecutionResult) => {
+       const { action, data } = result;
+@@ -669,7 +674,8 @@ export function useChatComposerState({
+     ) => {
+       event.preventDefault();
+       const currentInput = inputValueRef.current;
+-      if (!currentInput.trim() || !selectedProject || !round.canStart() || preparing.current.has(draftKey)) {
++      const afterRound = round.queueTarget();
++      if (!currentInput.trim() || !selectedProject || (!afterRound && !round.canStart()) || preparing.current.has(draftKey)) {
+         return;
+       }
+ 
+@@ -693,6 +699,10 @@ export function useChatComposerState({
+               } as SlashCommand)
+             : undefined);
+         if (matchedCommand && matchedCommand.type !== 'skill') {
++          if (afterRound) {
++            setQueueNotice('command');
++            return;
++          }
+           executeCommand(matchedCommand, isHelpAlias ? '/help' : commandInput);
+           setInput('');
+           inputValueRef.current = '';
+@@ -751,7 +761,6 @@ export function useChatComposerState({
+         // BEFORE the first websocket send: brand-new chats allocate one here
+         // via the session gateway. There is no client-visible session-id
+         // handoff later — this id stays valid for the conversation's lifetime.
+-        const receiptKey = JSON.stringify(['igemini.chat.attempt', round.clientId, draftKey]);
+         const previous = readChatAttempt(receiptKey);
+         let targetSessionId = sessionKey || previous?.sessionId || null;
+         if (!targetSessionId) {
+@@ -770,15 +779,19 @@ export function useChatComposerState({
+ 
+         }
+ 
+-        if (activeDraft.current !== draftKey || !round.canStart()) return;
++        if (activeDraft.current !== draftKey) return;
++        if (afterRound ? round.queueTarget() !== afterRound : !round.canStart()) {
++          if (afterRound) setQueueNotice('changed');
++          return;
++        }
+         const sameFiles = previous && (previous.files === attachedImages || (!previous.files.length && !attachedImages.length));
+         const sameIntent = sameFiles && previous.sessionId === targetSessionId && previous.text === currentInput;
+         const requestId = sameIntent ? previous.requestId : newRequestId();
+-        saveChatAttempt(receiptKey, { sessionId: targetSessionId, requestId, text: currentInput, files: attachedImages });
++        saveChatAttempt(receiptKey, { sessionId: targetSessionId, requestId, text: currentInput, files: attachedImages, queued: Boolean(afterRound) });
+         const forgetAttempt = () => clearChatAttempt(receiptKey, requestId);
+         const accepted = await round.start(targetSessionId, messageContent, {
+           ...buildSendOptions(messageContent), images: uploadedImages,
+-        }, requestId, forgetAttempt);
++        }, requestId, forgetAttempt, afterRound);
+         if (!accepted) return;
+         forgetAttempt();
+         if (activeDraft.current !== draftKey) {
+@@ -799,7 +812,7 @@ export function useChatComposerState({
+         // A retry can acknowledge an already committed turn. Its canonical
+         // user message is in history, so it must not gain a second local echo.
+         const active = round.snapshot().state;
+-        if (!sessionKey || (active?.isOwner && active.phase !== 'idle')) {
++        if (!afterRound && (!sessionKey || (active?.isOwner && active.phase !== 'idle'))) {
+           addMessage(userMessage);
+         }
+ 
+@@ -824,7 +837,7 @@ export function useChatComposerState({
+     },
+     [
+       selectedSession,
+-      round, draftKey, setInput, setAttachedImages,
++      round, draftKey, receiptKey, setInput, setAttachedImages,
+       attachedImages,
+       buildSendOptions,
+       currentSessionId,
+@@ -845,22 +858,42 @@ export function useChatComposerState({
+     handleSubmitRef.current = handleSubmit;
+   }, [handleSubmit]);
+ 
+-  const editQueuedDraft = useCallback(() => {
+-    if (!queuedDraft) {
+-      return;
++  const deleteQueuedDraft = useCallback(async () => {
++    if (!sessionKey || !queuedDraft || !round.canEditDraft()) return false;
++    if (queuedDraft.requestId) return round.changeQueued('round.removeQueued', queuedDraft.requestId);
++    clearQueuedMessage(sessionKey);
++    setLegacyDraft(null);
++    return true;
++  }, [sessionKey, queuedDraft, round]);
++
++  const editQueuedDraft = useCallback(async () => {
++    if (!queuedDraft || inputValueRef.current || attachedImages.length || preparing.current.has(draftKey)) return;
++    preparing.current.add(draftKey);
++    setPreparingKey(draftKey);
++    try {
++      if (queuedDraft.images.length && queuedDraft.automatic && queuedDraft.requestId &&
++          !(await round.changeQueued('round.pauseQueued', queuedDraft.requestId))) return;
++      const files = await Promise.all(queuedDraft.images.map(async image => {
++        const filename = image.path.split(/[\\/]/).pop()!;
++        const response = await authenticatedFetch('/api/assets/images/' + encodeURIComponent(filename));
++        if (!response.ok) throw Error('Image unavailable');
++        const blob = await response.blob();
++        return new File([blob], image.name || filename, { type: image.mimeType || blob.type });
++      }));
++      if (activeDraft.current !== draftKey || !(await deleteQueuedDraft())) return;
++      setInput(queuedDraft.content);
++      setAttachedImages(files);
++      if (activeDraft.current === draftKey) {
++        inputValueRef.current = queuedDraft.content;
++        textareaRef.current?.focus();
++      }
++    } catch {
++      if (activeDraft.current === draftKey) setQueueNotice('imageError');
++    } finally {
++      preparing.current.delete(draftKey);
++      setPreparingKey(current => current === draftKey ? null : current);
+     }
+-    if (sessionKey) clearQueuedMessage(sessionKey);
+-    setQueuedDraft(null);
+-    setInput(queuedDraft.content);
+-    inputValueRef.current = queuedDraft.content;
+-    setAttachedImages(queuedDraft.images);
+-    textareaRef.current?.focus();
+-  }, [queuedDraft, sessionKey, setInput, setAttachedImages]);
+-
+-  const deleteQueuedDraft = useCallback(() => {
+-    if (sessionKey) clearQueuedMessage(sessionKey);
+-    setQueuedDraft(null);
+-  }, [sessionKey]);
++  }, [queuedDraft, draftKey, attachedImages, deleteQueuedDraft, round, setInput, setAttachedImages]);
+ 
+   // A voice transcript either fills the input (to edit before sending) or, when the
+   // user tapped "stop and send", is submitted straight away. Mirror the value into
+@@ -871,7 +904,7 @@ export function useChatComposerState({
+     const next = base ? `${base} ${text}` : text;
+     setInput(next);
+     inputValueRef.current = next;
+-    if (send && round.canStart()) handleSubmitRef.current?.(createFakeSubmitEvent());
++    if (send && (round.canStart() || round.queueTarget())) handleSubmitRef.current?.(createFakeSubmitEvent());
+   }, [round, draftKey, setInput]);
+ 
+   useEffect(() => {
+@@ -880,13 +913,10 @@ export function useChatComposerState({
+ 
+   // Older builds persisted a separate queue. It remains editable until the
+   // user explicitly chooses to send its contents.
+-  useEffect(() => {
+-    if (!sessionKey) {
+-      setQueuedDraft(null);
+-      return;
+-    }
+-    setQueuedDraft(restoreQueuedDraft(sessionKey));
++  useLayoutEffect(() => {
++    setLegacyDraft(sessionKey ? restoreQueuedDraft(sessionKey) : null);
+   }, [sessionKey]);
++  useEffect(() => setQueueNotice(null), [sessionKey, queuedDraft?.requestId, input]);
+ 
+   useEffect(() => {
+     if (!textareaRef.current) {
+@@ -1056,6 +1086,7 @@ export function useChatComposerState({
+     isDragActive,
+     openImagePicker: open,
+     handleSubmit,
++    queueNotice,
+     queuedDraft,
+     editQueuedDraft,
+     deleteQueuedDraft,
+diff --git a/src/components/chat/view/ChatInterface.tsx b/src/components/chat/view/ChatInterface.tsx
+index 4d04342..e4e1fee 100644
+--- a/src/components/chat/view/ChatInterface.tsx
++++ b/src/components/chat/view/ChatInterface.tsx
+@@ -186,6 +186,7 @@ function ChatInterface({
+     openImagePicker,
+     handleSubmit,
+     queuedDraft,
++    queueNotice,
+     editQueuedDraft,
+     deleteQueuedDraft,
+     handleVoiceTranscript,
+@@ -388,7 +389,8 @@ function ChatInterface({
+ 
+           <div className="px-2 sm:px-4">
+             <div className="mx-auto max-w-[54.25rem]">
+-              <RoundControls showStop={Boolean(answeringForm)} round={round} project={selectedProject} session={selectedSession} />
++              <RoundControls showStop={Boolean(answeringForm || (phase === 'running' && round.canEditDraft() && input.trim()))} round={round} project={selectedProject} session={selectedSession} />
++              {queueNotice && <p role="status" className="text-xs text-muted-foreground">{t(`input.queue.${queueNotice}`)}</p>}
+               {saveFailed && <p role="alert" className="text-xs text-muted-foreground">{t('round.draftNotSaved')}</p>}
+               {alternatives.length > 0 && !answeringForm && <select
+                 className="my-1 max-w-full rounded border border-border bg-background text-xs text-muted-foreground"
+@@ -403,11 +405,12 @@ function ChatInterface({
+           <ChatComposer
+           readOnly={preparingSend || !round.canEditDraft()}
+           submitLocked={preparingSend || !round.canStart()}
++          canQueue={Boolean(round.queueTarget())}
+           pendingPermissionRequests={[]}
+           handlePermissionDecision={handlePermissionDecision}
+           handleGrantToolPermission={handleGrantToolPermission}
+           activity={null}
+-          isLoading={roundView.synced && !roundView.pending && (phase === 'running' || phase === 'waiting')}
++          isLoading={!preparingSend && roundView.synced && !roundView.pending && (phase === 'running' || phase === 'waiting')}
+           onAbortSession={handleAbortSession}
+           permissionMode={permissionMode}
+           onModeSwitch={cyclePermissionMode}
+diff --git a/src/components/chat/view/subcomponents/ChatComposer.tsx b/src/components/chat/view/subcomponents/ChatComposer.tsx
+index f364345..b22fc59 100644
+--- a/src/components/chat/view/subcomponents/ChatComposer.tsx
++++ b/src/components/chat/view/subcomponents/ChatComposer.tsx
+@@ -11,7 +11,7 @@ import type {
+   RefObject,
+   TouchEvent,
+ } from 'react';
+-import { ImageIcon, MessageSquareIcon, XIcon, Loader2, ChevronDown, Check } from 'lucide-react';
++import { ArrowUpIcon, ImageIcon, MessageSquareIcon, XIcon, Loader2, ChevronDown, Check } from 'lucide-react';
+ 
+ import { useVoiceInput } from '../../hooks/useVoiceInput';
+ import { useVoiceAvailable } from '../../hooks/useVoiceAvailable';
+@@ -56,6 +56,7 @@ interface SlashCommand {
+ interface ChatComposerProps {
+   readOnly: boolean;
+   submitLocked: boolean;
++  canQueue: boolean;
+   onSelectionChange: (node: HTMLTextAreaElement) => void;
+   pendingPermissionRequests: PendingPermissionRequest[];
+   handlePermissionDecision: (
+@@ -120,6 +121,7 @@ interface ChatComposerProps {
+ export default function ChatComposer({
+   readOnly,
+   submitLocked,
++  canQueue,
+   onSelectionChange,
+   pendingPermissionRequests,
+   handlePermissionDecision,
+@@ -282,7 +284,8 @@ export default function ChatComposer({
+   const hasActivityIndicator = Boolean(activity && !hasPendingPermissions);
+ 
+   const submitHint = sendByCtrlEnter ? t('input.hintText.ctrlEnter') : t('input.hintText.enter');
+-  const submitAriaLabel = isLoading ? t('round.stop') : t('input.send');
++  const typingNext = isLoading && !readOnly && Boolean(input.trim());
++  const submitAriaLabel = typingNext ? t('input.queue.sendNext') : isLoading ? t('round.stop') : t('input.send');
+ 
+   return (
+     <div className="chat-composer-shell relative flex-shrink-0 px-2 pb-2 pt-0 sm:px-4 sm:pb-4 md:px-4 md:pb-6">
+@@ -306,6 +309,8 @@ export default function ChatComposer({
+         <QueuedMessageCard
+           content={queuedDraft.content}
+           imageCount={queuedDraft.images.length}
++          automatic={queuedDraft.automatic}
++          editDisabled={Boolean(input || attachedImages.length)}
+           onEdit={onEditQueuedDraft}
+           onDelete={onDeleteQueuedDraft}
+         />
+@@ -579,18 +584,19 @@ export default function ChatComposer({
+               {submitLocked ? null : submitHint}
+             </div>
+             <PromptInputSubmit
++              status={typingNext ? 'ready' : undefined}
+               onClick={
+-                isLoading ? onAbortSession : isRecording ? (event: MouseEvent<HTMLButtonElement>) => {
++                isLoading && !typingNext ? onAbortSession : isRecording ? (event: MouseEvent<HTMLButtonElement>) => {
+                   event.preventDefault();
+                   voiceStop({ send: true });
+                 } : undefined
+               }
+-              disabled={!isLoading && (submitLocked || (!isRecording && (isTranscribing || !input.trim())))}
++              disabled={typingNext ? !canQueue || isTranscribing : !isLoading && (submitLocked || (!isRecording && (isTranscribing || !input.trim())))}
+               aria-label={submitAriaLabel}
+               title={submitAriaLabel}
+               className="h-10 w-10 sm:h-10 sm:w-10"
+             >
+-              {!isLoading && isTranscribing ? <Loader2 className="h-4 w-4 animate-spin" /> : undefined}
++              {typingNext ? <ArrowUpIcon className="h-4 w-4" /> : !isLoading && isTranscribing ? <Loader2 className="h-4 w-4 animate-spin" /> : undefined}
+             </PromptInputSubmit>
+           </div>
+         </PromptInputFooter>
+diff --git a/src/components/chat/view/subcomponents/QueuedMessageCard.tsx b/src/components/chat/view/subcomponents/QueuedMessageCard.tsx
+index 42423a8..c8d5a76 100644
+--- a/src/components/chat/view/subcomponents/QueuedMessageCard.tsx
++++ b/src/components/chat/view/subcomponents/QueuedMessageCard.tsx
+@@ -4,11 +4,13 @@ import { PencilIcon, XIcon } from 'lucide-react';
+ interface QueuedMessageCardProps {
+   content: string;
+   imageCount?: number;
++  automatic: boolean;
++  editDisabled: boolean;
+   onEdit: () => void;
+   onDelete: () => void;
+ }
+ 
+-export default function QueuedMessageCard({ content, imageCount = 0, onEdit, onDelete }: QueuedMessageCardProps) {
++export default function QueuedMessageCard({ content, imageCount = 0, automatic, editDisabled, onEdit, onDelete }: QueuedMessageCardProps) {
+   const { t } = useTranslation('chat');
+ 
+   return (
+@@ -18,7 +20,7 @@ export default function QueuedMessageCard({ content, imageCount = 0, onEdit, onD
+ 
+         <div className="min-w-0 flex-1">
+           <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-primary/70">
+-            <span>{t('round.savedDraft')}</span>
++            <span>{t(automatic ? 'input.queue.willSend' : 'round.savedDraft')}</span>
+           </div>
+           <p className="mt-0.5 line-clamp-2 break-words text-sm text-foreground/90">{content}</p>
+           {imageCount > 0 && (
+@@ -32,9 +34,10 @@ export default function QueuedMessageCard({ content, imageCount = 0, onEdit, onD
+           <button
+             type="button"
+             onClick={onEdit}
++            disabled={editDisabled}
+             aria-label={t('input.queue.edit', { defaultValue: 'Edit queued message' })}
+-            title={t('input.queue.edit', { defaultValue: 'Edit queued message' })}
+-            className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
++            title={t(editDisabled ? 'input.queue.keepDraft' : 'input.queue.edit')}
++            className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+           >
+             <PencilIcon className="h-3.5 w-3.5" />
+           </button>
+diff --git a/src/components/session-rounds/chatAttempt.ts b/src/components/session-rounds/chatAttempt.ts
+index 6f0d90b..cb4e964 100644
+--- a/src/components/session-rounds/chatAttempt.ts
++++ b/src/components/session-rounds/chatAttempt.ts
+@@ -1,6 +1,6 @@
+ // A lost acknowledgement may already have created a real turn. Reuse its
+ // request ID on an explicit retry, including after a reload of the same window.
+-type Attempt = { sessionId: string; requestId: string; text: string; files: File[] };
++type Attempt = { sessionId: string; requestId: string; text: string; files: File[]; queued?: boolean };
+ const attempts = new Map<string, Attempt>();
+ 
+ export function readChatAttempt(key: string): Attempt | undefined {
+@@ -18,7 +18,7 @@ export function saveChatAttempt(key: string, value: Attempt) {
+   attempts.set(key, value);
+   try {
+     if (value.files.length) sessionStorage.removeItem(key);
+-    else sessionStorage.setItem(key, JSON.stringify({ sessionId: value.sessionId, requestId: value.requestId, text: value.text }));
++    else sessionStorage.setItem(key, JSON.stringify({ sessionId: value.sessionId, requestId: value.requestId, text: value.text, queued: value.queued }));
+   } catch { /* The current tab still has the receipt. */ }
+ }
+ 
+diff --git a/src/components/session-rounds/roundObserver.ts b/src/components/session-rounds/roundObserver.ts
+index 9801116..710efea 100644
+--- a/src/components/session-rounds/roundObserver.ts
++++ b/src/components/session-rounds/roundObserver.ts
+@@ -2,6 +2,12 @@
+ // the operator on each surface; opening a view only subscribes to state.
+ export type Side = 'chat' | 'shell';
+ export type Phase = 'idle' | 'running' | 'waiting' | 'stopping' | 'syncing';
++export type QueuedMessage = {
++  requestId: string;
++  content: string;
++  images: { path: string; name?: string; mimeType?: string }[];
++  automatic: boolean;
++};
+ export type RoundQuestion = { id: string; mode: 'form' | 'terminal'; toolName: string; input?: unknown };
+ export type RoundState = {
+   kind: 'round_state';
+@@ -16,6 +22,9 @@ export type RoundState = {
+   isOwner: boolean;
+   nativeEditor?: boolean;
+   ownerConnected: boolean;
++  activeRequest?: string;
++  committedRequest?: string;
++  queued?: QueuedMessage;
+   outcome: 'completed' | 'stopped' | 'error' | null;
+   question: RoundQuestion | null;
+ };
+@@ -186,6 +195,20 @@ export class RoundObserver {
+     return this.canStart() || (this.connected && this.transport.open() && synced && !pending
+       && state?.isOwner === true && state.side === 'chat' && state.phase === 'running');
+   }
++  queueTarget() {
++    const state = this.view.state;
++    return this.side === 'chat' && this.canEditDraft() && state?.phase === 'running' && !state.queued
++      ? state.roundId : null;
++  }
++  async changeQueued(type: 'round.removeQueued' | 'round.pauseQueued', queuedId: string) {
++    const { state, synced, pending } = this.view;
++    if (this.side !== 'chat' || state?.queued?.requestId !== queuedId) return false;
++    const cancellingWhileAsked = type === 'round.removeQueued' && synced && !pending && this.transport.open()
++      && state.side === 'chat' && state.isOwner && state.phase === 'waiting';
++    if (!this.canEditDraft() && !cancellingWhileAsked) return false;
++    return this.request({ type, sessionId: this.sessionId, queuedId,
++      roundId: state.roundId, requestId: newRequestId() });
++  }
+   canTypeInTerminal(attachRoundId?: string | null) {
+     const { state, synced } = this.view;
+     if (!this.transport.open() || !state) return false;
+@@ -200,7 +223,11 @@ export class RoundObserver {
+     if (attachRoundId && (attachRoundId !== state.roundId || !state.isOwner || state.question?.mode !== 'terminal')) return false;
+     return state.phase === 'idle' || (state.isOwner && (state.phase === 'running' || state.phase === 'waiting'));
+   }
+-  async start(sessionId: string, content: string, options: Frame, requestId: string, onRejected?: () => void) {
++  async start(sessionId: string, content: string, options: Frame, requestId: string, onRejected?: () => void, afterRound?: string | null) {
++    if (afterRound) {
++      if (sessionId !== this.sessionId || afterRound !== this.queueTarget()) return false;
++      return this.request({ type: 'chat.queue', sessionId, roundId: afterRound, content, options, requestId }, onRejected);
++    }
+     if (!this.canStart() || (this.sessionId && this.sessionId !== sessionId)) return false;
+     if (!this.sessionId && sessionId !== this.firstSession) {
+       if (this.firstSession) this.transport.send({ ...this.observeFrame('round.unobserve'), sessionId: this.firstSession });
+diff --git a/src/i18n/locales/en/chat.json b/src/i18n/locales/en/chat.json
+index b3a3681..9a3fd08 100644
+--- a/src/i18n/locales/en/chat.json
++++ b/src/i18n/locales/en/chat.json
+@@ -65,6 +65,11 @@
+     "FAILED": "The action failed.",
+     "RUN_IN_PROGRESS": "Another turn is in progress. Your draft has been kept.",
+     "STALE_ROUND": "This turn has already changed.",
++    "cancelQueued": "Cancel queued message",
++    "QUEUE_FULL": "A message is already queued. Your draft has been kept.",
++    "INVALID_QUEUED_MESSAGE": "Check the message and its attachments before queuing again.",
++    "QUEUE_CANCELLED": "This queued message was cancelled.",
++    "STALE_QUEUE": "The queued message has changed. Check the conversation.",
+     "TRANSCRIPT_SYNCING": "Syncing the transcript…",
+     "TAKEOVER_UNAVAILABLE": "Takeover is unavailable for this turn.",
+     "STALE_QUESTION": "This question has already changed."
+@@ -203,7 +208,11 @@
+       "sendNext": "Queue next message",
+       "update": "Update queued message",
+       "label": "Queued",
+-      "willSend": "Will send when this finishes",
++      "willSend": "Queued · Sends after this reply",
++      "keepDraft": "Clear your current draft before editing this message",
++      "imageError": "Could not load an attachment. The message is still saved.",
++      "command": "Run local commands after this reply.",
++      "changed": "The turn changed. Review your draft and send it again.",
+       "edit": "Edit queued message",
+       "delete": "Delete queued message"
+     }
+diff --git a/src/i18n/locales/zh-CN/chat.json b/src/i18n/locales/zh-CN/chat.json
+index 1b77e37..7937a6b 100644
+--- a/src/i18n/locales/zh-CN/chat.json
++++ b/src/i18n/locales/zh-CN/chat.json
+@@ -65,6 +65,11 @@
+     "FAILED": "操作失败。",
+     "RUN_IN_PROGRESS": "已有一轮在运行，草稿已保留。",
+     "STALE_ROUND": "本轮状态已改变。",
++    "cancelQueued": "取消待发送消息",
++    "QUEUE_FULL": "已有一条待发消息，当前草稿已保留。",
++    "INVALID_QUEUED_MESSAGE": "请检查消息和附件后重新排队。",
++    "QUEUE_CANCELLED": "这条待发消息已取消。",
++    "STALE_QUEUE": "待发消息已变化，请核对会话。",
+     "TRANSCRIPT_SYNCING": "正在同步会话记录…",
+     "TAKEOVER_UNAVAILABLE": "当前无法接手本轮。",
+     "STALE_QUESTION": "本轮问题已变更。"
+@@ -187,7 +192,17 @@
+     "clickToChangeMode": "点击更改权限模式（或在输入框中按 Tab）",
+     "showAllCommands": "显示所有命令",
+     "clearInput": "清空输入",
+-    "scrollToBottom": "滚动到底部"
++    "scrollToBottom": "滚动到底部",
++    "queue": {
++      "sendNext": "加入待发送",
++      "willSend": "已排队 · 本轮正常结束后发送",
++      "keepDraft": "请先清空当前草稿，再编辑这条消息",
++      "imageError": "无法读取附件，消息仍保留。",
++      "command": "请等本轮结束后再执行本地命令。",
++      "changed": "本轮状态已变化，消息未发出。请确认草稿后重新发送。",
++      "edit": "编辑待发送消息",
++      "delete": "取消待发送消息"
++    }
+   },
+   "providerSelection": {
+     "title": "选择您的 AI 助手",
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index 4f52411..f7b5f8f 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -122,6 +122,136 @@ test('terminal only takes focus and the first key after replay; early keys never
+   assert.deepEqual(inputs(),['z']);
+ });
+ 
++test('queue: owner can enqueue, edit and cancel, never flushes drafts or a duplicate on idle', async testContext => {
++  const {page, requests, publish, send, sessionId} = await openApp(testContext);
++  const composer = page.locator('[data-round-chat] textarea:visible');
++  const active = {phase:'running', side:'chat', roundId:'chat-1', isOwner:true, ownerConnected:true};
++  const button = name => page.getByRole('button', {name,exact:true});
++  const frames = type => requests.filter(entry=>entry.frame.type === type);
++  const ack = ({peer,frame}) => send(peer,{kind:'round_ack',sessionId,requestId:frame.requestId,accepted:true});
++  publish(active);
++  await until(()=>composer.isEditable());
++  await composer.fill('first follow-up');
++  await button('Queue next message').waitFor();
++  assert.equal(await button('Stop turn').count(),1);
++  await composer.press('Shift+Enter');
++  assert.equal(frames('chat.queue').length,0);
++  await composer.press('Enter');
++  const next = await until(()=>frames('chat.queue')[0]);
++  assert.equal(next.frame.roundId,'chat-1');
++  assert.equal(next.frame.content.trim(),'first follow-up');
++  const queued = {content:next.frame.content,images:[],automatic:true,requestId:next.frame.requestId};
++  publish({...active,queued});
++  ack(next);
++  await button('Edit queued message').waitFor();
++  assert.equal(await composer.inputValue(),'');
++  await composer.fill('do not overwrite');
++  await composer.press('Enter');
++  assert.equal(await button('Edit queued message').isDisabled(),true);
++  assert.equal(await button('Queue next message').isDisabled(),true);
++  assert.equal(frames('chat.queue').length,1);
++  await composer.fill('');
++  await button('Edit queued message').click();
++  const edit = await until(()=>frames('round.removeQueued')[0]);
++  assert.equal(edit.frame.queuedId,queued.requestId);
++  publish(active);
++  ack(edit);
++  await until(async()=> (await composer.inputValue()).trim()==='first follow-up');
++  await composer.fill('edited');
++  await button('Queue next message').click();
++  const edited = await until(()=>frames('chat.queue')[1]);
++  assert.notEqual(edited.frame.requestId,queued.requestId);
++  publish({...active,queued:{...queued,content:'edited',requestId:edited.frame.requestId}});
++  ack(edited);
++  await button('Delete queued message').click();
++  const cancel = await until(()=>frames('round.removeQueued')[1]);
++  assert.equal(cancel.frame.queuedId,edited.frame.requestId);
++  publish(active);
++  ack(cancel);
++  await until(()=>composer.isEditable());
++  await composer.fill('still a draft');
++  publish({revision:1,committedSide:'chat',outcome:'completed'});
++  await until(()=>button('Send').isVisible());
++  assert.equal(await composer.inputValue(),'still a draft');
++  assert.equal(frames('chat.send').length,0);
++  assert.equal(frames('chat.queue').length,2);
++  assert.equal(frames('round.stop').length,0);
++});
++
++test('queue: cancelling during a question neither answers nor stops the current turn', async testContext => {
++  const {page,requests,publish,send,sessionId} = await openApp(testContext);
++  const waiting = {phase:'waiting',side:'chat',roundId:'chat-wait',isOwner:true,ownerConnected:true,
++    question:{mode:'form',id:'ask',toolName:'AskUserQuestion',input:{question:'Ready?'}}};
++  publish({...waiting,queued:{requestId:'pending',content:'second',images:[],automatic:true}});
++  const button = page.getByRole('button',{name:'Cancel queued message',exact:true});
++  await button.click();
++  const cancel = await until(()=>requests.find(entry=>entry.frame.type==='round.removeQueued'));
++  assert.equal(cancel.frame.queuedId,'pending');
++  publish(waiting);
++  send(cancel.peer,{kind:'round_ack',sessionId,requestId:cancel.frame.requestId,accepted:true});
++  await button.waitFor({state:'hidden'});
++  assert.equal(await page.locator('[data-round-chat] .chat-composer-shell:visible').count(),0);
++  assert(!requests.some(entry=>['round.answer','round.stop','chat.send','chat.queue'].includes(entry.frame.type)));
++});
++
++test('queue: editing pauses delivery before loading images, leaves the draft intact on failure', async testContext => {
++  const {page,requests,publish,send,sessionId} = await openApp(testContext);
++  const active = {phase:'running',side:'chat',roundId:'chat-3',isOwner:true,ownerConnected:true};
++  const image = {path:'C:\\assets\\stored.png',name:'test.png',mimeType:'image/png'};
++  const queued = {requestId:'attached',content:'with image',images:[image],automatic:true};
++  const edit = page.getByRole('button',{name:'Edit queued message'});
++  const frame = type => requests.find(entry=>entry.frame.type===type);
++  const ack = entry => send(entry.peer,{kind:'round_ack',sessionId,requestId:entry.frame.requestId,accepted:true});
++  let downloads = 0;
++  await page.route('**/api/assets/images/stored.png',route => {
++    downloads++;
++    if (downloads === 1) return route.fulfill({status:404});
++    return route.fulfill({contentType:'image/png',body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFgAI/ScL6XwAAAABJRU5ErkJggg==','base64')});
++  });
++  publish({...active,queued});
++  await edit.click();
++  const pause = await until(()=>frame('round.pauseQueued'));
++  assert.equal(downloads,0);
++  publish({...active,queued:{...queued,automatic:false}});
++  ack(pause);
++  await page.getByText('Could not load an attachment.',{exact:false}).waitFor();
++  assert(!frame('round.removeQueued'));
++  await edit.click();
++  const remove = await until(()=>frame('round.removeQueued'));
++  publish(active);
++  ack(remove);
++  await page.locator('img[alt="test.png"]').waitFor();
++  assert.equal(await page.locator('[data-round-chat] textarea:visible').inputValue(),'with image');
++  assert(!frame('chat.queue') && !frame('chat.send'));
++});
++
++test('queue: reconnect after a lost receipt, stop and peer ownership never submit twice',async testContext=>{
++  const {page, requests, publish} = await openApp(testContext);
++  const input = page.locator('[data-round-chat] textarea:visible');
++  const active = {phase:'running',side:'chat',roundId:'chat-2',isOwner:true,ownerConnected:true};
++  publish(active);
++  await until(()=>input.isEditable());
++  await input.fill('survive reload');
++  await input.press('Enter');
++  const next = await until(()=>requests.find(entry=>entry.frame.type==='chat.queue'));
++  const queued = {requestId:next.frame.requestId,content:'survive reload',images:[],automatic:true};
++  publish({...active,queued});
++  await page.reload();
++  await page.getByRole('button',{name:'Edit queued message'}).waitFor();
++  assert.equal(await input.inputValue(),'');
++  publish({revision:1,outcome:'stopped',committedSide:'chat',queued:{...queued,automatic:false}});
++  await page.getByText('Saved draft',{exact:true}).waitFor();
++  await input.fill('independent draft');
++  publish({...active,revision:1,isOwner:false});
++  await until(async()=>!(await input.isEditable()));
++  assert.equal(await page.getByRole('button',{name:'Queue next message'}).count(),0);
++  publish({revision:2,outcome:'completed'});
++  await until(()=>input.isEditable());
++  assert.equal(await input.inputValue(),'independent draft');
++  assert.equal(requests.filter(entry=>entry.frame.type==='chat.queue').length,1);
++  assert.equal(requests.filter(entry=>entry.frame.type==='chat.send').length,0);
++});
++
+ test('real composer preserves a racing draft, stops remotely and unlocks only after history is visible', async t => {
+   const app = await openApp(t);
+   const { page, requests, publish } = app;
+diff --git a/tests/session-round-ui/live.mjs b/tests/session-round-ui/live.mjs
+index fe046ca..8381c14 100644
+--- a/tests/session-round-ui/live.mjs
++++ b/tests/session-round-ui/live.mjs
+@@ -17,7 +17,7 @@ import { screen, menuAppearance, nativeReady, assertSlashMenu, composer, tty } f
+ const { chromium } = await import(process.env.IGEMINI_TEST_PLAYWRIGHT || 'playwright');
+ const selectedCase = process.argv.find(arg => arg.startsWith('--case='))?.slice(7);
+ const controlCases = ['menu','form','stop','manual','race'];
+-assert(!selectedCase || [...controlCases,'native','claude','codex','menu-sync'].includes(selectedCase),'Unknown --case');
++assert(!selectedCase || [...controlCases,'native','claude','codex','menu-sync','queue'].includes(selectedCase),'Unknown --case');
+ const entryOnly = process.argv.includes('--entry-only');
+ const root = await fs.realpath(process.argv[2]);
+ const cli = await fs.realpath(process.argv[3]);
+@@ -217,6 +217,54 @@ async function selectSession(page, sessionId) {
+   await link.click();
+   await page.waitForURL(url => url.pathname === '/session/' + sessionId);
+ }
++async function testQueue() {
++  const id = (await request('/api/providers/sessions', { provider:'claude', projectPath:project })).data.sessionId;
++  const chat = await windowFor(id), shell = await windowFor(id);
++  latestChat = chat.page;
++  latestShell = shell.page;
++  await shell.page.getByRole('button',{name:'Shell',exact:true}).click();
++  await nativeReady(shell.page,until);
++  const editor = composer(chat.page);
++  const first = 'NATIVE-HOLD-'+randomUUID();
++  const next = 'NATIVE-HOLD-'+randomUUID();
++  const releaseFirst = hold(first), releaseNext = hold(next);
++  const submit = async text => { await editor.fill(text); await editor.press('Enter'); };
++  const panel = shell.page.locator('[data-shell-peer-turn]:visible');
++  const chatBody = chat.page.locator('[data-round-chat]');
++  const visible = async (locator,text) => (await locator.count()) && (await locator.innerText()).includes(text);
++  const unlocks = () => shell.received.filter(frame=>frame.sessionId===id && frame.kind==='round_state' && frame.phase==='idle').length;
++  await submit(first);
++  await until(()=>reached.has(first),'first query');
++  const before = unlocks();
++  await submit(next);
++  await chat.page.getByRole('button',{name:'Edit queued message'}).waitFor();
++  await editor.fill('unsent third draft');
++  assert(!reached.has(next));
++  releaseFirst();
++  await until(()=>reached.has(next),'queued query');
++  await until(()=>visible(panel,'CONFIRMED '+first),'Shell received previous reply while next is running');
++  await until(()=>visible(chatBody,next),'queued user echo');
++  assert.equal(unlocks(),before);
++  assert.equal(await editor.inputValue(),'unsent third draft');
++  releaseNext();
++  await until(()=>visible(panel,'CONFIRMED '+next),'Shell received follow-up reply');
++  await until(()=>visible(chatBody,'CONFIRMED '+next),'chat received follow-up reply');
++  assert.equal(await editor.inputValue(),'unsent third draft');
++  assert.equal(calls.get(first),1);
++  assert.equal(calls.get(next),1);
++  assert.equal(chat.frames.filter(frame=>frame.type==='chat.queue').length,1);
++  assert.equal(chat.frames.filter(frame=>frame.type==='chat.send').length,1);
++  const messages = (await request('/api/providers/sessions/'+id+'/messages')).data.messages;
++  for (const marker of [first,next]) {
++    assert.equal(messages.filter(message=>message.role==='user' && message.content===marker).length,1);
++    assert.equal(messages.filter(message=>message.role==='assistant' && message.content==='CONFIRMED '+marker).length,1);
++  }
++  assert.equal(messages.some(message=>message.content==='unsent third draft'),false);
++  results.push({queue:'exactly once',noIntermediateUnlock:true});
++  await chat.context.close();
++  await shell.context.close();
++}
++
+ async function testPair(kind, id, otherId) {
+   const chat = await windowFor(id), shell = await windowFor(id);
+   latestChat = chat.page; latestShell = shell.page;
+@@ -392,7 +440,8 @@ try {
+   } finally { await empty.context.close(); }
+   if (!entryOnly) {
+     const ids = {};
+-    for (const [provider, id] of [['claude', native], ['codex', external]]) {
++    if (selectedCase === 'queue' || (!selectedCase && !process.argv.includes('--controls-only'))) await testQueue();
++    for (const [provider, id] of selectedCase === 'queue' ? [] : [['claude', native], ['codex', external]]) {
+       const result = (await request('/api/session-copies/import', { provider, sourceIds: [id] })).results[0];
+       assert.equal(result.status, 'imported', JSON.stringify(result));
+       ids[provider] = result.id;
+diff --git a/src/components/session-rounds/RoundControls.tsx b/src/components/session-rounds/RoundControls.tsx
+index babc9ab..8c5a38b 100644
+--- a/src/components/session-rounds/RoundControls.tsx
++++ b/src/components/session-rounds/RoundControls.tsx
+@@ -54,6 +54,7 @@ export default function RoundControls({ round, project, session, showStop = true
+   const focusScope = useRef<HTMLElement | null>(null);
+   const active = Boolean(state?.roundId && state.phase !== 'idle');
+   const question = state?.phase === 'waiting' && state.isOwner && synced ? state.question : null;
++  const queuedId = question && round.side === 'chat' && state?.queued?.automatic ? state.queued.requestId : null;
+   const offer = state?.phase === 'idle' && synced ? state.terminalOffer : null;
+   const terminalId = question?.mode === 'terminal' ? state?.roundId : offer?.isOwner ? offer.id : null;
+   const showingTerminal = Boolean(opened && opened === terminalId);
+@@ -89,6 +90,9 @@ export default function RoundControls({ round, project, session, showStop = true
+       {state?.phase === 'waiting' && !state.isOwner && !state.ownerConnected &&
+         <Button type="button" size="sm" variant="outline" className="h-6 px-2" disabled={pending || !synced}
+           onClick={() => void round.control('round.takeover', { roundId: state.roundId })}>{t('takeover')}</Button>}
++      {queuedId &&
++        <Button type="button" size="sm" variant="outline" className="h-6 px-2" disabled={pending}
++          onClick={() => void round.changeQueued('round.removeQueued', queuedId)}>{t('cancelQueued')}</Button>}
+       {offer && !offer.isOwner &&
+         <Button type="button" size="sm" variant="outline" className="h-6 px-2" disabled={pending}
+           onClick={() => void round.control('round.takeover', { roundId: offer.id })}>{t('takeoverTerminal')}</Button>}
