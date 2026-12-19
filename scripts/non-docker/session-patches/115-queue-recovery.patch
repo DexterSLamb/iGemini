@@ -1,0 +1,538 @@
+diff --git a/server/modules/websocket/services/round-transcript.js b/server/modules/websocket/services/round-transcript.js
+index c83caef..bb91f26 100644
+--- a/server/modules/websocket/services/round-transcript.js
++++ b/server/modules/websocket/services/round-transcript.js
+@@ -241,7 +241,7 @@ export async function syncTranscript(scope, {expectAssistant=false,expectUser=fa
+   const messages = stopAtInterruption && typeof afterPromptId === 'string' && afterPromptId ? new Map() : null;
+   const early = messages && idleAfterEscape ? earlyInterruptReceipt(afterPromptId) : null;
+   let interrupted = false;
+-  let user = false, assistant = false, finalMessage;
++  let user = false, assistant = false, userRecorded = false, finalMessage;
+   const parts = [];
+   const offset = await scanPrompt(file,scope,afterPromptId,early,(record,leg,receipt) => {
+     interrupted = !!messages && (isNativeInterruption(record,leg.linked,messages) || !!receipt);
+@@ -253,6 +253,9 @@ export async function syncTranscript(scope, {expectAssistant=false,expectUser=fa
+     if (!matches) return;
+     if (record.type === 'user') {
+       if (!afterPromptId || (startsPrompt(record) && record.promptId === afterPromptId) || interrupted) user = true;
++      if (!record.isMeta && !record.interruptedMessageId && !interrupted &&
++          !(Array.isArray(record.message.content) && record.message.content.some(block => block?.type === 'tool_result')))
++        userRecorded = true;
+       finalMessage = undefined;
+     } else {
+       assistant = true;
+@@ -275,5 +278,5 @@ export async function syncTranscript(scope, {expectAssistant=false,expectUser=fa
+   registerOwnedFile(scope.id,file);
+   getConnection().prepare('UPDATE sessions SET jsonl_path=?, updated_at=CURRENT_TIMESTAMP WHERE session_id=? AND provider_session_id=?')
+     .run(file,scope.id,scope.nativeId);
+-  return {hasConversation:user && assistant, text:parts.join('\n'),offset};
++  return {hasConversation:user && assistant, userRecorded, text:parts.join('\n'),offset};
+ }
+diff --git a/server/modules/websocket/services/session-rounds.js b/server/modules/websocket/services/session-rounds.js
+index bf7919e..11b9ea8 100644
+--- a/server/modules/websocket/services/session-rounds.js
++++ b/server/modules/websocket/services/session-rounds.js
+@@ -53,7 +53,12 @@ function journal() {
+         session TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+         principal TEXT NOT NULL, actor TEXT NOT NULL, request TEXT NOT NULL,
+         parent TEXT NOT NULL, content TEXT NOT NULL, images TEXT NOT NULL
+-      )`);
++      );
++      CREATE TABLE IF NOT EXISTS ig_chat_handoffs(
++        revision INTEGER PRIMARY KEY REFERENCES ig_session_rounds(revision) ON DELETE CASCADE,
++        session TEXT NOT NULL, principal TEXT NOT NULL, parent TEXT NOT NULL, content TEXT NOT NULL, images TEXT NOT NULL
++      );
++      CREATE INDEX IF NOT EXISTS ig_handoffs_by_session ON ig_chat_handoffs(session,principal,revision)`);
+   }
+   return database;
+ }
+@@ -80,7 +85,7 @@ function orphan(id) {
+       // transcript before allowing a new send or a destructive operation.
+       void import('./round-transcript.js').then(async ({syncTranscript}) => {
+         const result = await syncTranscript({id,nativeId:boundary.native,offset:boundary.offset,resume:!!boundary.resume});
+-        journal().prepare("UPDATE ig_session_rounds SET outcome='error',pid=NULL WHERE revision=?").run(row.revision);
++        settleRound(id,row.token,'error',result);
+         recovering.delete(id);
+         roundEvents.emit('commit',id,result,'error');
+         publish(id);
+@@ -175,8 +180,24 @@ export function rejectRequest(id,principal,client,request,error) {
+   journal().prepare('INSERT OR IGNORE INTO ig_round_rejections(session,actor,request,error) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM sessions WHERE session_id=?)')
+     .run(id,hash(JSON.stringify([principal,client])),request,error,id);
+ }
++function settleRound(id, token, outcome, result) {
++  const db = journal();
++  db.transaction(() => {
++    const row = db.prepare('UPDATE ig_session_rounds SET outcome=?,pid=NULL WHERE session=? AND token=? RETURNING revision')
++      .get(outcome,id,token);
++    if (result.userRecorded || outcome === 'completed')
++      db.prepare('DELETE FROM ig_chat_handoffs WHERE revision=?').run(row.revision);
++  })();
++}
++
+ function queuedMessage(id, principal) {
+-  return journal().prepare('SELECT * FROM ig_chat_queue WHERE session=? AND principal=?').get(id, JSON.stringify(principal));
++  const db = journal();
++  const owner = JSON.stringify(principal);
++  return db.prepare(`SELECT saved.*, rounds.actor, rounds.request FROM ig_chat_handoffs saved
++    JOIN ig_session_rounds rounds USING(revision)
++    WHERE saved.session=? AND saved.principal=? AND rounds.outcome IS NOT NULL
++    ORDER BY saved.revision LIMIT 1`).get(id,owner)
++    ?? db.prepare('SELECT * FROM ig_chat_queue WHERE session=? AND principal=?').get(id,owner);
+ }
+ 
+ export function enqueueChat(data, principal, client, images) {
+@@ -208,6 +229,10 @@ function changeQueued(data, principal, run) {
+   }
+   const db = journal();
+   db.transaction(() => {
++    if (queued.revision != null) {
++      db.prepare('DELETE FROM ig_chat_handoffs WHERE revision=?').run(queued.revision);
++      return;
++    }
+     db.prepare('INSERT OR IGNORE INTO ig_round_rejections(session,actor,request,error) VALUES (?,?,?,?)')
+       .run(data.sessionId, queued.actor, queued.request, 'QUEUE_CANCELLED');
+     db.prepare('DELETE FROM ig_chat_queue WHERE session=? AND request=?').run(data.sessionId, queued.request);
+@@ -225,13 +250,16 @@ export function startRound(id, principal, client, side, request, scope, hasNativ
+   const token = randomUUID();
+   const db = journal();
+   db.transaction(() => {
++    const actor = hash(JSON.stringify([principal,client]));
++    const row = db.prepare('INSERT INTO ig_session_rounds(session,token,actor,request,side) VALUES (?,?,?,?,?)')
++      .run(id,token,actor,request,side);
+     if (queuedFrom) {
+-      const claim = db.prepare('DELETE FROM ig_chat_queue WHERE session=? AND actor=? AND request=? AND parent=?')
+-        .run(id, hash(JSON.stringify([principal,client])), request, queuedFrom);
+-      if (!claim.changes) throw Error('STALE_QUEUE');
++      const claim = db.prepare(`DELETE FROM ig_chat_queue WHERE session=? AND actor=? AND request=? AND parent=?
++        RETURNING principal,parent,content,images`).get(id,actor,request,queuedFrom);
++      if (!claim) throw Error('STALE_QUEUE');
++      db.prepare('INSERT INTO ig_chat_handoffs(revision,session,principal,parent,content,images) VALUES (?,?,?,?,?,?)')
++        .run(row.lastInsertRowid,id,claim.principal,claim.parent,claim.content,claim.images);
+     }
+-    const row = db.prepare('INSERT INTO ig_session_rounds(session,token,actor,request,side) VALUES (?,?,?,?,?)')
+-      .run(id,token,hash(JSON.stringify([principal,client])),request,side);
+     db.prepare('INSERT INTO ig_round_boundaries(revision,native,offset,resume) VALUES (?,?,?,?)')
+       .run(row.lastInsertRowid,scope.nativeId,scope.offset,Number(scope.resume));
+   })();
+@@ -303,8 +331,7 @@ export async function finishRound(run, outcome, sync, onCommit) {
+       const result = await sync();
+       if (outcome === 'completed' && !result.hasConversation) outcome = 'error';
+       status = run.stopped ? 'stopped' : outcome;
+-      journal().prepare('UPDATE ig_session_rounds SET outcome=?,pid=NULL WHERE session=? AND token=?')
+-        .run(status, run.id, run.token);
++      settleRound(run.id,run.token,status,result);
+       live.delete(run.id);
+       roundEvents.emit('commit', run.id, result, status, run);
+       break;
+diff --git a/server/modules/websocket/tests/round-restart.test.js b/server/modules/websocket/tests/round-restart.test.js
+index 01e1dca..c0c9fd6 100644
+--- a/server/modules/websocket/tests/round-restart.test.js
++++ b/server/modules/websocket/tests/round-restart.test.js
+@@ -108,6 +108,38 @@ test('missing history, live work, ambiguous journals and ownership receipts neve
+   assert.throws(() => runnable(id), /transcript unavailable/);
+ });
+ 
++for (const written of [false,true]) {
++  test('restarting during a chat handoff recovers only unrecorded input: '+written, async () => {
++    const editor = randomUUID();
++    const id = sessionsDb.createAppSession(randomUUID(),'claude',project);
++    const scope = runnable(id);
++    const first = startRound(id,'test',editor,'chat',randomUUID(),scope);
++    bindNative(scope);
++    const file = path.join(library,scope.nativeId+'.jsonl');
++    const record = (role,content) => JSON.stringify({sessionId:scope.nativeId,type:role,message:{role,content}})+'\n';
++    fs.writeFileSync(file,record('user','first')+record('assistant','done'));
++    const queued = {sessionId:id,content:'follow-up',clientId:editor,roundId:first.token,requestId:randomUUID()};
++    const {enqueueChat} = await import('../services/session-rounds.js');
++    enqueueChat(queued,'test',editor,[]);
++    await finishRound(first,'completed',()=>syncTranscript(scope));
++    startRound(id,'test',editor,'chat',queued.requestId,runnable(id),undefined,first.token);
++    if (written) fs.appendFileSync(file,record('user',queued.content));
++    const before = fs.readFileSync(file);
++    const fresh = await import('../services/session-rounds.js?restart='+id);
++    let state;
++    const close = fresh.observe(id,'test',editor,value=>{ state=value; });
++    try {
++      for (let attempt=0;attempt<100 && state.phase!=='idle';attempt++)
++        await new Promise(resolve=>setTimeout(resolve,20));
++      assert.equal(state.phase,'idle');
++      assert.equal(state.queued?.content,written ? undefined : queued.content);
++      assert(!state.queued?.automatic);
++      assert.deepEqual(fs.readFileSync(file),before);
++      assert.equal(db.prepare('SELECT count(*) AS total FROM ig_session_rounds WHERE session=?').get(id).total,2);
++    } finally { close(); }
++  });
++}
++
+ test('personal migration does not claim an iGemini draft after a failed first turn', async () => {
+   const id = await failedStart('chat');
+   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='ig_copy_policy'").get()) {
+diff --git a/server/modules/websocket/tests/round-transcript-boundary.test.js b/server/modules/websocket/tests/round-transcript-boundary.test.js
+index 6e44e97..9ec60a7 100644
+--- a/server/modules/websocket/tests/round-transcript-boundary.test.js
++++ b/server/modules/websocket/tests/round-transcript-boundary.test.js
+@@ -66,7 +66,7 @@ test('native prompt ownership follows the parent chain even when the CLI flushes
+     const turn = menuTurn();
+     append(...order.map(index=>turn[index]));
+     const before = fs.readFileSync(file);
+-    const expected = {hasConversation:true,offset:before.length,
++    const expected = {hasConversation:true,userRecorded:true,offset:before.length,
+       text:'user> prompt\nassistant> AskUserQuestion {}\nuser> choice\nassistant> final'};
+     assert.deepEqual(await syncTranscript(scope,completed),expected);
+     assert.deepEqual(fs.readFileSync(file),before);
+@@ -331,6 +331,6 @@ test('a trusted interruption splits two already flushed turns at the marker newl
+   assert.equal(first.text,'user> 第一问\nassistant> 部分回答\nuser> [Request interrupted by user]');
+   const nextScope = {...scope,offset:first.offset};
+   const next = await syncTranscript(nextScope,{...completed,stopAtInterruption:true});
+-  assert.deepEqual(next,{hasConversation:true,text:'user> 下一问\nassistant> final',offset:end});
++  assert.deepEqual(next,{hasConversation:true,userRecorded:true,text:'user> 下一问\nassistant> final',offset:end});
+   await assert.rejects(syncTranscript(nextScope,{...completed,lastAssistant:'not final',stopAtInterruption:true}),/final native message/);
+ });
+diff --git a/server/modules/websocket/tests/session-rounds.test.js b/server/modules/websocket/tests/session-rounds.test.js
+index d805951..4516e46 100644
+--- a/server/modules/websocket/tests/session-rounds.test.js
++++ b/server/modules/websocket/tests/session-rounds.test.js
+@@ -68,13 +68,14 @@ after(async () => {
+   fs.rmSync(temp,{recursive:true,force:true});
+ });
+ 
+-function queueFixture() {
++function queueFixture(failBeforeWrite = false) {
+   const id = makeSession();
+   const starts = [];
+   const worker = async (content, options, writer) => {
+     const gate = Promise.withResolvers();
+     starts.push({content, options, writer, finish:gate.resolve});
+     const exitCode = await gate.promise;
++    if (failBeforeWrite && starts.length === 2) throw Error('Fixture: worker failed before recording the prompt');
+     const nativeId = options.roundRuntime.nativeId;
+     const file = path.join(config,'projects',project.replace(/[^a-z0-9-]/gi,'-'),nativeId+'.jsonl');
+     fs.mkdirSync(path.dirname(file),{recursive:true});
+@@ -88,6 +89,45 @@ function queueFixture() {
+   return {id, owner, starts, queued, worker};
+ }
+ 
++for (const withNext of [false,true]) {
++  test('queue: failed launch keeps an unsent draft without replay; later queue: '+withNext,async () => {
++    const {id,owner,starts,queued,worker} = queueFixture(true);
++    owner.frame('chat.queue',queued);
++    starts[0].finish(0);
++    await until(()=>starts.length===2,'queued handoff');
++    assert(!owner.state().queued);
++    const third = {requestId:randomUUID(),roundId:owner.state().roundId,content:'third'};
++    if (withNext) owner.frame('chat.queue',third);
++    starts[1].finish(1);
++    await until(()=>!isSessionRunning(id),'launch failure');
++    const back = chat(id,'chat',worker,owner.client);
++    assert.equal(back.state().outcome,'error');
++    assert.equal(back.state().queued?.content,'second');
++    assert.equal(back.state().queued.automatic,false);
++    back.frame('chat.queue',queued);
++    assert.equal(starts.length,2);
++    back.frame('round.removeQueued',{queuedId:queued.requestId});
++    if (withNext) {
++      assert.equal(back.state().queued.content,'third');
++      assert.equal(back.state().queued.automatic,false);
++      back.frame('round.removeQueued',{queuedId:third.requestId});
++    }
++    assert(!back.state().queued);
++    assert.equal(starts.length,2);
++  });
++}
++
++test('queue: a recorded prompt is not restored after a failed response',async () => {
++  const {id,owner,starts,queued} = queueFixture();
++  owner.frame('chat.queue',queued);
++  starts[0].finish(0);
++  await until(()=>starts.length===2,'handoff');
++  starts[1].finish(1);
++  await until(()=>!isSessionRunning(id),'worker exit');
++  assert.equal(owner.state().outcome,'error');
++  assert(!owner.state().queued);
++});
++
+ test('queue: owner only, one slot, atomic handoff, replay and no idle window for Shell',async () => {
+   const {id, owner, starts, queued, worker} = queueFixture();
+   const peer = chat(id,'shell',worker);
+diff --git a/src/components/chat/hooks/useChatComposerState.ts b/src/components/chat/hooks/useChatComposerState.ts
+index 2b15789..c648ec8 100644
+--- a/src/components/chat/hooks/useChatComposerState.ts
++++ b/src/components/chat/hooks/useChatComposerState.ts
+@@ -13,7 +13,7 @@ import { authenticatedFetch } from '../../../utils/api';
+ import { newRequestId, type QueuedMessage, type RoundObserver } from '../../session-rounds/roundObserver';
+ import { readChatAttempt, saveChatAttempt, clearChatAttempt } from '../../session-rounds/chatAttempt';
+ import { reserveShellDraft } from '../../standalone-shell/draftSession';
+-import { useComposerDraft } from '../../session-rounds/useComposerDraft';
++import { queuedFiles, useComposerDraft } from '../../session-rounds/useComposerDraft';
+ import { grantClaudeToolPermission } from '../utils/chatPermissions';
+ import {
+   clearQueuedMessage,
+@@ -195,7 +195,8 @@ export function useChatComposerState({
+   setIsUserScrolledUp,
+ }: UseChatComposerStateArgs) {
+   const sessionKey = selectedSession?.id || currentSessionId || null;
+-  const { key: draftKey, input, setInput, attachedImages, setAttachedImages, saveSelection, restoreSelection, alternatives, selectRevision, saveFailed } = useComposerDraft(selectedProject?.projectId, sessionKey);
++  const { key: draftKey, input, setInput, attachedImages, setAttachedImages, saveSelection, restoreSelection, alternatives,
++    selectRevision, saveFailed, adoptQueued, restoringUploads, missingUpload } = useComposerDraft(selectedProject?.projectId, sessionKey);
+   const activeDraft = useRef<string | null>(draftKey);
+   activeDraft.current = draftKey;
+   useEffect(() => {
+@@ -674,6 +675,7 @@ export function useChatComposerState({
+     ) => {
+       event.preventDefault();
+       const currentInput = inputValueRef.current;
++      if (restoringUploads || missingUpload) return;
+       const afterRound = round.queueTarget();
+       if (!currentInput.trim() || !selectedProject || (!afterRound && !round.canStart()) || preparing.current.has(draftKey)) {
+         return;
+@@ -837,7 +839,7 @@ export function useChatComposerState({
+     },
+     [
+       selectedSession,
+-      round, draftKey, receiptKey, setInput, setAttachedImages,
++      round, draftKey, receiptKey, setInput, setAttachedImages, restoringUploads, missingUpload,
+       attachedImages,
+       buildSendOptions,
+       currentSessionId,
+@@ -871,20 +873,16 @@ export function useChatComposerState({
+     preparing.current.add(draftKey);
+     setPreparingKey(draftKey);
+     try {
+-      if (queuedDraft.images.length && queuedDraft.automatic && queuedDraft.requestId &&
++      if (queuedDraft.automatic && queuedDraft.requestId &&
+           !(await round.changeQueued('round.pauseQueued', queuedDraft.requestId))) return;
+-      const files = await Promise.all(queuedDraft.images.map(async image => {
+-        const filename = image.path.split(/[\\/]/).pop()!;
+-        const response = await authenticatedFetch('/api/assets/images/' + encodeURIComponent(filename));
+-        if (!response.ok) throw Error('Image unavailable');
+-        const blob = await response.blob();
+-        return new File([blob], image.name || filename, { type: image.mimeType || blob.type });
+-      }));
+-      if (activeDraft.current !== draftKey || !(await deleteQueuedDraft())) return;
+-      setInput(queuedDraft.content);
+-      setAttachedImages(files);
++      const files = await queuedFiles(queuedDraft.images);
++      if (activeDraft.current !== draftKey || !round.canEditDraft()) return;
++      const current = round.snapshot().state?.queued;
++      if (queuedDraft.requestId && (current?.requestId !== queuedDraft.requestId || current.automatic)) return;
++      if (!adoptQueued(queuedDraft,files)) return;
++      inputValueRef.current = queuedDraft.content;
++      await deleteQueuedDraft();
+       if (activeDraft.current === draftKey) {
+-        inputValueRef.current = queuedDraft.content;
+         textareaRef.current?.focus();
+       }
+     } catch {
+@@ -893,7 +891,7 @@ export function useChatComposerState({
+       preparing.current.delete(draftKey);
+       setPreparingKey(current => current === draftKey ? null : current);
+     }
+-  }, [queuedDraft, draftKey, attachedImages, deleteQueuedDraft, round, setInput, setAttachedImages]);
++  }, [queuedDraft, draftKey, attachedImages, deleteQueuedDraft, round, adoptQueued]);
+ 
+   // A voice transcript either fills the input (to edit before sending) or, when the
+   // user tapped "stop and send", is submitted straight away. Mirror the value into
+@@ -1056,7 +1054,7 @@ export function useChatComposerState({
+ 
+   return {
+     saveSelection,
+-    preparingSend: preparingKey === draftKey,
++    preparingSend: preparingKey === draftKey || restoringUploads,
+     alternatives, selectRevision, saveFailed,
+     input,
+     setInput,
+@@ -1086,7 +1084,7 @@ export function useChatComposerState({
+     isDragActive,
+     openImagePicker: open,
+     handleSubmit,
+-    queueNotice,
++    queueNotice: missingUpload ? 'imageError' : queueNotice,
+     queuedDraft,
+     editQueuedDraft,
+     deleteQueuedDraft,
+diff --git a/src/components/session-rounds/useComposerDraft.ts b/src/components/session-rounds/useComposerDraft.ts
+index 1faabf2..31802fc 100644
+--- a/src/components/session-rounds/useComposerDraft.ts
++++ b/src/components/session-rounds/useComposerDraft.ts
+@@ -1,10 +1,23 @@
+ import { useCallback, useEffect, useMemo, useState, type SetStateAction } from 'react';
+ import { useAuth } from '../auth/context/AuthContext';
+-import { newRequestId } from './roundObserver';
++import { newRequestId, type QueuedMessage } from './roundObserver';
++import { authenticatedFetch } from '../../utils/api';
++
++export async function queuedFiles(images: QueuedMessage['images']) {
++  return Promise.all(images.map(async image => {
++    const filename = image.path.split(/[\\/]/).pop()!;
++    const response = await authenticatedFetch('/api/assets/images/' + encodeURIComponent(filename));
++    if (!response.ok) throw Error('Image unavailable');
++    const blob = await response.blob();
++    return new File([blob], image.name || filename, { type: image.mimeType || blob.type });
++  }));
++}
++
++const imageKey = (revision: string) => 'igemini.queue.uploads:' + revision;
+ 
+ type Account = string | number | null | undefined;
+ type Selection = { start: number; end: number; direction: 'forward' | 'backward' | 'none' };
+-type Draft = { text: string; images: File[]; revision: string; fork?: string; selection?: Selection; failed?: boolean };
++type Draft = { text: string; images: File[]; revision: string; uploads?: string; fork?: string; selection?: Selection; failed?: boolean };
+ const drafts = new Map<string, Draft>();
+ const draftKey = (account: Account, projectId?: string, sessionId?: string | null) =>
+   JSON.stringify(['igemini.chat.draft', account == null ? null : String(account), projectId, sessionId || null]);
+@@ -33,10 +46,18 @@ function store(key: string, draft: Draft, text: string, durable: boolean) {
+   if (durable) {
+     try {
+       const next = text ? prefix(key) + Date.now() + ':' + newRequestId() + (draft.fork ? '#' + draft.fork : '') : '';
++      const uploads = draft.uploads;
++      if (next && uploads) localStorage.setItem(imageKey(next), uploads);
+       if (next) localStorage.setItem(next, text);
+-      if (previous) localStorage.removeItem(previous);
++      if (previous) {
++        if (uploads) localStorage.removeItem(imageKey(previous));
++        localStorage.removeItem(previous);
++      }
+       draft.revision = next;
+-      if (!next) draft.fork = undefined;
++      if (!next) {
++        draft.fork = undefined;
++        draft.uploads = undefined;
++      }
+     } catch { draft.failed = true; }
+   }
+   try {
+@@ -68,6 +89,7 @@ function load(account: Account, projectId?: string, sessionId?: string | null) {
+       if (id) {
+         draft.revision = id;
+         draft.text = localStorage.getItem(id) ?? draft.text;
++        draft.uploads = localStorage.getItem(imageKey(id)) ?? undefined;
+         const [token, parent] = id.slice(prefix(key).length).split('#');
+         draft.fork = (remembered === id && parent) || token;
+       }
+@@ -125,6 +147,7 @@ export function useComposerDraft(projectId?: string, sessionId?: string | null)
+       if (draft.failed) { render(count => count + 1); return; }
+     }
+     draft.revision = id;
++    draft.uploads = localStorage.getItem(imageKey(id)) ?? undefined;
+     draft.fork = revisionToken(key, id);
+     draft.text = text;
+     draft.selection = undefined;
+@@ -145,10 +168,53 @@ export function useComposerDraft(projectId?: string, sessionId?: string | null)
+     store(key, draft, text, durable);
+     render(count => count + 1);
+   }, [key, draft, durable]);
++  const adoptQueued = useCallback((queued: Pick<QueuedMessage,'content'|'images'>, files: File[]) => {
++    if (!durable || draft.text || draft.images.length) return false;
++    const staged: Draft = { text: queued.content, images: files, revision: prefix(key) + Date.now() + ':' + newRequestId() };
++    try {
++      if (files.length) {
++        staged.uploads = JSON.stringify(queued.images.map(image => ({ ...image, path: image.path.split(/[\\/]/).pop() })));
++        localStorage.setItem(imageKey(staged.revision), staged.uploads);
++      }
++      localStorage.setItem(staged.revision, staged.text);
++    } catch {
++      try { localStorage.removeItem(imageKey(staged.revision)); } catch {}
++      draft.failed = true;
++      render(count => count + 1);
++      return false;
++    }
++    Object.assign(draft,staged,{ failed:false, fork:undefined, selection:undefined });
++    try {
++      sessionStorage.setItem(key,draft.text);
++      sessionStorage.setItem(key + ':revision',draft.revision);
++    } catch {}
++    render(count => count + 1);
++    return true;
++  }, [durable,key,draft]);
++  const revision = draft.revision;
++  const uploads = !draft.images.length && draft.uploads;
++  const [missingUpload,setMissingUpload] = useState<string | null>(null);
++  useEffect(() => {
++    if (!uploads) return;
++    let active = true;
++    Promise.resolve().then(() => queuedFiles(JSON.parse(uploads))).then(files => {
++      if (active && draft.revision === revision && !draft.images.length) {
++        draft.images = files;
++        render(count => count + 1);
++      }
++    }).catch(() => { if (active) setMissingUpload(revision); });
++    return () => { active = false; };
++  },[draft,revision,uploads]);
+   const setAttachedImages = useCallback((change: SetStateAction<File[]>) => {
+-    draft.images = typeof change === 'function' ? change(draft.images) : change;
++    const files = typeof change === 'function' ? change(draft.images) : change;
++    if (files !== draft.images && draft.uploads) {
++      draft.uploads = undefined;
++      try { localStorage.removeItem(imageKey(draft.revision)); } catch {}
++    }
++    draft.images = files;
+     render(count => count + 1);
+   }, [draft]);
+   return { key, input: draft.text, attachedImages: draft.images, setInput, setAttachedImages, saveSelection, restoreSelection,
++    adoptQueued, restoringUploads: Boolean(uploads && missingUpload !== revision), missingUpload: Boolean(uploads && missingUpload === revision),
+     alternatives: alternatives.map(id => ({ id, preview: (localStorage.getItem(id) ?? '').slice(0, 64) })), selectRevision, saveFailed: draft.failed };
+ }
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index 6531196..4332f9d 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -152,6 +152,10 @@ test('queue: owner can enqueue, edit and cancel, never flushes drafts or a dupli
+   assert.equal(frames('chat.queue').length,1);
+   await composer.fill('');
+   await button('Edit queued message').click();
++  const pause = await until(()=>frames('round.pauseQueued')[0]);
++  assert.equal(frames('round.removeQueued').length,0);
++  publish({...active,queued:{...queued,automatic:false}});
++  ack(pause);
+   const edit = await until(()=>frames('round.removeQueued')[0]);
+   assert.equal(edit.frame.queuedId,queued.requestId);
+   publish(active);
+@@ -178,6 +182,39 @@ test('queue: owner can enqueue, edit and cancel, never flushes drafts or a dupli
+   assert.equal(frames('round.stop').length,0);
+ });
+ 
++for (const loss of ['pause','remove','storage']) {
++  test('queue: edit survives loss of '+loss+' without automatic resubmission', async context => {
++    const {page,requests,publish,send,sessionId} = await openApp(context);
++    const active = {phase:'running',side:'chat',roundId:'edit-parent',isOwner:true,ownerConnected:true};
++    const queued = {requestId:'saved-followup',content:'restore my follow-up',images:[],automatic:true};
++    const input = page.locator('[data-round-chat] textarea:visible');
++    const button = page.getByRole('button',{name:'Edit queued message'});
++    const frame = type => requests.find(entry=>entry.frame.type===type);
++    publish({...active,queued});
++    await button.click();
++    const pause = await until(()=>frame('round.pauseQueued'));
++    publish({...active,queued:{...queued,automatic:false}});
++    if (loss === 'storage') await page.evaluate(()=>{
++      Storage.prototype.setItem = () => {throw Error('fixture storage unavailable')};
++    });
++    if (loss !== 'pause') {
++      send(pause.peer,{kind:'round_ack',sessionId,requestId:pause.frame.requestId,accepted:true});
++      if (loss === 'remove') {
++        await until(()=>frame('round.removeQueued'));
++        publish(active);
++      } else {
++        await until(()=>input.isEditable());
++        assert(!frame('round.removeQueued'));
++      }
++    }
++    await page.reload();
++    await until(()=>input.isEditable());
++    if (loss === 'remove') assert.equal(await input.inputValue(),queued.content);
++    else await button.waitFor();
++    assert(!frame('chat.send') && !frame('chat.queue'));
++  });
++}
++
+ test('queue: cancelling during a question neither answers nor stops the current turn', async testContext => {
+   const {page,requests,publish,send,sessionId} = await openApp(testContext);
+   const waiting = {phase:'waiting',side:'chat',roundId:'chat-wait',isOwner:true,ownerConnected:true,
+@@ -221,6 +258,8 @@ test('queue: editing pauses delivery before loading images, leaves the draft int
+   publish(active);
+   ack(remove);
+   await page.locator('img[alt="test.png"]').waitFor();
++  await page.reload();
++  await page.locator('img[alt="test.png"]').waitFor();
+   assert.equal(await page.locator('[data-round-chat] textarea:visible').inputValue(),'with image');
+   assert(!frame('chat.queue') && !frame('chat.send'));
+ });

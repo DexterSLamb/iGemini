@@ -53,7 +53,7 @@ cn.LicenseLabel3=您必须同意本协议条款，才能继续安装。
 
 [Files]
 Source: "python-manifest.py"; Flags: dontcopy
-Source: "{#StageDir}\runtime\python.sha256"; Flags: dontcopy
+Source: "{#StageDir}\runtime\python.sha256"; DestDir: "{app}\runtime"; Flags: ignoreversion
 ; 主体：装 staging\* 到 {app}，但排除 branding\（那是装界面用的图，不进安装目录）
 Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "branding\*,\runtime\python.sha256,\run-server.ps1"; Flags: recursesubdirs createallsubdirs ignoreversion
 Source: "{#StageDir}\run-server.ps1"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: VerifyPythonRuntime
@@ -73,7 +73,7 @@ Name: "{group}\{#AppName}";       Filename: "{app}\shell\iGemini.exe"; IconFilen
 ; 登录自启：启动文件夹快捷方式 → wscript 跑 launcher.vbs（VBS 以隐藏窗口起 powershell→run-server）。
 ; 为什么不直接 powershell -WindowStyle Hidden：它藏不住 powershell 自己的主控制台窗（先建窗再隐藏的老毛病），
 ; 用户会看到一个常驻命令窗；wscript + VBS 的 Run(cmd,0,False) 从一开始就真隐藏、连子进程一起隐。卸载随 [Icons] 清除。
-Name: "{userstartup}\iGemini-Web"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\launcher.vbs"""; IconFilename: "{app}\shell\igemini.ico"; Comment: "iGemini 网页服务登录自启"
+Name: "{userstartup}\iGemini-Web"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\launcher.vbs"""; IconFilename: "{app}\shell\igemini.ico"; Comment: "iGemini 网页服务登录自启"; Check: PythonReady
 
 [Run]
 ; key 在【安装前】的填 key 页已写入 .config，所以这里起服务即带着 key。

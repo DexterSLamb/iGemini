@@ -10,6 +10,10 @@ $Log = Join-Path $env:TEMP 'iGemini-web.log'
 function Note($m){ "$(Get-Date -Format 'HH:mm:ss')  $m" | Tee-Object -FilePath $Log -Append | Out-Null }
 Note "[计时] ===== run-server 启动 ====="   # 诊断启动耗时：本行→[计时]环境就绪=env+chmod；→backend=其余；backend→CloudCLI Ready=node 服务本体
 $App     = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (Test-Path -LiteralPath (Join-Path $App 'runtime\python.sha256') -ErrorAction Stop) {
+  Note 'Embedded Python verification is incomplete. Run iGemini Setup again.'
+  exit 10
+}
 $Node    = Join-Path $App 'runtime\node'
 $Python  = Join-Path $App 'runtime\python'
 $Pandoc  = Join-Path $App 'runtime\pandoc'

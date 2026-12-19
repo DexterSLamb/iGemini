@@ -50,7 +50,6 @@ begin
   Problem := PythonUpgradeError;
   if Problem <> '' then RaiseException(Problem);
   ExtractTemporaryFile('python-manifest.py');
-  ExtractTemporaryFile('python.sha256');
   if DirExists(PythonRoot) then begin
     if not RenameFile(PythonRoot, PythonPrevious) then
       RaiseException(PythonText('Close applications using iGemini Python and retry: ', '请关闭使用 iGemini Python 的程序后重试：') + PythonRoot);
@@ -67,9 +66,11 @@ begin
   WizardForm.StatusLabel.Caption := PythonText('Verifying iGemini Python...', '正在校验 iGemini 的 Python 运行时…');
   PythonVerified := Exec(PythonRoot + '\python.exe',
     '-IBS "' + ExpandConstant('{tmp}\python-manifest.py') + '" verify "' +
-    PythonRoot + '" "' + ExpandConstant('{tmp}\python.sha256') + '"',
+    PythonRoot + '" "' + ExpandConstant('{app}\runtime\python.sha256') + '"',
     ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ReturnCode) and (ReturnCode = 0);
   Log(Format('Embedded Python verification exit code: %d', [ReturnCode]));
+  if PythonVerified then
+    PythonVerified := DeleteFile(ExpandConstant('{app}\runtime\python.sha256'));
 end;
 
 procedure RollbackPythonUpgrade;

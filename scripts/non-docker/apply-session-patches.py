@@ -28,6 +28,7 @@ PATCHES = (
     "100-chat-queue.patch",
     "105-native-transcript-order.patch",
     "110-terminal-viewport-lifecycle.patch",
+    "115-queue-recovery.patch",
 )
 
 
