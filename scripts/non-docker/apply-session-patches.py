@@ -29,6 +29,7 @@ PATCHES = (
     "105-native-transcript-order.patch",
     "110-terminal-viewport-lifecycle.patch",
     "115-queue-recovery.patch",
+    "120-long-sessions.patch",
 )
 
 

@@ -1,0 +1,2409 @@
+diff --git a/server/index.js b/server/index.js
+index a6c67f5..7c99b65 100755
+--- a/server/index.js
++++ b/server/index.js
+@@ -15,6 +15,7 @@ import Database from 'better-sqlite3';
+ 
+ import { AppError, WORKSPACES_ROOT, getOpenCodeDatabasePath, validateWorkspacePath } from '@/shared/utils.js';
+ import { closeSessionsWatcher, initializeSessionsWatcher } from '@/modules/providers/index.js';
++import { latestUsage } from './modules/websocket/services/history-window.js';
+ import { createWebSocketServer } from '@/modules/websocket/index.js';
+ 
+ import { getConnectableHost } from '../shared/networkHosts.js';
+@@ -1106,7 +1107,7 @@ app.get('/api/projects/:projectId/sessions/:sessionId/token-usage', authenticate
+         // Read and parse the JSONL file
+         let fileContent;
+         try {
+-            fileContent = await fsPromises.readFile(jsonlPath, 'utf8');
++            fileContent = await latestUsage(safeSessionId, jsonlPath, providerNativeSessionId);
+         } catch (error) {
+             if (error.code === 'ENOENT') {
+                 return res.status(404).json({ error: 'Session file not found', path: jsonlPath });
+diff --git a/server/modules/providers/list/claude/claude-sessions.provider.ts b/server/modules/providers/list/claude/claude-sessions.provider.ts
+index 207dd01..39ed960 100644
+--- a/server/modules/providers/list/claude/claude-sessions.provider.ts
++++ b/server/modules/providers/list/claude/claude-sessions.provider.ts
+@@ -1,4 +1,5 @@
+ import fs from 'node:fs';
++import { historyWindow } from '../../../websocket/services/history-window.js';
+ import { openCommittedTranscript } from '../../../websocket/services/round-transcript-reader.js';
+ import fsp from 'node:fs/promises';
+ import path from 'node:path';
+@@ -107,6 +108,7 @@ async function getSessionMessages(
+   providerSessionId: string,
+   limit: number | null,
+   offset: number,
++  pageRows?: AnyRecord[],
+ ): Promise<ClaudeHistoryMessagesResult> {
+   try {
+     // The DB row is keyed by the app-facing session id, while the JSONL rows
+@@ -118,30 +120,30 @@ async function getSessionMessages(
+     }
+ 
+     const projectDir = path.dirname(jsonLPath);
+-    const files = await fsp.readdir(projectDir);
+-    const agentFiles = files.filter((file) => file.endsWith('.jsonl') && file.startsWith('agent-'));
+ 
+-    const messages: AnyRecord[] = [];
++    const messages: AnyRecord[] = pageRows ?? [];
+     const agentToolsCache = new Map<string, AnyRecord[]>();
+ 
+-    const fileStream = openCommittedTranscript(sessionId,jsonLPath);
+-    const rl = readline.createInterface({
+-      input: fileStream,
+-      crlfDelay: Infinity,
+-    });
++    if (!pageRows) {
++      const fileStream = openCommittedTranscript(sessionId,jsonLPath);
++      const rl = readline.createInterface({
++        input: fileStream,
++        crlfDelay: Infinity,
++      });
+ 
+-    for await (const line of rl) {
+-      if (!line.trim()) {
+-        continue;
+-      }
++      for await (const line of rl) {
++        if (!line.trim()) {
++          continue;
++        }
+ 
+-      try {
+-        const entry = JSON.parse(line) as AnyRecord;
+-        if (entry.sessionId === providerSessionId) {
+-          messages.push(entry);
++        try {
++          const entry = JSON.parse(line) as AnyRecord;
++          if (entry.sessionId === providerSessionId) {
++            messages.push(entry);
++          }
++        } catch {
++          // Skip malformed JSONL lines that can happen during concurrent writes.
+         }
+-      } catch {
+-        // Skip malformed JSONL lines that can happen during concurrent writes.
+       }
+     }
+ 
+@@ -153,6 +155,7 @@ async function getSessionMessages(
+       }
+     }
+ 
++    const agentFiles = agentIds.size ? await fsp.readdir(projectDir) : [];
+     for (const agentId of agentIds) {
+       const agentFileName = `agent-${agentId}.jsonl`;
+       if (!agentFiles.includes(agentFileName)) {
+@@ -176,6 +179,7 @@ async function getSessionMessages(
+       }
+     }
+ 
++    if (pageRows) return messages;
+     const sortedMessages = messages.sort(
+       (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime(),
+     );
+@@ -198,6 +202,7 @@ async function getSessionMessages(
+       limit,
+     };
+   } catch (error) {
++    if (pageRows) throw error;
+     console.error(`Error reading messages for session ${sessionId}:`, error);
+     return limit === null ? [] : { messages: [], total: 0, hasMore: false };
+   }
+@@ -589,12 +594,16 @@ export class ClaudeSessionsProvider implements IProviderSessions {
+     const { limit = null, offset = 0 } = options;
+     const providerSessionId = options.providerSessionId ?? sessionId;
+ 
++    const file = sessionsDb.getSessionById(sessionId)?.jsonl_path;
++    const window = file && limit != null && limit > 0 && limit <= 1000
++      ? await historyWindow(sessionId, file, providerSessionId, limit, offset,
++        (row: AnyRecord) => this.normalizeMessage(row, sessionId))
++      : null;
+     let result: ClaudeHistoryResult;
+     try {
+-      // Load full history first so `total` reflects frontend-normalized messages,
+-      // not raw JSONL records.
+-      result = await getSessionMessages(sessionId, providerSessionId, null, 0);
++      result = await getSessionMessages(sessionId, providerSessionId, null, 0, window?.rows);
+     } catch (error) {
++      if (window) throw error;
+       const message = error instanceof Error ? error.message : String(error);
+       console.warn(`[ClaudeProvider] Failed to load session ${sessionId}:`, message);
+       return { messages: [], total: 0, hasMore: false, offset: 0, limit: null };
+@@ -619,8 +628,11 @@ export class ClaudeSessionsProvider implements IProviderSessions {
+     }
+ 
+     const normalized: NormalizedMessage[] = [];
+-    for (const raw of rawMessages) {
+-      normalized.push(...this.normalizeMessage(raw, sessionId));
++    if (window) {
++      const groups = rawMessages.map(raw => this.normalizeMessage(raw, sessionId));
++      for (const [group, part] of window.indices) normalized.push(groups[group][part]);
++    } else {
++      for (const raw of rawMessages) normalized.push(...this.normalizeMessage(raw, sessionId));
+     }
+ 
+     for (const msg of normalized) {
+@@ -641,6 +653,7 @@ export class ClaudeSessionsProvider implements IProviderSessions {
+       }
+     }
+ 
++    if (window) return { ...window.meta, messages: normalized };
+     let total = 0;
+     for (const msg of normalized) {
+       if (msg.kind !== 'tool_result') {
+diff --git a/server/modules/websocket/services/history-window.js b/server/modules/websocket/services/history-window.js
+new file mode 100644
+index 0000000..9251818
+--- /dev/null
++++ b/server/modules/websocket/services/history-window.js
+@@ -0,0 +1,172 @@
++import fs from 'node:fs';
++import { randomUUID } from 'node:crypto';
++import { committedBoundary, publishedRevision } from './session-rounds.js';
++
++const indexes = new Map();
++const loading = new Map();
++const maxEntries = 8;
++const maxRows = 250000;
++
++function openSnapshot(id, file) {
++  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
++  try {
++    const stat = fs.fstatSync(fd);
++    if (!stat.isFile() || stat.nlink !== 1) throw Error('Unmanaged Claude transcript');
++    const boundary = committedBoundary(id);
++    const end = boundary ?? stat.size;
++    if (end > stat.size) throw Error('History boundary changed');
++    return {fd, end, revision: publishedRevision(id), identity: [stat.dev,stat.ino,stat.birthtimeMs].join(':'),
++      stamp: boundary == null ? stat.mtimeMs : null};
++  } catch (error) { fs.closeSync(fd); throw error; }
++}
++
++async function readAt(fd, start, length) {
++  const data = Buffer.allocUnsafe(length);
++  for (let done = 0; done < length;) {
++    const count = await new Promise((resolve,reject) => fs.read(fd,data,done,length-done,start+done,
++      (error,size) => error ? reject(error) : resolve(size)));
++    if (!count) throw Error('Transcript changed during read');
++    done += count;
++  }
++  return data;
++}
++
++async function scan(snapshot, previous, native, normalize) {
++  const {fd,end,revision,identity,stamp} = snapshot;
++  const append = previous && previous.identity === identity && previous.complete &&
++    previous.end < end && previous.revision < revision;
++  const entries = append ? previous.entries.slice() : [];
++  const results = append ? new Map(previous.results) : new Map();
++  let total = append ? previous.total : 0;
++  let generation = append ? previous.generation : randomUUID();
++  let position = append ? previous.end : 0;
++  let partial = [];
++  let complete = true;
++  function index(buffer) {
++    const start = position;
++    position += buffer.length;
++    complete = buffer[buffer.length - 1] === 10;
++    let raw;
++    try { raw = JSON.parse(buffer.toString('utf8')); } catch { return; }
++    if (raw?.sessionId !== native) return;
++    const reference = { start, size: buffer.length, time: Date.parse(raw.timestamp) || 0 };
++    if (Array.isArray(raw.message?.content)) {
++      for (const part of raw.message.content) {
++        if (part?.type === 'tool_result' && part.tool_use_id) results.set(part.tool_use_id, reference);
++      }
++    }
++    const messages = normalize(raw);
++    for (let part = 0; part < messages.length; part++) {
++      const message = messages[part];
++      if (message.kind !== 'tool_result') total++;
++      entries.push({reference,part,tool:message.kind === 'tool_use' ? message.toolId : null});
++    }
++  }
++  for (let cursor = position; cursor < end;) {
++    const chunk = await readAt(fd,cursor,Math.min(end-cursor,256*1024));
++    cursor += chunk.length;
++    let start = 0;
++    for (;;) {
++      const newline = chunk.indexOf(10,start);
++      if (newline < 0) break;
++      const line = chunk.subarray(start,newline+1);
++      index(partial.length ? Buffer.concat([...partial,line]) : line);
++      partial = [];
++      start = newline+1;
++    }
++    if (start < chunk.length) partial.push(chunk.subarray(start));
++  }
++  if (partial.length) index(Buffer.concat(partial));
++  const oldLength = append ? previous.entries.length : 0;
++  entries.sort((left,right) => left.reference.time-right.reference.time || left.reference.start-right.reference.start);
++  if (oldLength && previous.entries.some((entry,index) => entries[index] !== entry)) generation = randomUUID();
++  return {end,revision,identity,stamp,entries,results,total,generation,complete};
++}
++
++async function lookup(key,snapshot,native,normalize) {
++  const {identity,revision,end,stamp} = snapshot;
++  const prior = indexes.get(key);
++  if (prior && prior.identity === identity && prior.revision === revision && prior.end === end &&
++      (prior.stamp === stamp || stamp == null)) return prior;
++  const version = JSON.stringify([key,identity,revision,end,stamp]);
++  if (loading.has(version)) return loading.get(version);
++  const request = scan(snapshot,prior,native,normalize);
++  loading.set(version,request);
++  try {
++    const index = await request;
++    if (indexes.get(key) === prior) {
++      indexes.delete(key);
++      indexes.set(key,index);
++      let size = 0;
++      for (const item of indexes.values()) size += item.entries.length;
++      while (indexes.size > 1 && (size > maxRows || indexes.size > maxEntries)) {
++        const oldest = indexes.keys().next().value;
++        size -= indexes.get(oldest).entries.length;
++        indexes.delete(oldest);
++      }
++    }
++    return index;
++  } finally { loading.delete(version); }
++}
++
++export async function historyWindow(id,file,native,limit,offset,normalize) {
++  const snapshot = openSnapshot(id,file);
++  try {
++    const index = await lookup(JSON.stringify([id,native,file]),snapshot,native,normalize);
++    const count = index.entries.length;
++    const end = Math.max(0,count-offset);
++    const start = Math.max(0,end-limit);
++    const selected = index.entries.slice(start,end);
++    const references = new Set(selected.map(item => item.reference));
++    for (const item of selected) {
++      const result = index.results.get(item.tool);
++      if (result) references.add(result);
++    }
++    const rows = [];
++    const slots = new Map();
++    for (const ref of references) {
++      const raw = JSON.parse((await readAt(snapshot.fd,ref.start,ref.size)).toString('utf8'));
++      if (raw.sessionId !== native) throw Error('Transcript changed during paging');
++      if (!raw.uuid) raw.uuid = native + ':' + ref.start;
++      slots.set(ref,rows.length);
++      rows.push(raw);
++    }
++    const current = fs.fstatSync(snapshot.fd);
++    if (current.size < snapshot.end || publishedRevision(id) !== snapshot.revision ||
++        (snapshot.stamp != null && current.size === snapshot.end && current.mtimeMs !== snapshot.stamp))
++      throw Error('History advanced during paging');
++    return {rows, indices:selected.map(item => [slots.get(item.reference),item.part]),
++      meta:{revision:index.revision,generation:index.generation,count,total:index.total,hasMore:start>0,offset,limit}};
++  } finally { fs.closeSync(snapshot.fd); }
++}
++
++export async function latestUsage(id,file,native) {
++  const {fd,end} = openSnapshot(id,file);
++  try {
++    let cursor = end;
++    let parts = [];
++    while (cursor) {
++      const start = Math.max(0,cursor-65536);
++      const block = await readAt(fd,start,cursor-start);
++      cursor = start;
++      let stop = block.length;
++      for (;;) {
++        const split = stop ? block.lastIndexOf(10,stop-1) : -1;
++        const head = block.subarray(split+1,stop);
++        if (split < 0 && cursor) { parts.push(head); break; }
++        const line = parts.length ? Buffer.concat([head,...parts.reverse()]) : head;
++        parts = [];
++        if (line.includes('"usage"')) {
++          try {
++            const text = line.toString('utf8');
++            const record = JSON.parse(text);
++            if (record.sessionId === native && record.type === 'assistant' && record.message?.usage) return text;
++          } catch {}
++        }
++        if (split < 0) break;
++        stop = split;
++      }
++    }
++    return '';
++  } finally { fs.closeSync(fd); }
++}
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+index b0822e6..228828c 100644
+--- a/server/modules/websocket/services/round-shell.js
++++ b/server/modules/websocket/services/round-shell.js
+@@ -13,6 +13,7 @@ import { answered, ask, closeStartupOffer, currentRound, finishRound, mayOperate
+   offerStartupTerminal, roundEvents, startRound, validateClient, workerStarted } from './session-rounds.js';
+ import { runnable, bindNative, syncTranscript, hasNativeInterruption } from './round-transcript.js';
+ import { send } from './round-protocol.js';
++import { terminalDelivery } from './terminal-delivery.js';
+ import { ManualTerminalReplay, TurnTerminalReplay } from './round-terminal-replay.js';
+ import { claudeArgs, mainSessionEvent, shellToolHook } from './round-shell-hooks.js';
+ import { privateConfigRoot } from '../../session-copies/ownership.js';
+@@ -27,6 +28,7 @@ const size = (n,fallback) => Number.isInteger(n) && n > 0 && n <= 1000 ? n : fal
+ function broadcast(term,frame,wire = JSON.stringify(frame)) {
+   for (const [ws,peer] of term.peers) {
+     if (peer.token && peer.token !== term.job?.run.token && peer.token !== term.offer?.token) continue;
++    if (peer.push) { peer.push(frame); continue; }
+     if (!peer.pending) { if (ws.readyState === 1) ws.send(wire); continue; }
+     peer.bytes += frame.data?.length ?? 64;
+     if (peer.bytes > 4*1024*1024) ws.close(1013,'Reconnect to recover terminal replay');
+@@ -159,6 +161,7 @@ async function finish(job) {
+   clearInterrupt(job);
+   if (job.finishing) return job.finishing;
+   const {term,run} = job;
++  for (const [socket,viewer] of term.peers) if (viewer.mirror) socket.close(1000,'Turn ended');
+   detachGuests(term,run.token);
+   run.controller.signal.removeEventListener('abort',job.abort);
+   for (const reply of job.answers.values()) reply({allow:false,message:'Turn ended'});
+@@ -356,6 +359,10 @@ function retireReplay(term) {
+ }
+ function resetReplay(term,scope,manual,proc) {
+   const initial = !term.replay;
++  for (const [ws,peer] of term.peers) {
++    if (peer.mirror) ws.close(1000,'Terminal changed');
++    if (peer.push) { peer.release(); peer.push = null; peer.writable = null; peer.pending = null; }
++  }
+   retireReplay(term);
+   term.replay = manual ? new ManualTerminalReplay() : new TurnTerminalReplay(term.directory,randomUUID(),paused => {
+     if (term.proc !== proc || term.disposed || proc.exited) return;
+@@ -363,6 +370,10 @@ function resetReplay(term,scope,manual,proc) {
+     else proc.pty.resume();
+   });
+   term.replayFailed = false;
++  for (const [ws,peer] of term.peers) {
++    if (!manual && peer.delivery && !peer.mirror && ws.readyState === 1)
++      peer.writable = terminalDelivery(term,peer,ws,{});
++  }
+   // Drop old alternate screens, including the previous process's mouse and
+   // bracketed paste modes. Native Claude draws the replacement screen.
+   if (initial) {
+@@ -526,6 +537,7 @@ export async function attachConsole(ws,principal,data) {
+   const id = data.sessionId;
+   const client = validateClient(data.clientId);
+   let term;
++  let mirror = false;
+   const cols = size(data.cols,80), rows = size(data.rows,24);
+   if (data.attach) {
+     term = attachments.get(data.roundId);
+@@ -537,33 +549,49 @@ export async function attachConsole(ws,principal,data) {
+   } else {
+     if (!currentRound(id)?.scope) runnable(id);
+     const key = JSON.stringify([principal,id,client]);
+-    let pending = consoles.get(key);
+-    if (!pending) { pending = createConsole(key,id,principal,client,cols,rows); consoles.set(key,pending); }
+-    try { term = await pending; } catch (e) { consoles.delete(key); throw e; }
++    const local = consoles.get(key);
++    const manual = local && (await local.catch(() => null))?.manual;
++    const active = currentRound(id);
++    const original = active && attachments.get(active.token);
++    if (data.delivery === 1 && !manual && active?.side === 'shell' && active.principal === principal &&
++        active.owner !== client && original?.client !== client && original?.job?.run === active &&
++        !original.job.finishing && !original.manual) {
++      term = original;
++      mirror = true;
++    } else {
++      let pending = consoles.get(key);
++      if (!pending) { pending = createConsole(key,id,principal,client,cols,rows); consoles.set(key,pending); }
++      try { term = await pending; } catch (e) { consoles.delete(key); throw e; }
++    }
+   }
+   if (ws.readyState !== 1) { evictWhenUnused(term); return; }
+   if (term.replayFailed || term.replay?.error) throw Error('Original terminal replay unavailable');
+-  const peer = {client,token:data.attach ? data.roundId : null,pending:[],bytes:0};
++  const peer = {client,mirror,delivery:data.delivery === 1,token:data.attach ? data.roundId : null,pending:[],bytes:0};
+   const detach = observe(id,principal,client,() => {});
+   clearTimeout(term.timer);
+   term.peers.set(ws,peer);
+-  const release = () => { term.peers.delete(ws); detach(); evictWhenUnused(term); };
++  const release = () => { peer.release?.(); term.peers.delete(ws); detach(); evictWhenUnused(term); };
+   ws.once('close',release);
+-  send(ws,{type:'round_terminal_mode',sessionId:id,mode:term.manual ? 'manual' : 'claude'});
+-  if (data.attach) send(ws,{type:'round_attached',sessionId:id,roundId:data.roundId});
+-  try {
+-    await term.replay?.replay(ws,send);
+-    if (term.replayFailed || term.replay?.error) throw Error('Original terminal replay unavailable');
+-  } catch (error) {
+-    ws.off('close',release);
+-    if (term.peers.has(ws)) release();
+-    throw error;
++  if (peer.delivery && term.replay instanceof TurnTerminalReplay) {
++    peer.writable = terminalDelivery(term,peer,ws,data);
++  } else {
++    send(ws,{type:'round_terminal_mode',sessionId:id,mode:term.manual ? 'manual' : 'claude'});
++    if (data.attach) send(ws,{type:'round_attached',sessionId:id,roundId:data.roundId});
++    try {
++      await term.replay?.replay(ws,send);
++      if (term.replayFailed || term.replay?.error) throw Error('Original terminal replay unavailable');
++    } catch (error) {
++      ws.off('close',release);
++      if (term.peers.has(ws)) release();
++      throw error;
++    }
++    if (ws.readyState !== 1 || !term.peers.has(ws)) return;
++    for (const frame of peer.pending) send(ws,frame);
++    peer.pending = null;
++    send(ws,{type:'round_terminal_ready',sessionId:id,roundId:peer.token,truncated:Boolean(term.replay?.truncated)});
+   }
+-  if (ws.readyState !== 1 || !term.peers.has(ws)) return;
+-  for (const frame of peer.pending) send(ws,frame);
+-  peer.pending = null;
+-  send(ws,{type:'round_terminal_ready',sessionId:id,roundId:peer.token,truncated:Boolean(term.replay?.truncated)});
+   return msg => {
++    if (mirror || (peer.writable && !peer.writable())) return;
+     if (msg.type !== 'resize' && msg.type !== 'input') return;
+     const proc = term.proc;
+     if (!proc || proc.killing || proc.exited) return;
+diff --git a/server/modules/websocket/services/round-terminal-replay.js b/server/modules/websocket/services/round-terminal-replay.js
+index dff84cf..2d88857 100644
+--- a/server/modules/websocket/services/round-terminal-replay.js
++++ b/server/modules/websocket/services/round-terminal-replay.js
+@@ -1,4 +1,5 @@
+ import fs from 'node:fs';
++import { Worker } from 'node:worker_threads';
+ import path from 'node:path';
+ import { promisify } from 'node:util';
+ import { StringDecoder } from 'node:string_decoder';
+@@ -7,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
+ const write = promisify(fs.write);
+ const read = promisify(fs.read);
+ const highWater = 512 * 1024;
++let checkpointWorkers = 0;
+ 
+ // A tail of VT escape sequences cannot reconstruct a live menu. Keep every
+ // output and geometry change for this turn in a private temporary file.
+@@ -15,6 +17,7 @@ export class TurnTerminalReplay {
+   constructor(directory, token, flow = () => {}) {
+     this.file = path.join(directory,token+'.vt');
+     this.fd = fs.openSync(this.file,'wx+',0o600);
++    this.stream = token;
+     this.bytes = 0;
+     this.written = 0;
+     this.queue = [];
+@@ -28,6 +31,7 @@ export class TurnTerminalReplay {
+ 
+   append(frame,wire = JSON.stringify(frame)) {
+     if (this.finished || this.error) return;
++    if (!this.initialSize && frame.type === 'round_terminal_size') this.initialSize = {cols:frame.cols,rows:frame.rows};
+     const chunk = Buffer.from(wire+'\n');
+     if (this.bytes - this.written + chunk.length > 8 * highWater) {
+       this.fail(Error('Terminal replay backlog exceeded'));
+@@ -53,6 +57,7 @@ export class TurnTerminalReplay {
+         offset += bytesWritten;
+       }
+       this.written += offset;
++      this.scheduleCheckpoint();
+     })().catch(error => this.fail(error)).finally(() => {
+       this.writing = null;
+       if (this.paused && (this.error || this.bytes - this.written < highWater / 2)) {
+@@ -69,18 +74,56 @@ export class TurnTerminalReplay {
+     this.queue = [];
+   }
+ 
+-  async replay(ws, send) {
++  scheduleCheckpoint() {
++    if (!this.initialSize || this.finished || this.error || this.disabled || this.checkpointBusy ||
++        this.timer || this.written - (this.scanned ?? 0) < 256*1024) return;
++    this.timer = setTimeout(() => {
++      this.timer = null;
++      if (this.finished || this.error || this.disabled) return;
++      if (!this.worker) {
++        if (checkpointWorkers >= 4) return;
++        let worker;
++        try {
++          worker = new Worker(new URL('./terminal-checkpoint.js',import.meta.url),{
++            workerData:{fd:this.fd,...this.initialSize},execArgv:[],trackUnmanagedFds:false
++          });
++        } catch { this.disabled = true; return; }
++        this.worker = worker;
++        checkpointWorkers++;
++        this.readers++;
++        worker.on('message', snapshot => {
++          this.scanned = snapshot.end;
++          if (typeof snapshot.data === 'string') this.snapshot = snapshot;
++          this.checkpointBusy = false;
++          this.scheduleCheckpoint();
++        });
++        worker.on('error', () => { this.disabled = true; });
++        worker.once('exit', () => {
++          checkpointWorkers--;
++          this.disabled = true;
++          this.readers--;
++          this.closeIfFinished();
++        });
++        worker.unref();
++      }
++      this.checkpointBusy = true;
++      this.worker.postMessage(this.written);
++    },300);
++    this.timer.unref();
++  }
++
++  async replay(ws, send, start = 0, end = this.bytes, throttle = undefined) {
+     this.readers++;
+     try {
+       // Snapshot the upper bound synchronously with subscriber registration.
+       // Later frames are queued by the subscriber while this stream drains.
+-      const end = this.bytes;
++      if (start < 0 || start > end || end > this.bytes) throw Error('Invalid terminal cursor');
+       while (!this.error && this.written < end) await this.writing;
+       if (this.error) throw this.error;
+       const block = Buffer.allocUnsafe(Math.min(65536,end));
+       const decoder = new StringDecoder('utf8');
+       let tail = '';
+-      for (let offset = 0; offset < end && ws.readyState === 1;) {
++      for (let offset = start; offset < end && ws.readyState === 1;) {
+         const { bytesRead } = await read(this.fd,block,0,Math.min(block.length,end-offset),offset);
+         if (!bytesRead) throw Error('Incomplete terminal replay');
+         offset += bytesRead;
+@@ -88,7 +131,12 @@ export class TurnTerminalReplay {
+         tail = lines.pop();
+         for (const line of lines) {
+           if (ws.readyState !== 1) return;
+-          send(ws,JSON.parse(line));
++          start += Buffer.byteLength(line)+1;
++          send(ws,JSON.parse(line),start);
++          if (throttle) {
++            const drain = throttle();
++            if (drain && !(await drain)) return;
++          }
+           while (ws.readyState === 1 && ws.bufferedAmount > highWater) await delay(5);
+         }
+       }
+@@ -101,6 +149,9 @@ export class TurnTerminalReplay {
+ 
+   finish() {
+     this.finished = true;
++    clearTimeout(this.timer);
++    this.worker?.ref();
++    void this.worker?.terminate();
+     this.closeIfFinished();
+     return this.closed;
+   }
+diff --git a/server/modules/websocket/services/session-rounds.js b/server/modules/websocket/services/session-rounds.js
+index 11b9ea8..43c1370 100644
+--- a/server/modules/websocket/services/session-rounds.js
++++ b/server/modules/websocket/services/session-rounds.js
+@@ -113,6 +113,9 @@ export function committedBoundary(id) {
+ export function isSessionRunning(id) {
+   return live.has(id) || Boolean(orphan(id));
+ }
++export function publishedRevision(id) {
++  return journal().prepare('SELECT revision FROM ig_session_rounds WHERE session=? AND outcome IS NOT NULL ORDER BY revision DESC LIMIT 1').get(id)?.revision ?? 0;
++}
+ export function currentRound(id) { return live.get(id); }
+ 
+ function publish(id) {
+diff --git a/server/modules/websocket/services/shell-websocket.service.ts b/server/modules/websocket/services/shell-websocket.service.ts
+index 9015bde..3724f98 100644
+--- a/server/modules/websocket/services/shell-websocket.service.ts
++++ b/server/modules/websocket/services/shell-websocket.service.ts
+@@ -6,6 +6,7 @@ import pty, { type IPty } from 'node-pty';
+ import { WebSocket, type RawData } from 'ws';
+ 
+ import { shellEnvironment } from './shell-environment.js';
++import { acknowledge } from './terminal-delivery.js';
+ import { attachConsole } from './round-shell.js';
+ import { parseIncomingJsonObject } from '@/shared/utils.js';
+ 
+@@ -213,6 +214,7 @@ export function handleShellConnection(
+         throw new Error('Invalid websocket payload');
+       }
+ 
++      if (data.type === 'round_terminal_ack') { acknowledge(ws,data); return; }
+       if (data.type === 'init') {
+         if (initialized) throw new Error('Socket already initialized');
+         initialized = true;
+diff --git a/server/modules/websocket/services/terminal-checkpoint.js b/server/modules/websocket/services/terminal-checkpoint.js
+new file mode 100644
+index 0000000..540f6c3
+--- /dev/null
++++ b/server/modules/websocket/services/terminal-checkpoint.js
+@@ -0,0 +1,48 @@
++import { parentPort, workerData } from 'node:worker_threads';
++import fs from 'node:fs';
++import Headless from '@xterm/headless';
++import Serialize from '@xterm/addon-serialize';
++
++const terminal = new Headless.Terminal({
++  allowProposedApi:true,cols:workerData.cols,rows:workerData.rows,scrollback:10000,convertEol:true,tabStopWidth:4
++});
++const serializer = new Serialize.SerializeAddon();
++terminal.loadAddon(serializer);
++let position = 0;
++const block = Buffer.allocUnsafe(128*1024);
++const write = text => new Promise(resolve => terminal.write(text,resolve));
++
++parentPort.on('message', async end => {
++  let pending = '';
++  let parts = [];
++  while (position < end) {
++    const count = fs.readSync(workerData.fd,block,0,Math.min(block.length,end-position),position);
++    if (!count) throw Error('Incomplete terminal journal');
++    position += count;
++    let start = 0;
++    while (start < count) {
++      const newline = block.subarray(0,count).indexOf(10,start);
++      if (newline < 0) { parts.push(Buffer.from(block.subarray(start,count))); break; }
++      const tail = block.subarray(start,newline);
++      const frame = JSON.parse((parts.length ? Buffer.concat([...parts,tail]) : tail).toString('utf8'));
++      parts = [];
++      start = newline+1;
++      if (frame.type === 'round_terminal_size') {
++        if (pending) await write(pending);
++        pending = '';
++        terminal.resize(frame.cols,frame.rows);
++      } else if (frame.type === 'output') pending += frame.data;
++      if (pending.length >= 65536) { await write(pending); pending = ''; }
++    }
++  }
++  if (parts.length) throw Error('Invalid checkpoint boundary');
++  if (pending) await write(pending);
++  const handler = terminal._core?._inputHandler;
++  const buffer = terminal._core?._bufferService?.buffer;
++  const safe = handler?._parser?.currentState === 0 && !handler?._stringDecoder?._interim &&
++    buffer?.scrollTop === 0 && buffer.scrollBottom === terminal.rows-1;
++  const cursor = terminal._core?.coreService?.isCursorHidden ? '\x1b[?25l' : '';
++  const data = safe ? serializer.serialize()+cursor : null;
++  const size = data == null ? Infinity : Buffer.byteLength(data);
++  parentPort.postMessage(size < end && size <= 8*1024*1024 ? {end,cols:terminal.cols,rows:terminal.rows,data,size} : {end});
++});
+diff --git a/server/modules/websocket/services/terminal-delivery.js b/server/modules/websocket/services/terminal-delivery.js
+new file mode 100644
+index 0000000..6704d27
+--- /dev/null
++++ b/server/modules/websocket/services/terminal-delivery.js
+@@ -0,0 +1,121 @@
++import { setTimeout as delay } from 'node:timers/promises';
++import { send } from './round-protocol.js';
++
++const credits = new WeakMap();
++const windowSize = 512*1024;
++export function acknowledge(ws,data) {
++  credits.get(ws)?.(data);
++}
++
++export function terminalDelivery(term,peer,ws,request) {
++  const replay = term.replay;
++  const stream = replay.stream;
++  const sessionId = term.id;
++  const current = () => ws.readyState === 1 && term.peers.get(ws) === peer && term.replay === replay;
++  const resume = request.resume;
++  const retained = Boolean(resume?.stream === stream && Number.isSafeInteger(resume.offset) &&
++    resume.offset >= 0 && resume.offset <= replay.bytes);
++  let cursor = retained ? resume.offset : 0;
++  let sent = 0;
++  let marked = 0;
++  let accepted = 0;
++  let timer;
++  let busy = false;
++  let ready = false;
++  function mark(checkpoint = true) {
++    clearTimeout(timer);
++    timer = null;
++    if (!current() || sent === marked) return;
++    marked = sent;
++    send(ws,{type:'round_terminal_mark',sessionId,stream,offset:checkpoint ? cursor : null,credit:sent});
++  }
++  credits.set(ws, data => {
++    if (data.stream === stream && Number.isSafeInteger(data.credit) &&
++        data.credit <= marked && data.credit > accepted) accepted = data.credit;
++  });
++  const blocked = () => sent-accepted >= windowSize || ws.bufferedAmount > windowSize;
++  async function drain(checkpoint = true) {
++    mark(checkpoint);
++    const until = Date.now()+30000;
++    while (current() && blocked()) {
++      if (Date.now() > until) {
++        ws.close(1013,'Terminal client stalled');
++        return false;
++      }
++      await delay(15);
++    }
++    return current();
++  }
++  function deliver(socket,frame,end) {
++    if (!current()) return;
++    send(socket,frame);
++    sent += end-cursor;
++    cursor = end;
++    if (sent-marked >= windowSize/4) mark();
++    else if (!timer) timer = setTimeout(mark,80);
++  }
++  const initialEnd = replay.bytes;
++  const newerScreen = () => (!ready || peer.mirror) && replay.snapshot &&
++    replay.snapshot.end-cursor > Math.max(replay.snapshot.size,2*1024*1024);
++  async function pump() {
++    if (busy || !current()) return;
++    busy = true;
++    try {
++      while (current()) {
++        if (blocked() && !(await drain())) return;
++        const snapshot = replay.snapshot;
++        if (snapshot && ((!retained && !cursor) || newerScreen())) {
++          clearTimeout(timer);
++          timer = null;
++          send(ws,{type:'round_terminal_snapshot',sessionId,cols:snapshot.cols,rows:snapshot.rows});
++          sent++;
++          for (let index=0;index<snapshot.data.length;) {
++            if (blocked() && !(await drain(false))) return;
++            let end = Math.min(snapshot.data.length,index+65536);
++            if (end < snapshot.data.length && /[\uD800-\uDBFF]/.test(snapshot.data[end-1])) end--;
++            const data = snapshot.data.slice(index,end);
++            index = end;
++            send(ws,{type:'output',data});
++            sent += Buffer.byteLength(data);
++          }
++          cursor = snapshot.end;
++          mark();
++        }
++        if (!ready && cursor >= initialEnd) {
++          mark();
++          ready = true;
++          send(ws,{type:'round_terminal_ready',sessionId,roundId:peer.token,truncated:false});
++        }
++        if (cursor === replay.bytes) { mark(); return; }
++        await replay.replay(ws,deliver,cursor,ready ? replay.bytes : initialEnd,() =>
++          !current() || newerScreen() ? Promise.resolve(false) : blocked() ? drain() : null);
++      }
++    } catch {
++      if (current()) {
++        send(ws,{type:'error',message:'round.terminalFailed'});
++        ws.close(1011,'Terminal replay unavailable');
++      }
++    } finally { busy = false; }
++  }
++  send(ws,{type:'round_terminal_mode',sessionId,mode:'claude',retained,mirror:peer.mirror});
++  if (peer.token) send(ws,{type:'round_attached',sessionId,roundId:peer.token});
++  peer.push = frame => {
++    if (!current()) return;
++    if (frame.type === 'error' || frame.type === 'round_terminal_mode') {
++      send(ws,frame);
++      return;
++    }
++    if (replay.error || term.replayFailed) {
++      send(ws,{type:'error',message:'round.terminalFailed'});
++      return;
++    }
++    if (!busy && ready && !blocked()) deliver(ws,frame,replay.bytes);
++    else void pump();
++  };
++  peer.release = () => {
++    clearTimeout(timer);
++    credits.delete(ws);
++  };
++  void pump();
++  return () => ready && current() && !peer.mirror;
++}
+diff --git a/server/modules/websocket/services/websocket-server.service.ts b/server/modules/websocket/services/websocket-server.service.ts
+index fefe960..124156b 100644
+--- a/server/modules/websocket/services/websocket-server.service.ts
++++ b/server/modules/websocket/services/websocket-server.service.ts
+@@ -38,9 +38,13 @@ export function createWebSocketServer(
+     // are silently torn down even when the UI is active, causing repeated
+     // reconnect cycles. ws library heartbeat is opt-in.
+     const HEARTBEAT_INTERVAL_MS = 30_000;
++    let alive = true;
++    ws.on('pong', () => { alive = true; });
+     const heartbeat = setInterval(() => {
+       if (ws.readyState === ws.OPEN) {
+         try {
++          if (!alive) return ws.terminate();
++          alive = false;
+           ws.ping();
+         } catch {
+           // socket may have been closed concurrently — interval will be cleared below
+diff --git a/server/modules/websocket/tests/round-native.test.js b/server/modules/websocket/tests/round-native.test.js
+index dc18d08..bf21443 100644
+--- a/server/modules/websocket/tests/round-native.test.js
++++ b/server/modules/websocket/tests/round-native.test.js
+@@ -111,7 +111,7 @@ test('pinned interactive CLI preserves its native editor across a competing comm
+       const states=[];
+       const detach=observe(id,owner,chat,s=>states.push(s));
+       try {
+-        const input=await attachConsole(ws,owner,{sessionId:id,clientId:client,cols:100,rows:32});
++        const input=await attachConsole(ws,owner,{sessionId:id,clientId:client,cols:100,rows:32,delivery:1});
+         const type=data=>input({type:'input',data});
+         await until(()=>/v2\.1\.220/.test(ws.output()),'native welcome');
+         await delay(400);
+diff --git a/server/modules/websocket/tests/round-restart.test.js b/server/modules/websocket/tests/round-restart.test.js
+index c0c9fd6..e198169 100644
+--- a/server/modules/websocket/tests/round-restart.test.js
++++ b/server/modules/websocket/tests/round-restart.test.js
+@@ -149,3 +149,19 @@ test('personal migration does not claim an iGemini draft after a failed first tu
+   }
+   assert.equal(runnable(id).resume, false);
+ });
++
++test('usage lookup reads a split multi-byte line and ignores other sessions and an unpublished tail',async ()=>{
++  const {latestUsage}=await import('../services/history-window.js');
++  const id=sessionsDb.createAppSession(randomUUID(),'claude',project);
++  const native=randomUUID();
++  const file=path.join(library,native+'.jsonl');
++  const row=(sessionId,tokens)=>JSON.stringify({type:'assistant',sessionId,message:{
++    content:'使用量'.repeat(12000),usage:{input_tokens:tokens}}})+'\n';
++  fs.writeFileSync(file,row(native,21)+row(randomUUID(),300));
++  const scope={id,cwd:project,nativeId:native,file,offset:fs.statSync(file).size,resume:true};
++  const run=startRound(id,'owner',randomUUID(),'shell',randomUUID(),scope);
++  fs.appendFileSync(file,row(native,42));
++  assert.equal(JSON.parse(await latestUsage(id,file,native)).message.usage.input_tokens,21);
++  await finishRound(run,'completed',async()=>({offset:fs.statSync(file).size}));
++  assert.equal(JSON.parse(await latestUsage(id,file,native)).message.usage.input_tokens,42);
++});
+diff --git a/server/modules/websocket/tests/round-terminal-replay.test.js b/server/modules/websocket/tests/round-terminal-replay.test.js
+index c68eefa..a15c50b 100644
+--- a/server/modules/websocket/tests/round-terminal-replay.test.js
++++ b/server/modules/websocket/tests/round-terminal-replay.test.js
+@@ -3,6 +3,8 @@ import fs from 'node:fs/promises';
+ import os from 'node:os';
+ import path from 'node:path';
+ import test from 'node:test';
++import { setTimeout as delay } from 'node:timers/promises';
++import { acknowledge, terminalDelivery } from '../services/terminal-delivery.js';
+ import { TurnTerminalReplay } from '../services/round-terminal-replay.js';
+ 
+ const socket = () => ({readyState:1,bufferedAmount:0});
+@@ -59,3 +61,75 @@ test('overload is explicit rather than reporting a partial snapshot as ready',as
+   await replay.finish();
+   assert.deepEqual(pressure,[true,false]);
+ });
++
++async function waitFor(condition) {
++  for (let retry=0;retry<500;retry++) {
++    if (condition()) return;
++    await delay(10);
++  }
++  assert.fail('terminal delivery timed out');
++}
++
++function subscribe(replay,{resume,auto=true,mirror=false}={}) {
++  const frames=[];
++  const peer={token:null,mirror};
++  const connection={...socket(),send(wire) {
++    const frame=JSON.parse(wire);
++    frames.push(frame);
++    if (auto && frame.type==='round_terminal_mark') queueMicrotask(()=>acknowledge(connection,frame));
++  },close(){connection.readyState=3;}};
++  const term={id:'fixture',replay,peers:new Map([[connection,peer]])};
++  const writable=terminalDelivery(term,peer,connection,{resume});
++  return {connection,frames,peer,writable,ready:()=>frames.some(frame=>frame.type==='round_terminal_ready'),
++    output:()=>frames.filter(frame=>frame.type==='output').map(frame=>frame.data).join('')};
++}
++
++test('live checkpoint preserves a native menu; a reconnect with the same screen receives only the delta',async context=>{
++  const replay=await fixture(context);
++  replay.append({type:'round_terminal_size',cols:84,rows:27,sessionId:'fixture'});
++  for (let index=0;index<160;index++) replay.append({type:'output',data:'\r'+('字'.repeat(38)+'\r').repeat(28)});
++  replay.append({type:'output',data:'\x1b[?1049h\x1b[H菜单✅\x1b[?25l'});
++  await waitFor(()=>replay.snapshot);
++  const screen=replay.snapshot;
++  const viewer=subscribe(replay,{mirror:true});
++  await waitFor(viewer.ready);
++  assert.equal(viewer.writable(),false);
++  assert.ok(viewer.output().includes('菜单✅'));
++  assert.ok(viewer.output().includes('\x1b[?25l'));
++  assert.ok(Buffer.byteLength(viewer.output())<replay.bytes/2);
++  const marker=viewer.frames.filter(frame=>frame.type==='round_terminal_mark').at(-1);
++  assert.equal(marker.offset,screen.end);
++  replay.append({type:'output',data:'续🌏'});
++  const owner=subscribe(replay,{resume:marker});
++  await waitFor(owner.ready);
++  assert.ok(owner.frames[0].retained);
++  assert.ok(owner.writable());
++  assert.equal(owner.output(),'续🌏');
++  const different=subscribe(replay,{resume:{...marker,stream:'different'}});
++  await waitFor(different.ready);
++  assert.equal(different.frames[0].retained,false);
++  assert.ok(different.output().includes('菜单✅'));
++  console.log('terminal fixture',{raw:screen.end,screen:Buffer.byteLength(viewer.output()),delta:Buffer.byteLength(owner.output())});
++});
++
++test('slow peer gets ordered catch-up without blocking other clients; a partial escape is not snapshotted',async context=>{
++  const replay=await fixture(context);
++  replay.append({type:'round_terminal_size',cols:80,rows:24,sessionId:'fixture'});
++  const data='abcd🌏'.repeat(600);
++  for (let count=0;count<140;count++) replay.append({type:'output',data});
++  replay.append({type:'output',data:'\x1b['});
++  const slow=subscribe(replay,{auto:false});
++  const fast=subscribe(replay);
++  await waitFor(fast.ready);
++  await waitFor(()=>replay.scanned===replay.bytes);
++  assert.ok(!replay.snapshot);
++  assert.ok(!slow.ready());
++  const last=slow.frames.filter(frame=>frame.type==='round_terminal_mark').at(-1);
++  acknowledge(slow.connection,{...last,stream:'wrong'});
++  await delay(35);
++  assert.ok(!slow.ready());
++  replay.append({type:'output',data:'32mend'});
++  acknowledge(slow.connection,last);
++  await waitFor(()=>slow.ready() && slow.output().endsWith('end'));
++  assert.equal(slow.output(),data.repeat(140)+'\x1b[32mend');
++});
+diff --git a/server/modules/websocket/tests/session-rounds.test.js b/server/modules/websocket/tests/session-rounds.test.js
+index 4516e46..e1ee563 100644
+--- a/server/modules/websocket/tests/session-rounds.test.js
++++ b/server/modules/websocket/tests/session-rounds.test.js
+@@ -31,7 +31,12 @@ const db = getConnection();
+ class Socket extends EventEmitter {
+   readyState = 1;
+   frames = [];
+-  send(data) { this.frames.push(JSON.parse(data)); }
++  send(data) {
++    const frame=JSON.parse(data);
++    this.frames.push(frame);
++    if (frame.type==='round_terminal_mark')
++      queueMicrotask(()=>this.sendFrame({type:'round_terminal_ack',credit:frame.credit,stream:frame.stream}));
++  }
+   sendFrame(obj) { this.emit('message',Buffer.from(JSON.stringify(obj))); }
+   close() { if (this.readyState === 1) { this.readyState=3; this.emit('close'); } }
+   output() { return this.frames.filter(f => f.type === 'output').map(f => f.data).join(''); }
+@@ -58,7 +63,7 @@ function chat(id,side,spawnFn,client=randomUUID()) {
+ function shell(id,client,extra={}) {
+   const ws = new Socket(); created.push(ws);
+   handleShellConnection(ws,{},7);
+-  ws.sendFrame({type:'init',sessionId:id,clientId:client,hasSession:true,projectPath:'/ignored',...extra});
++  ws.sendFrame({type:'init',delivery:1,sessionId:id,clientId:client,hasSession:true,projectPath:'/ignored',...extra});
+   return ws;
+ }
+ after(async () => {
+@@ -286,11 +291,23 @@ test('two-way continuation in the same terminal, committed tool records, atomic
+ 
+ test('disconnect preserves original menu, explicit takeover reattaches to the same process', async () => {
+   const id=makeSession(), origin=chat(id,'shell'), peer=chat(id,'chat');
++  const prior=shell(id,peer.client);
++  await until(()=>prior.output().includes('fixture TUI ready'),'parked local editor');
++  prior.close();
+   const first=shell(id,origin.client);
+   await until(()=>first.output().includes('fixture TUI ready'),'initial PTY');
+   first.sendFrame({type:'input',data:'menu\r'});
+   await until(()=>peer.state().phase==='waiting' && first.output().match(/menu-worker-\d+/),'native question');
+   const marker=first.output().match(/menu-worker-\d+/)[0], roundId=peer.state().roundId;
++  const viewer=shell(id,peer.client,{delivery:1,cols:43,rows:10});
++  await until(()=>viewer.frames.some(frame=>frame.type==='round_terminal_ready'),'read-only mobile mirror');
++  assert.ok(viewer.frames.find(frame=>frame.type==='round_terminal_mode').mirror);
++  assert.ok(viewer.output().includes(marker));
++  viewer.sendFrame({type:'input',data:'y'});
++  viewer.sendFrame({type:'resize',cols:23,rows:13});
++  await delay(60);
++  assert.equal(peer.state().phase,'waiting');
++  assert.ok(!first.frames.some(frame=>frame.type==='round_terminal_size' && frame.cols===23));
+   peer.frame('round.takeover',{roundId});
+   assert.equal(peer.state().isOwner,false);
+   first.close(); origin.ws.close();
+@@ -299,7 +316,7 @@ test('disconnect preserves original menu, explicit takeover reattaches to the sa
+   peer.frame('round.takeover',{roundId});
+   assert.equal(peer.state().isOwner,true);
+   const old=shell(id,origin.client);
+-  const attached=shell(id,peer.client,{roundId,attach:true});
++  const attached=shell(id,peer.client,{roundId,attach:true,delivery:0});
+   await until(()=>attached.frames.find(f=>f.type==='round_terminal_ready'),'full original PTY replay');
+   assert.ok(attached.output().includes(marker));
+   assert.ok(attached.output().includes('first frame of this menu job'));
+@@ -310,6 +327,9 @@ test('disconnect preserves original menu, explicit takeover reattaches to the sa
+   attached.sendFrame({type:'input',data:'y'});
+   await until(()=>peer.state().outcome==='completed','menu resolved');
+   assert.equal(isSessionRunning(id),false);
++  assert.equal(old.frames.find(frame=>frame.type==='round_terminal_mode').mirror,false);
++  assert.equal(old.readyState,1);
++  assert.equal(viewer.readyState,3);
+   assert.equal(attached.readyState,3);
+   const oldLength=attached.frames.length;
+   old.sendFrame({type:'input',data:'my later private draft'});
+@@ -454,9 +474,30 @@ test('peer REST pages, global search and subscribe expose a completed prefix whi
+   fs.mkdirSync(path.dirname(file),{recursive:true});
+   const append=(role,content)=>fs.appendFileSync(file,JSON.stringify({type:role,sessionId:native,
+     uuid:randomUUID(),timestamp:new Date().toISOString(),cwd:project,message:{role,content}})+'\n');
++  for (let index=0; index<2500; index++) append('user',String(index)+'字'.repeat(1000));
++  append('assistant',[{type:'tool_use',name:'Read',id:'fixture-tool',input:{file_path:'fixture'}}]);
++  append('user',[{type:'tool_result',tool_use_id:'fixture-tool',content:'linked response'}]);
+   append('user','completed seed');
+   append('assistant','published answer');
+   db.prepare('UPDATE sessions SET provider_session_id=?,jsonl_path=? WHERE session_id=?').run(native,file,id);
++  const options={providerSessionId:native};
++  const started=performance.now();
++  const page=await provider.fetchHistory(id,{...options,limit:20});
++  const cold=performance.now()-started;
++  const warmStarted=performance.now();
++  const older=await provider.fetchHistory(id,{...options,limit:20,offset:20});
++  const warm=performance.now()-warmStarted;
++  const full=await provider.fetchHistory(id,options);
++  assert.equal(page.count,full.messages.length);
++  assert.equal(page.total,full.total);
++  assert.equal(page.generation,older.generation);
++  assert.deepEqual([...older.messages,...page.messages],full.messages.slice(-40));
++  const tool=page.messages.findIndex(row=>row.toolId==='fixture-tool' && row.kind==='tool_use');
++  assert.ok(tool>=0);
++  const single=await provider.fetchHistory(id,{...options,limit:1,offset:19-tool});
++  assert.equal(single.messages[0].toolResult.content,'linked response');
++  console.log('history fixture', {bytes:fs.statSync(file).size,fullBytes:Buffer.byteLength(JSON.stringify(full)),
++    pageBytes:Buffer.byteLength(JSON.stringify(page)),coldMs:Math.round(cold),warmMs:Math.round(warm)});
+   const oldRead=openCommittedTranscript(id,file);
+   const marker='uniqueunpublishedword';
+   let finish;
+@@ -482,7 +523,10 @@ test('peer REST pages, global search and subscribe expose a completed prefix whi
+   assert.equal((await searchConversations(marker)).totalMatches,0);
+   finish();
+   await until(()=>peer.state().outcome==='completed','published');
+-  assert.ok(JSON.stringify(await history()).includes(marker));
++  const published=await history();
++  assert.equal(published.revision,peer.state().revision);
++  assert.equal(published.generation,page.generation);
++  assert.ok(JSON.stringify(published).includes(marker));
+   const found=await searchConversations(marker);
+   assert.equal(found.results[0].sessions[0].sessionId,id);
+ });
+diff --git a/src/components/chat/hooks/useChatRealtimeHandlers.ts b/src/components/chat/hooks/useChatRealtimeHandlers.ts
+index d4f527b..092d81d 100644
+--- a/src/components/chat/hooks/useChatRealtimeHandlers.ts
++++ b/src/components/chat/hooks/useChatRealtimeHandlers.ts
+@@ -258,13 +258,6 @@ export function useChatRealtimeHandlers({
+             void playChatCompletionSound();
+           }
+ 
+-          // The session id is stable for the whole conversation (allocated
+-          // before the first send), so the only follow-up is syncing the
+-          // viewed conversation with the now-persisted transcript.
+-          if (sid && sid === activeViewSessionId) {
+-            void sessionStore.refreshFromServer(sid);
+-          }
+-
+           break;
+         }
+ 
+diff --git a/src/components/chat/hooks/useChatSessionState.ts b/src/components/chat/hooks/useChatSessionState.ts
+index 7adfec5..7f0dd8f 100644
+--- a/src/components/chat/hooks/useChatSessionState.ts
++++ b/src/components/chat/hooks/useChatSessionState.ts
+@@ -13,6 +13,7 @@ const MESSAGES_PER_PAGE = 20;
+ const INITIAL_VISIBLE_MESSAGES = 100;
+ 
+ interface UseChatSessionStateArgs {
++  activeChat: boolean;
+   selectedProject: Project | null;
+   selectedSession: ProjectSession | null;
+   externalMessageUpdate?: number;
+@@ -87,6 +88,7 @@ function chatMessageToNormalized(
+ /* ------------------------------------------------------------------ */
+ 
+ export function useChatSessionState({
++  activeChat,
+   selectedProject,
+   selectedSession,
+   externalMessageUpdate,
+@@ -520,7 +522,11 @@ export function useChatSessionState({
+ 
+     lastLoadedSessionKeyRef.current = sessionKey;
+ 
+-    // Fetch from server → store updates → chatMessages re-derives automatically
++    if (!activeChat) {
++      setIsLoadingSessionMessages(false);
++      lastLoadedSessionKeyRef.current = null;
++      return;
++    }
+     setIsLoadingSessionMessages(true);
+     sessionStore.fetchFromServer(selectedSessionId, {
+       limit: MESSAGES_PER_PAGE,
+@@ -536,6 +542,7 @@ export function useChatSessionState({
+       setIsLoadingSessionMessages(false);
+     });
+   }, [
++    activeChat,
+     resetStreamingState,
+     selectedProject,
+     selectedSession?.id,
+@@ -544,7 +551,7 @@ export function useChatSessionState({
+ 
+   // External message update (e.g. WebSocket reconnect, background refresh)
+   useEffect(() => {
+-    if (!externalMessageUpdate || !selectedSession || !selectedProject) return;
++    if (!activeChat || !externalMessageUpdate || !selectedSession || !selectedProject) return;
+ 
+     const reloadExternalMessages = async () => {
+       try {
+@@ -563,6 +570,7 @@ export function useChatSessionState({
+ 
+     reloadExternalMessages();
+   }, [
++    activeChat,
+     externalMessageUpdate,
+     isNearBottom,
+     scrollToBottom,
+@@ -671,6 +679,7 @@ export function useChatSessionState({
+       setTokenBudget(null);
+       return;
+     }
++    if (!activeChat) return;
+     const fetchInitialTokenUsage = async () => {
+       try {
+         // The backend resolves the provider from the indexed session row.
+@@ -686,7 +695,7 @@ export function useChatSessionState({
+       }
+     };
+     fetchInitialTokenUsage();
+-  }, [selectedProject, selectedSession?.id]);
++  }, [activeChat, selectedProject, selectedSession?.id]);
+ 
+   const visibleMessages = useMemo(() => {
+     if (chatMessages.length <= visibleMessageCount) return chatMessages;
+diff --git a/src/components/chat/types/types.ts b/src/components/chat/types/types.ts
+index 4ec7ffe..598ca51 100644
+--- a/src/components/chat/types/types.ts
++++ b/src/components/chat/types/types.ts
+@@ -118,6 +118,7 @@ export type SessionEstablishedContext = {
+ };
+ 
+ export interface ChatInterfaceProps {
++  activeChat?: boolean;
+   selectedProject: Project | null;
+   selectedSession: ProjectSession | null;
+   ws: WebSocket | null;
+diff --git a/src/components/chat/view/ChatInterface.tsx b/src/components/chat/view/ChatInterface.tsx
+index e4e1fee..5d71319 100644
+--- a/src/components/chat/view/ChatInterface.tsx
++++ b/src/components/chat/view/ChatInterface.tsx
+@@ -21,6 +21,7 @@ import ChatComposer from './subcomponents/ChatComposer';
+ import CommandResultModal from './subcomponents/CommandResultModal';
+ 
+ function ChatInterface({
++  activeChat = true,
+   selectedProject,
+   selectedSession,
+   ws,
+@@ -123,6 +124,7 @@ function ChatInterface({
+     scrollToBottomAndReset,
+     handleScroll,
+   } = useChatSessionState({
++    activeChat,
+     selectedProject,
+     selectedSession,
+     externalMessageUpdate,
+@@ -142,7 +144,7 @@ function ChatInterface({
+     onNavigateToSession?.(sessionId);
+   }, [setCurrentSessionId, onSessionEstablished, onNavigateToSession]);
+ 
+-  const { round, view: roundView } = useSessionRound(selectedSession?.id || currentSessionId, 'chat', sessionStore.refreshFromServer);
++  const { round, view: roundView } = useSessionRound(selectedSession?.id || currentSessionId, 'chat', sessionStore.refreshFromServer, activeChat);
+   const roundId = roundView.state?.roundId;
+   const phase = roundView.state?.phase;
+   const scopedId = round.sessionId;
+diff --git a/src/components/main-content/view/MainContent.tsx b/src/components/main-content/view/MainContent.tsx
+index 26bec72..40b456d 100644
+--- a/src/components/main-content/view/MainContent.tsx
++++ b/src/components/main-content/view/MainContent.tsx
+@@ -189,6 +189,7 @@ function MainContent({
+                 selectedSession={selectedSession}
+                 ws={ws}
+                 sendMessage={sendMessage}
++                activeChat={activeTab === 'chat'}
+                 onFileOpen={handleFileOpen}
+                 onInputFocusChange={onInputFocusChange}
+                 onSessionProcessing={onSessionProcessing}
+diff --git a/src/components/session-rounds/RoundControls.tsx b/src/components/session-rounds/RoundControls.tsx
+index 8c5a38b..965ab50 100644
+--- a/src/components/session-rounds/RoundControls.tsx
++++ b/src/components/session-rounds/RoundControls.tsx
+@@ -67,7 +67,7 @@ export default function RoundControls({ round, project, session, showStop = true
+   }, [active, question?.id, showingTerminal, offer?.id, offer?.isOwner]);
+   if (!round.sessionId && !error && round.canStart()) return null;
+   const phaseLabel = !state ? t('connecting')
+-    : !synced || state.phase === 'syncing' ? t('syncing')
++    : state.phase === 'syncing' || (!synced && state.phase === 'idle' && !error) ? t('syncing')
+     : state.phase === 'stopping' ? t('stopping')
+     : state.phase === 'idle' ? state.outcome === 'stopped' ? t('stopped') : state.outcome === 'error' ? t('error') : ''
+     : state.phase === 'waiting' ? t('waiting')
+@@ -80,12 +80,12 @@ export default function RoundControls({ round, project, session, showStop = true
+     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 py-1">
+       <span role="status" className="inline-flex flex-wrap items-baseline gap-x-2">
+         <span className="font-medium text-foreground/80">{phaseLabel || (offer && t('terminalAvailable'))}</span>
+-        {synced && active && !state?.isOwner && <span>{t('readOnly')}</span>}
++        {active && !state?.isOwner && <span>{t('readOnly')}</span>}
+         {synced && active && !state?.isOwner && !state?.ownerConnected && <span>{t('disconnected')}</span>}
+         {phaseLabel && offer && <span>{t('terminalAvailable')}</span>}
+       </span>
+       {showStop && active && state && ['waiting', 'running'].includes(state.phase) &&
+-        <Button type="button" size="sm" variant="ghost" className="h-6 px-2" disabled={pending || !synced}
++        <Button type="button" size="sm" variant="ghost" className="h-6 px-2" disabled={pending}
+           onClick={() => void round.control('round.stop', { roundId: state.roundId })}>{t('stop')}</Button>}
+       {state?.phase === 'waiting' && !state.isOwner && !state.ownerConnected &&
+         <Button type="button" size="sm" variant="outline" className="h-6 px-2" disabled={pending || !synced}
+diff --git a/src/components/session-rounds/ShellHistory.tsx b/src/components/session-rounds/ShellHistory.tsx
+index 8d218d6..c96da51 100644
+--- a/src/components/session-rounds/ShellHistory.tsx
++++ b/src/components/session-rounds/ShellHistory.tsx
+@@ -21,8 +21,14 @@ export function ShellTranscript({ messages, compact = false }: { messages: Norma
+   const { t } = useTranslation('chat');
+   const scroller = useRef<HTMLDivElement>(null);
+   const atEnd = useRef(true);
++  const head = useRef<string | undefined>();
+   useEffect(() => {
+-    if (!compact && scroller.current && atEnd.current) scroller.current.scrollTop = scroller.current.scrollHeight;
++    const first = messages[0]?.id;
++    const prepended = head.current && head.current !== first && messages.some(message => message.id === head.current);
++    head.current = first;
++    if (compact || !scroller.current) return;
++    if (prepended) scroller.current.scrollTop = 0;
++    else if (atEnd.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+   }, [compact, messages]);
+   return <div ref={scroller} role="region" tabIndex={0} aria-label={t(compact ? 'round.peerTurn' : 'round.history')}
+     className={compact ? "min-h-0 select-text space-y-1 overflow-auto overscroll-contain text-xs" : "min-h-0 select-text space-y-2 overflow-y-auto text-sm"} onScroll={event => {
+@@ -40,11 +46,12 @@ export function ShellTranscript({ messages, compact = false }: { messages: Norma
+   </div>;
+ }
+ 
+-export default function ShellHistory({ messages }: { messages: NormalizedMessage[] }) {
++export default function ShellHistory({ messages, older }: { messages: NormalizedMessage[]; older?: () => Promise<unknown> }) {
+   const { t } = useTranslation(['chat', 'common']);
+   const [open, setOpen] = useState(false);
+   const titleId = useId();
+-  if (!messages.some(message => visibleKinds.has(message.kind))) return null;
++  const [loading,setLoading] = useState(false);
++  if (!older && !messages.some(message => visibleKinds.has(message.kind))) return null;
+   const title = t('round.history');
+   return <Dialog open={open} onOpenChange={setOpen}>
+     <DialogTrigger asChild>
+@@ -60,6 +67,8 @@ export default function ShellHistory({ messages }: { messages: NormalizedMessage
+         <Button type="button" size="icon" variant="ghost" className="h-8 w-8" onClick={() => setOpen(false)}
+           aria-label={t('common:buttons.close')}><X aria-hidden="true" /></Button>
+       </header>
++      {older && <Button type="button" variant="ghost" size="sm" disabled={loading}
++        onClick={() => { setLoading(true); void older().finally(() => setLoading(false)); }}>{t('round.older')}</Button>}
+       <ShellTranscript messages={messages} />
+     </DialogContent>
+   </Dialog>;
+diff --git a/src/components/session-rounds/roundObserver.test.tsx b/src/components/session-rounds/roundObserver.test.tsx
+index 2600900..721d5bd 100644
+--- a/src/components/session-rounds/roundObserver.test.tsx
++++ b/src/components/session-rounds/roundObserver.test.tsx
+@@ -443,3 +443,28 @@ test('a synced success leaves no persistent status; the owner may draft but neve
+   assert.deepEqual(Object.keys(en.round).sort(), Object.keys(zh.round).sort());
+   round.disconnect();
+ });
++
++test('a hidden chat defers reads and a pending transcript can stop but never queue or start', async () => {
++  const channel = new MockChannel();
++  let reads = 0;
++  const round = makeRound(channel,async () => { reads++; return false; });
++  round.setVisible(false);
++  round.connect();
++  channel.state({phase:'running',side:'shell',roundId:'busy'});
++  await tick();
++  assert.equal(reads,0);
++  round.setVisible(true);
++  await tick();
++  assert.equal(reads,1);
++  assert.equal(round.snapshot().error,'SYNC_FAILED');
++  assert.equal(round.canStart(),false);
++  assert.ok(!round.queueTarget());
++  assert.equal(await round.control('round.stop',{roundId:'other'}),false);
++  const stop = round.control('round.stop',{roundId:'busy'});
++  const sent=channel.sent.at(-1)!;
++  assert.equal(sent.type,'round.stop');
++  channel.ack(sent,true);
++  assert.equal(await stop,true);
++  assert.equal(round.canStart(),false);
++  round.disconnect();
++});
+diff --git a/src/components/session-rounds/roundObserver.ts b/src/components/session-rounds/roundObserver.ts
+index 710efea..c852216 100644
+--- a/src/components/session-rounds/roundObserver.ts
++++ b/src/components/session-rounds/roundObserver.ts
+@@ -110,9 +110,9 @@ export class RoundObserver {
+   readonly clientId: string;
+   readonly side: Side;
+   private transport: Transport;
+-  private refresh: (sessionId: string, committed: boolean) => Promise<boolean>;
++  private refresh: (sessionId: string, committed: boolean, revision?: number) => Promise<boolean>;
+ 
+-  constructor(sessionId: string | null, clientId: string, side: Side, transport: Transport, refresh: (id: string, committed: boolean) => Promise<boolean>) {
++  constructor(sessionId: string | null, clientId: string, side: Side, transport: Transport, refresh: (id: string, committed: boolean, revision?: number) => Promise<boolean>) {
+     this.sessionId = sessionId;
+     this.clientId = clientId;
+     this.side = side;
+@@ -136,6 +136,7 @@ export class RoundObserver {
+     ++this.epoch;
+     this.connected = false;
+     clearTimeout(this.retryTimer);
++    this.retries = 0;
+     this.loadingRevision = this.appliedRevision = null;
+     this.editorRevision = null;
+     this.answered = '';
+@@ -168,22 +169,30 @@ export class RoundObserver {
+     if (id && this.transport.open()) this.transport.send({ ...this.observeFrame('round.unobserve'), sessionId: id });
+     this.reset();
+   }
++  private visible = true;
++  private retries = 0;
++  setVisible(visible: boolean) {
++    this.visible = visible;
++    if (visible) this.sync();
++  }
+   private sync() {
++    if (!this.visible) return;
+     const state = this.view.state;
+     if (!state || !this.transport.open() || this.appliedRevision === state.revision || this.loadingRevision === state.revision) return;
+     const { revision, sessionId } = state;
+     const epoch = this.epoch;
+     this.loadingRevision = revision;
+-    void Promise.resolve().then(() => this.refresh(sessionId, state.phase === 'idle')).catch(() => false).then(success => {
++    void Promise.resolve().then(() => this.refresh(sessionId, state.phase === 'idle', revision)).catch(() => false).then(success => {
+       if (epoch !== this.epoch || revision !== this.view.state?.revision) return;
+       this.loadingRevision = null;
+       if (success) {
++        this.retries = 0;
+         this.appliedRevision = revision;
+         this.update({ synced: true, ...(this.view.error === 'SYNC_FAILED' ? { error: '' } : {}) });
+       } else {
+         this.update({ synced: false, error: 'SYNC_FAILED' });
+         clearTimeout(this.retryTimer);
+-        this.retryTimer = setTimeout(() => this.sync(), 2000);
++        this.retryTimer = setTimeout(() => this.sync(), Math.min(15000, 2000 * 2 ** this.retries++));
+       }
+     });
+   }
+@@ -238,7 +247,7 @@ export class RoundObserver {
+   }
+   async control(type: 'round.stop' | 'round.takeover' | 'round.answer', data: Frame = {}) {
+     const { state, synced, pending } = this.view;
+-    if (!this.transport.open() || !state || !synced || pending) return false;
++    if (!this.transport.open() || !state || (!synced && type !== 'round.stop') || pending) return false;
+     const offer = state.phase === 'idle' ? state.terminalOffer : null;
+     if (offer && !offer.isOwner && type === 'round.takeover' && data.roundId === offer.id) {
+       return this.request({ type, sessionId: this.sessionId, roundId: offer.id, requestId: newRequestId() });
+diff --git a/src/components/session-rounds/terminalReplay.ts b/src/components/session-rounds/terminalReplay.ts
+index 935558b..c1f19c5 100644
+--- a/src/components/session-rounds/terminalReplay.ts
++++ b/src/components/session-rounds/terminalReplay.ts
+@@ -5,31 +5,66 @@ type Terminal = {
+   resize: (cols: number, rows: number) => void;
+ };
+ 
++const cursors = new WeakMap<Terminal, {sessionId: string; stream: string; offset: number}>();
++const viewers = new WeakSet<Terminal>();
++export function terminalCursor(terminal: Terminal, id?: string) {
++  const saved = cursors.get(terminal);
++  if (saved && saved.sessionId === id) return {stream: saved.stream, offset: saved.offset};
++}
++export const viewing = (terminal: Terminal) => viewers.has(terminal);
++export const forgetCursor = (terminal: Terminal) => cursors.delete(terminal);
++
+ // Each connection gets its own replay consumer. xterm's write callback is
+ // a parser barrier: resize, reset, and unlock must follow any earlier bytes.
+ export function terminalReplay(sessionId: string, roundId: string | null, terminal: Terminal,
+-  current: () => boolean, mode: (manual: boolean) => void, ready: (truncated: boolean) => void) {
++  current: () => boolean, mode: (manual: boolean) => void, ready: (truncated: boolean, rebuilt: boolean) => void,
++  acknowledge?: (stream: string, credit: number) => void) {
++  let generation = 0;
++  const invalidate = () => { generation++; forgetCursor(terminal); };
+   let started = false;
+   let attached = false;
++  let rebuilt = false;
++  const reset = () => { terminal.reset(); rebuilt = true; };
+   const afterOutput = (action: () => void) => terminal.write('', () => { if (current()) action(); });
+   return (frame: Frame) => {
+-    if (frame.sessionId !== sessionId || !current()) return;
++    if (!current()) return;
++    if (frame.type === 'output') { invalidate(); return; }
++    if (frame.sessionId !== sessionId) return;
++    if (frame.type === 'round_terminal_mark') {
++      const { stream, offset, credit } = frame;
++      if (typeof stream !== 'string' || typeof credit !== 'number') return;
++      const ticket = generation;
++      afterOutput(() => {
++        if (ticket === generation && typeof offset === 'number' && Number.isSafeInteger(offset) && offset >= 0)
++          cursors.set(terminal, {sessionId, stream, offset});
++        acknowledge?.(stream, credit);
++      });
++      return;
++    }
+     if (frame.type === 'round_terminal_mode') {
+-      if (!started) {
+-        started = true;
+-        afterOutput(() => terminal.reset());
++      if (frame.mirror === true) viewers.add(terminal);
++      else viewers.delete(terminal);
++      if (!started && !frame.retained) {
++        invalidate();
++        afterOutput(reset);
+       }
++      started = true;
+       mode(!roundId && frame.mode === 'manual');
+     } else if (frame.type === 'round_attached') {
+       attached = Boolean(roundId && frame.roundId === roundId);
+-    } else if (frame.type === 'round_terminal_size') {
++    } else if (frame.type === 'round_terminal_size' || frame.type === 'round_terminal_snapshot') {
++      invalidate();
++      if (frame.type === 'round_terminal_snapshot') afterOutput(reset);
+       const { cols, rows } = frame;
+       if (typeof cols === 'number' && Number.isInteger(cols) && cols > 0 && cols <= 1000 &&
+           typeof rows === 'number' && Number.isInteger(rows) && rows > 0 && rows <= 1000) {
+         afterOutput(() => terminal.resize(cols, rows));
+       }
+     } else if (frame.type === 'round_terminal_ready' && frame.roundId === roundId && (!roundId || attached)) {
+-      afterOutput(() => ready(frame.truncated === true));
++      afterOutput(() => {
++        ready(frame.truncated === true, rebuilt);
++        rebuilt = false;
++      });
+     }
+   };
+ }
+diff --git a/src/components/session-rounds/useSessionRound.ts b/src/components/session-rounds/useSessionRound.ts
+index 12dc4a6..fddfb4b 100644
+--- a/src/components/session-rounds/useSessionRound.ts
++++ b/src/components/session-rounds/useSessionRound.ts
+@@ -3,7 +3,7 @@ import { useAuth } from '../auth/context/AuthContext';
+ import { useWebSocket } from '../../contexts/WebSocketContext';
+ import { RoundObserver, surfaceClientId, type Side } from './roundObserver';
+ 
+-export function useSessionRound(sessionId: string | null, side: Side, refresh: (id: string, committed: boolean) => Promise<boolean>) {
++export function useSessionRound(sessionId: string | null, side: Side, refresh: (id: string, committed: boolean, revision?: number) => Promise<boolean>, visible = true) {
+   const { user } = useAuth();
+   const account = String(user?.id ?? user?.username ?? '');
+   const { ws, subscribe } = useWebSocket();
+@@ -16,6 +16,7 @@ export function useSessionRound(sessionId: string | null, side: Side, refresh: (
+       return () => ws?.removeEventListener('close', listener);
+     },
+   }, refresh), [account, refresh, sessionId, side, subscribe, ws]);
++  useEffect(() => { round.setVisible(visible); }, [round,visible]);
+   useEffect(() => {
+     round.connect();
+     return () => round.disconnect();
+diff --git a/src/components/shell/hooks/useShellConnection.ts b/src/components/shell/hooks/useShellConnection.ts
+index c3e09fa..24cd772 100644
+--- a/src/components/shell/hooks/useShellConnection.ts
++++ b/src/components/shell/hooks/useShellConnection.ts
+@@ -4,7 +4,7 @@ import type { FitAddon } from '@xterm/addon-fit';
+ import type { Terminal } from '@xterm/xterm';
+ 
+ import type { Project, ProjectSession } from '../../../types/app';
+-import { terminalReplay } from '../../session-rounds/terminalReplay';
++import { terminalReplay, terminalCursor, viewing } from '../../session-rounds/terminalReplay';
+ import { TERMINAL_INIT_DELAY_MS } from '../constants/constants';
+ import { getShellWebSocketUrl, parseShellMessage, sendSocketMessage } from '../utils/socket';
+ 
+@@ -71,6 +71,7 @@ export function useShellConnection({
+   const connectingRef = useRef(false);
+   const forceRestartOnInitRef = useRef(false);
+   const suppressAutoConnectRef = useRef(false);
++  const failures = useRef(0);
+ 
+   const handleProcessCompletion = useCallback(
+     (output: string) => {
+@@ -144,7 +145,20 @@ export function useShellConnection({
+         setReplayTruncated(false);
+         setReplayError('');
+         let replay: ReturnType<typeof terminalReplay> | undefined;
++        let progress = Date.now();
++        const guard = window.setInterval(() => {
++          if (socket !== wsRef.current) window.clearInterval(guard);
++          else if (Date.now()-progress >= 30000) {
++            window.clearInterval(guard);
++            socket.close(4000, 'Terminal connection stalled');
++          }
++        }, 5000);
++        const ready = () => {
++          window.clearInterval(guard);
++          failures.current = 0;
++        };
+         socket.onopen = () => {
++          progress = Date.now();
+           if (socket !== wsRef.current) return;
+           setIsConnected(true);
+           setIsConnecting(false);
+@@ -158,28 +172,49 @@ export function useShellConnection({
+               return;
+             }
+ 
+-            currentFitAddon.fit();
++            const resume = !isPlainShellRef.current && !forceRestartOnInitRef.current
++              ? terminalCursor(currentTerminal, selectedSessionRef.current?.id) : undefined;
++            const localSize = resume ? currentFitAddon.proposeDimensions() : undefined;
++            if (!resume) currentFitAddon.fit();
+             const forceRestart = forceRestartOnInitRef.current;
+             forceRestartOnInitRef.current = false;
+ 
+             const id = selectedSessionRef.current?.id;
+             if (!isPlainShellRef.current && id && clientId) {
+-              replay = terminalReplay(id, attachRoundId || null, currentTerminal,
+-                () => Boolean(replay) && socket === wsRef.current && socket.readyState === WebSocket.OPEN &&
+-                  terminalRef.current === currentTerminal && selectedSessionRef.current?.id === id,
++              const isCurrentReplay = () => Boolean(replay) && socket === wsRef.current && socket.readyState === WebSocket.OPEN &&
++                terminalRef.current === currentTerminal && selectedSessionRef.current?.id === id;
++              replay = terminalReplay(id, attachRoundId || null, currentTerminal, isCurrentReplay,
+                 manual => {
+                   manualSocket.current = manual ? socket : null;
+                   setManual(manual);
+                 },
+-                truncated => {
++                (truncated, rebuilt) => {
++                  ready();
+                   setReplayTruncated(truncated);
+                   if (attachRoundId && truncated) {
+                     setReplayError('round.terminalIncomplete');
+                     return;
+                   }
+-                  initializedSocket.current = socket;
++                  const mirror = viewing(currentTerminal);
++                  if (!mirror && !attachRoundId && currentTerminal.element?.clientWidth) {
++                    const { cols, rows } = currentTerminal;
++                    currentFitAddon.fit();
++                    if (cols !== currentTerminal.cols || rows !== currentTerminal.rows) {
++                      sendSocketMessage(socket, { type: 'resize', cols: currentTerminal.cols, rows: currentTerminal.rows });
++                    }
++                  }
++                  if (rebuilt && currentTerminal.buffer.active.baseY > 0) {
++                    window.requestAnimationFrame(() => {
++                      if (isCurrentReplay()) currentTerminal.scrollToBottom();
++                    });
++                  }
++                  initializedSocket.current = mirror ? null : socket;
+                   setInputReady(true);
+                   setAttached(Boolean(attachRoundId));
++                },
++                (stream, credit) => {
++                  if (socket.readyState === WebSocket.OPEN)
++                    socket.send(JSON.stringify({type: 'round_terminal_ack', stream, credit}));
+                 });
+             }
+             sendSocketMessage(socket, {
+@@ -188,15 +223,17 @@ export function useShellConnection({
+               sessionId: isPlainShellRef.current ? null : selectedSessionRef.current?.id || null,
+               hasSession: isPlainShellRef.current ? false : Boolean(selectedSessionRef.current),
+               provider: isPlainShellRef.current ? 'plain-shell' : 'claude',
+-              cols: currentTerminal.cols,
+-              rows: currentTerminal.rows,
++              cols: localSize?.cols ?? currentTerminal.cols,
++              rows: localSize?.rows ?? currentTerminal.rows,
+               initialCommand: initialCommandRef.current,
+               isPlainShell: isPlainShellRef.current,
+               forceRestart: attachRoundId ? false : forceRestart,
+               clientId,
++              ...(replay ? {delivery: 1, resume} : {}),
+               ...(attachRoundId ? { attach: true, roundId: attachRoundId } : {}),
+             });
+             if (!replay) {
++              ready();
+               initializedSocket.current = socket;
+               setInputReady(true);
+             }
+@@ -206,12 +243,15 @@ export function useShellConnection({
+         socket.onmessage = (event) => {
+           const rawPayload = typeof event.data === 'string' ? event.data : String(event.data ?? '');
+           if (socket !== wsRef.current) return;
++          progress = Date.now();
+           const frame = parseShellMessage(rawPayload);
++          if (frame?.type === 'output') replay?.(frame);
+           if (frame?.type.startsWith('round_')) {
+             replay?.(frame);
+             return;
+           }
+           if (frame?.type === 'error' && replay) {
++            window.clearInterval(guard);
+             replay = undefined;
+             initializedSocket.current = null;
+             setInputReady(false);
+@@ -220,8 +260,10 @@ export function useShellConnection({
+           handleSocketMessage(frame);
+         };
+ 
+-        socket.onclose = () => {
++        socket.onclose = event => {
++          window.clearInterval(guard);
+           if (socket !== wsRef.current) return;
++          if (event.code !== 1000) failures.current = Math.min(failures.current + 1, 6);
+           wsRef.current = null;
+           setInputReady(false);
+           setAttached(false);
+@@ -234,9 +276,6 @@ export function useShellConnection({
+           if (socket !== wsRef.current) return;
+           initializedSocket.current = null;
+           setInputReady(false);
+-          setIsConnected(false);
+-          setIsConnecting(false);
+-          connectingRef.current = false;
+         };
+       } catch {
+         setIsConnected(false);
+@@ -299,7 +338,9 @@ export function useShellConnection({
+       return;
+     }
+ 
+-    connectToShell();
++    if (!failures.current) { connectToShell(); return; }
++    const timeout = window.setTimeout(() => connectToShell(), Math.min(10000, 250 * 2 ** failures.current));
++    return () => window.clearTimeout(timeout);
+   }, [autoConnect, connectToShell, isConnected, isConnecting, isInitialized]);
+ 
+   return {
+diff --git a/src/components/shell/hooks/useShellTerminal.ts b/src/components/shell/hooks/useShellTerminal.ts
+index a5c0504..8366f29 100644
+--- a/src/components/shell/hooks/useShellTerminal.ts
++++ b/src/components/shell/hooks/useShellTerminal.ts
+@@ -1,3 +1,4 @@
++import { forgetCursor, viewing } from '../../session-rounds/terminalReplay';
+ import { useCallback, useEffect, useRef, useState } from 'react';
+ import type { MutableRefObject, RefObject } from 'react';
+ import { ClipboardAddon, type IClipboardProvider } from '@xterm/addon-clipboard';
+@@ -118,6 +119,7 @@ export function useShellTerminal({
+       return;
+     }
+ 
++    forgetCursor(terminalRef.current);
+     terminalRef.current.clear();
+     terminalRef.current.write('\x1b[2J\x1b[H');
+   }, [terminalRef]);
+@@ -173,7 +175,7 @@ export function useShellTerminal({
+           nextTerminal.options.fontSize = fontSize;
+ 
+           const currentFitAddon = fitAddonRef.current;
+-          if (currentFitAddon) {
++          if (currentFitAddon && !viewing(nextTerminal)) {
+             currentFitAddon.fit();
+             sendSocketMessage(wsRef.current, {
+               type: 'resize',
+@@ -280,7 +282,7 @@ export function useShellTerminal({
+       resizeTimeoutRef.current = window.setTimeout(() => {
+         const currentFitAddon = fitAddonRef.current;
+         const currentTerminal = terminalRef.current;
+-        if (!currentFitAddon || !currentTerminal) {
++        if (!currentFitAddon || !currentTerminal || viewing(currentTerminal)) {
+           return;
+         }
+ 
+diff --git a/src/components/shell/types/types.ts b/src/components/shell/types/types.ts
+index 8276f9f..ffcd404 100644
+--- a/src/components/shell/types/types.ts
++++ b/src/components/shell/types/types.ts
+@@ -15,6 +15,8 @@ export type ShellInitMessage = {
+   initialCommand: string | null | undefined;
+   isPlainShell: boolean;
+   forceRestart?: boolean;
++  delivery?: number;
++  resume?: {stream: string; offset: number};
+   clientId?: string;
+   attach?: boolean;
+   roundId?: string;
+diff --git a/src/components/shell/view/Shell.tsx b/src/components/shell/view/Shell.tsx
+index 42492c0..a773b5f 100644
+--- a/src/components/shell/view/Shell.tsx
++++ b/src/components/shell/view/Shell.tsx
+@@ -12,6 +12,7 @@ import {
+   SHELL_RESTART_DELAY_MS,
+ } from '../constants/constants';
+ import { useShellRuntime } from '../hooks/useShellRuntime';
++import { viewing } from '../../session-rounds/terminalReplay';
+ import { useSessionRound } from '../../session-rounds/useSessionRound';
+ import RoundControls from '../../session-rounds/RoundControls';
+ import ShellHistory, { ShellPeerTurn } from '../../session-rounds/ShellHistory';
+@@ -87,7 +88,8 @@ export default function Shell({
+     onOutputRef,
+   });
+ 
+-  const terminalReadOnly = !inputReady || (!manual && !canInput());
++  const mirror = Boolean(terminalRef.current && viewing(terminalRef.current));
++  const terminalReadOnly = mirror || !inputReady || (!manual && !canInput());
+   useLayoutEffect(() => {
+     if (terminalRef.current) terminalRef.current.options.disableStdin = terminalReadOnly;
+   }, [terminalRef, isInitialized, terminalReadOnly]);
+@@ -175,8 +177,8 @@ export default function Shell({
+   }, [isConnected]);
+ 
+   useLayoutEffect(() => {
+-    if (isActive && isInitialized && inputReady) terminalRef.current?.focus();
+-  }, [isActive, inputReady, isInitialized, terminalRef]);
++    if (isActive && isInitialized && inputReady && !mirror) terminalRef.current?.focus();
++  }, [isActive, inputReady, isInitialized, mirror, terminalRef]);
+ 
+   const sessionDisplayName = useMemo(() => getSessionDisplayName(selectedSession, t('shell.status.newSession')), [selectedSession, t]);
+   const sessionDisplayNameShort = useMemo(
+@@ -275,11 +277,11 @@ export default function Shell({
+       <ShellHeader
+         roundAction={sessionId && !manual && view.state?.roundId && (view.state.phase === 'running' || view.state.phase === 'waiting') ? (
+           <button type="button" className="inline-flex h-8 shrink-0 items-center rounded-md bg-red-600 px-3 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-60"
+-            disabled={view.pending || !view.synced} onClick={() => void round.control('round.stop', { roundId: view.state?.roundId })}>
++            disabled={view.pending} onClick={() => void round.control('round.stop', { roundId: view.state?.roundId })}>
+             {t('round.stop')}
+           </button>
+         ) : undefined}
+-        history={sessionId && !manual ? <ShellHistory messages={store.getMessages(sessionId)} /> : undefined}
++        history={sessionId && !manual ? <ShellHistory messages={store.getMessages(sessionId)} older={store.getSessionSlot(sessionId)?.hasMore ? () => store.fetchMore(sessionId) : undefined} /> : undefined}
+         isConnected={isConnected}
+         isInitialized={isInitialized}
+         isRestarting={isRestarting}
+@@ -307,7 +309,7 @@ export default function Shell({
+         <div
+           ref={terminalContainerRef}
+           className="h-full w-full focus:outline-none"
+-          style={{ outline: 'none' }}
++          style={{ outline: 'none', overflow: mirror ? 'auto' : undefined }}
+         />
+ 
+         {overlayMode && (
+diff --git a/src/i18n/locales/en/chat.json b/src/i18n/locales/en/chat.json
+index 9a3fd08..79cadbc 100644
+--- a/src/i18n/locales/en/chat.json
++++ b/src/i18n/locales/en/chat.json
+@@ -1,5 +1,6 @@
+ {
+   "round": {
++    "older": "Load older messages",
+     "draft": "Chat draft",
+     "removeImage": "Remove {{name}}",
+     "savedDraft": "Saved draft",
+diff --git a/src/i18n/locales/zh-CN/chat.json b/src/i18n/locales/zh-CN/chat.json
+index 7937a6b..32ba7dc 100644
+--- a/src/i18n/locales/zh-CN/chat.json
++++ b/src/i18n/locales/zh-CN/chat.json
+@@ -1,5 +1,6 @@
+ {
+   "round": {
++    "older": "加载更早的消息",
+     "draft": "聊天草稿",
+     "removeImage": "移除 {{name}}",
+     "savedDraft": "已保存的草稿",
+diff --git a/src/stores/historyPage.ts b/src/stores/historyPage.ts
+new file mode 100644
+index 0000000..fa78806
+--- /dev/null
++++ b/src/stores/historyPage.ts
+@@ -0,0 +1,82 @@
++import { authenticatedFetch } from '../utils/api';
++import { scopedTranscript } from '../components/session-rounds/transcriptScope';
++import type { SessionSlot, NormalizedMessage } from './useSessionStore';
++
++type Page = {
++  messages: NormalizedMessage[];
++  total: number;
++  hasMore: boolean;
++  count?: number;
++  generation?: string;
++  revision?: number;
++  tokenUsage?: unknown;
++};
++
++const requests = new Map<string, Promise<Page>>();
++let account: string | null = null;
++
++export function historyPage(sessionId: string, limit: number | null, offset = 0) {
++  const active = localStorage.getItem('auth-token');
++  if (active !== account) {
++    account = active;
++    requests.clear();
++  }
++  const url = '/api/providers/sessions/' + encodeURIComponent(sessionId) + '/messages' +
++    (limit == null ? '' : '?limit=' + limit + '&offset=' + offset);
++  const pending = requests.get(url);
++  if (pending) return pending;
++  const controller = new AbortController();
++  const timer = setTimeout(() => controller.abort(), 30000);
++  const task: Promise<Page> = authenticatedFetch(url, {signal:controller.signal,cache:'no-store'})
++    .then(async (response: Response) => {
++      if (!response.ok) throw Error('History HTTP ' + response.status);
++      const body = await response.json();
++      const current = localStorage.getItem('auth-token');
++      if (active !== current && (!current || response.headers.get('X-Refreshed-Token') !== current))
++        throw Error('Account changed');
++      const data = body?.data ?? body;
++      return {...data, messages: scopedTranscript(sessionId,data.messages)};
++    }).finally(() => {
++      clearTimeout(timer);
++      if (requests.get(url) === task) requests.delete(url);
++      if (!requests.size) account = null;
++    });
++  requests.set(url,task);
++  return task;
++}
++
++export function sameSnapshot(slot: SessionSlot, page: Page) {
++  return slot.revision === page.revision && slot.generation === page.generation && slot.count === page.count;
++}
++
++export async function latestHistory(id: string, slot: SessionSlot, revision?: number) {
++  let page = await historyPage(id,20);
++  if (page.revision != null && revision != null && page.revision < revision) page = await historyPage(id,20);
++  if (page.revision != null && (page.revision < (slot.revision ?? 0) ||
++      (revision != null && page.revision !== revision))) throw Error('Stale revision');
++  if (!page.hasMore || !slot.fetchedAt) return page;
++  const previous = slot.serverMessages;
++  const appended = Math.max(0,(page.count ?? page.total) - (slot.count ?? slot.total));
++  const retained = Math.min(previous.length,Math.max(0,(page.count ?? page.total)-appended));
++  const target = appended + retained;
++  const chunks = [page.messages];
++  let fetched = page.messages.length;
++  let more: boolean = page.hasMore;
++  const canStitch = page.generation && page.generation === slot.generation && page.count != null &&
++    slot.count != null && page.count >= slot.count;
++  while (more && fetched < target) {
++    const overlap = fetched - appended;
++    if (canStitch && overlap > 0 && previous[previous.length-overlap]?.id === chunks[0][0]?.id) {
++      chunks.unshift(previous.slice(0,previous.length-overlap));
++      fetched = target;
++      break;
++    }
++    const older = await historyPage(id,Math.min(100,target-fetched),fetched);
++    if (page.revision !== older.revision || page.generation !== older.generation || page.count !== older.count ||
++        !older.messages.length) throw Error('Snapshot changed while bridging history');
++    chunks.unshift(older.messages);
++    fetched += older.messages.length;
++    more = older.hasMore;
++  }
++  return {...page, messages:chunks.flat(), hasMore:page.count == null ? more : fetched < page.count};
++}
+diff --git a/src/stores/useSessionStore.ts b/src/stores/useSessionStore.ts
+index 3e964ee..80cba83 100644
+--- a/src/stores/useSessionStore.ts
++++ b/src/stores/useSessionStore.ts
+@@ -9,8 +9,7 @@
+ 
+ import { useCallback, useMemo, useRef, useState } from 'react';
+ 
+-import { scopedTranscript } from '../components/session-rounds/transcriptScope';
+-import { authenticatedFetch } from '../utils/api';
++import { historyPage, latestHistory, sameSnapshot } from './historyPage';
+ import type { LLMProvider } from '../types/app';
+ 
+ // ─── NormalizedMessage (mirrors server/adapters/types.js) ────────────────────
+@@ -92,6 +91,9 @@ export interface NormalizedMessage {
+ export type SessionStatus = 'idle' | 'loading' | 'streaming' | 'error';
+ 
+ export interface SessionSlot {
++  revision?: number;
++  generation?: string;
++  count?: number;
+   serverMessages: NormalizedMessage[];
+   realtimeMessages: NormalizedMessage[];
+   merged: NormalizedMessage[];
+@@ -477,23 +479,10 @@ export function useSessionStore() {
+     notify(sessionId);
+ 
+     try {
+-      const params = new URLSearchParams();
+-      if (opts.limit !== null && opts.limit !== undefined) {
+-        params.append('limit', String(opts.limit));
+-        params.append('offset', String(opts.offset ?? 0));
+-      }
+-
+-      const qs = params.toString();
+-      const url = `/api/providers/sessions/${encodeURIComponent(sessionId)}/messages${qs ? `?${qs}` : ''}`;
+-      const response = await authenticatedFetch(url);
+-
+-      if (!response.ok) {
+-        throw new Error(`HTTP ${response.status}`);
+-      }
+-
+-      const body = await response.json();
+-      const data = body?.data ?? body;
+-      const messages = scopedTranscript(sessionId, data.messages);
++      const data = opts.limit === 20 && !opts.offset && slot.fetchedAt
++        ? await latestHistory(sessionId,slot)
++        : await historyPage(sessionId,opts.limit ?? null,opts.offset);
++      const messages = data.messages;
+ 
+       // A later-started fetch already applied: this response is stale.
+       if (fetchTicket <= slot._appliedFetchSeq) {
+@@ -501,6 +490,9 @@ export function useSessionStore() {
+       }
+       slot._appliedFetchSeq = fetchTicket;
+ 
++      slot.revision = data.revision;
++      slot.generation = data.generation;
++      slot.count = data.count;
+       slot.serverMessages = messages;
+       slot.total = data.total ?? messages.length;
+       slot.hasMore = Boolean(data.hasMore);
+@@ -538,26 +530,22 @@ export function useSessionStore() {
+     if (!slot.hasMore) return slot;
+ 
+     const fetchTicket = ++slot._fetchSeq;
+-    const params = new URLSearchParams();
+-    const limit = opts.limit ?? 20;
+-    params.append('limit', String(limit));
+-    params.append('offset', String(slot.offset));
+-
+-    const qs = params.toString();
+-    const url = `/api/providers/sessions/${encodeURIComponent(sessionId)}/messages${qs ? `?${qs}` : ''}`;
+-
++    const offset = slot.offset;
+     try {
+-      const response = await authenticatedFetch(url);
+-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+-      const body = await response.json();
+-      const data = body?.data ?? body;
+-      const olderMessages = scopedTranscript(sessionId, data.messages);
+-
+-      // A full fetch/refresh replaced serverMessages while this page was in
+-      // flight — prepending onto the new array would duplicate or misorder.
+-      if (fetchTicket <= slot._appliedFetchSeq) {
++      const data = await historyPage(sessionId,opts.limit ?? 20,offset);
++      if (slot.offset !== offset || fetchTicket <= slot._appliedFetchSeq) return slot;
++      if (!sameSnapshot(slot,data)) {
++        const updated = await latestHistory(sessionId,slot);
++        if (fetchTicket <= slot._appliedFetchSeq || offset !== slot.offset) return slot;
++        slot._appliedFetchSeq = fetchTicket;
++        Object.assign(slot,{revision:updated.revision,generation:updated.generation,count:updated.count,
++          offset:updated.messages.length,serverMessages:updated.messages,total:updated.total,hasMore:updated.hasMore});
++        recomputeMergedIfNeeded(slot);
++        notify(sessionId);
+         return slot;
+       }
++      const olderMessages = data.messages;
++
+       slot._appliedFetchSeq = fetchTicket;
+ 
+       // Prepend older messages (they're earlier in the conversation)
+@@ -618,25 +606,19 @@ export function useSessionStore() {
+   const refreshFromServer = useCallback(async (
+     sessionId: string,
+     committed = false,
++    revision?: number,
+   ) => {
+     const slot = getSlot(sessionId);
+     const existing = committed ? new Set(slot.realtimeMessages) : null;
+     const fetchTicket = ++slot._fetchSeq;
+     try {
+-      const url = `/api/providers/sessions/${encodeURIComponent(sessionId)}/messages`;
+-      const response = await authenticatedFetch(url);
+-
+-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+-      const body = await response.json();
+-      const data = body?.data ?? body;
+-
+-      // A later-started fetch already applied: applying this stale transcript
+-      // would erase rows the user has already seen (and re-prune realtime
+-      // rows against an outdated snapshot).
+-      if (fetchTicket <= slot._appliedFetchSeq) {
+-        return true;
+-      }
+-      const messages = scopedTranscript(sessionId, data.messages);
++      const data = await latestHistory(sessionId,slot,revision);
++      if (fetchTicket <= slot._appliedFetchSeq) return revision == null || slot.revision === revision;
++      slot.revision = data.revision;
++      slot.generation = data.generation;
++      slot.count = data.count;
++      slot.status = 'idle';
++      const messages = data.messages;
+       slot._appliedFetchSeq = fetchTicket;
+       slot.serverMessages = messages;
+       slot.total = data.total ?? slot.serverMessages.length;
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index 4332f9d..ead0d6c 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -19,7 +19,7 @@ async function until(fn) {
+   assert.fail('Timed out waiting for fixture condition: ' + fn.toString());
+ }
+ 
+-async function openApp(t, { shared, storageState, account = 1, home = false, projects = 1, holdTerminal = false } = {}) {
++async function openApp(t, { shared, storageState, account = 1, home = false, projects = 1, holdTerminal = false, mirrorFirst = false, retain = false } = {}) {
+   const context = shared || await browser.newContext({ viewport: { width: 1366, height: 900 }, storageState, serviceWorkers: 'block' });
+   if (!shared) t.after(() => context.close());
+   const page = await context.newPage();
+@@ -28,6 +28,7 @@ async function openApp(t, { shared, storageState, account = 1, home = false, pro
+   page.on('pageerror', e => errors.push(e.message));
+   t.after(() => assert.deepEqual(errors, []));
+   const messages = [];
++  const reads = [];
+   const sockets = [];
+   const requests = [];
+   const origin = 'http://igemini.test';
+@@ -61,7 +62,8 @@ async function openApp(t, { shared, storageState, account = 1, home = false, pro
+       } else if (frame.type === 'round.unobserve') {
+         peer.bindings.delete(frame.clientId);
+       } else if (frame.type === 'init' && !frame.attach) {
+-        send(peer, { type: 'round_terminal_mode', mode: 'claude', sessionId });
++        send(peer, { type: 'round_terminal_mode', mode: 'claude', sessionId, mirror: mirrorFirst, retained: retain && Boolean(frame.resume) });
++        mirrorFirst = false;
+         if (!holdTerminal) send(peer, { type: 'round_terminal_ready', sessionId, roundId: null, truncated: false });
+       }
+     });
+@@ -87,14 +89,20 @@ async function openApp(t, { shared, storageState, account = 1, home = false, pro
+     if (path === '/api/projects/p1/sessions') return json({ sessions: project.sessions });
+     if (path === '/api/session-copies') return json({ copies: [] });
+     if (path.endsWith('/messages')) {
++      const limit=Number(url.searchParams.get('limit')) || messages.length;
++      const offset=Number(url.searchParams.get('offset')) || 0;
++      reads.push({limit,offset});
+       if (readBarrier) await readBarrier;
+-      return json({ data: { messages, total: messages.length } });
++      const end=Math.max(0,messages.length-offset);
++      const start=Math.max(0,end-limit);
++      return json({ data: {messages:messages.slice(start,end),total:messages.length,count:messages.length,
++        hasMore:start>0,generation:'fixture',revision:current.revision} });
+     }
+     return json({});
+   });
+   await page.goto(home ? origin : origin + '/session/' + sessionId);
+   if (!home) await until(() => requests.find(({ frame }) => frame.type === 'round.observe' && frame.side === 'chat'));
+-  return { page, context, origin, requests, sessionId, publish, send, body, messages, holdReads() {
++  return { page, context, origin, requests, sessionId, publish, send, body, messages, reads, holdReads() {
+     let release;
+     readBarrier = new Promise(resolve => { release = resolve; });
+     return () => { readBarrier = null; release(); };
+@@ -114,6 +122,13 @@ test('terminal only takes focus and the first key after replay; early keys never
+   await page.keyboard.press('x');
+   await page.keyboard.press('Enter');
+   await page.keyboard.press('Escape');
++  assert.equal(requests.find(entry=>entry.frame.type==='init').frame.delivery,1);
++  app.send(peer,{type:'round_terminal_snapshot',sessionId,cols:90,rows:28});
++  app.send(peer,{type:'output',data:'test / 中文'});
++  app.send(peer,{type:'round_terminal_mark',sessionId,stream:'stream-one',offset:30,credit:92});
++  const ack=await until(()=>requests.find(request=>request.frame.type==='round_terminal_ack'));
++  assert.equal(ack.frame.credit,92);
++  assert.equal(ack.frame.stream,'stream-one');
+   app.send(peer,{type:'round_terminal_ready',sessionId,roundId:null,truncated:false});
+   await until(() => tty.evaluate(element => !element.closest('[inert]') && document.activeElement === element));
+   assert.deepEqual(inputs(),[]);
+@@ -122,6 +137,95 @@ test('terminal only takes focus and the first key after replay; early keys never
+   assert.deepEqual(inputs(),['z']);
+ });
+ 
++test('full replay follows the live prompt, but retained reconnects preserve manual scroll', async context => {
++  const {page,requests,sessionId,send} = await openApp(context,{holdTerminal:true,retain:true});
++  await page.getByRole('button',{name:'Shell',exact:true}).click();
++  const connections = () => requests.filter(({frame})=>frame.type==='init');
++  const {peer} = await until(()=>connections()[0]);
++  const ready = {type:'round_terminal_ready',sessionId,roundId:null,truncated:false};
++  const viewport = page.locator('.xterm:visible .xterm-viewport');
++  const atBottom = () => viewport.evaluate(element=>element.scrollTop>0 && element.scrollTop===element.scrollHeight-element.clientHeight);
++  const scrollBack = async () => {
++    await page.locator('.xterm:visible .xterm-screen').evaluate(element=>{
++      element.dispatchEvent(new WheelEvent('wheel',{bubbles:true,cancelable:true,deltaY:-100000}));
++    });
++    await until(()=>viewport.evaluate(element=>element.scrollTop===0));
++  };
++  send(peer,{type:'output',data:'history\r\n'.repeat(400)+'active request'});
++  send(peer,{type:'round_terminal_mark',sessionId,stream:'stable',offset:4100,credit:4100});
++  await until(()=>requests.some(({frame})=>frame.type==='round_terminal_ack'));
++  await until(atBottom);
++  await scrollBack();
++  send(peer,ready);
++  await until(atBottom);
++  await scrollBack();
++  await peer.ws.close({code:4001,reason:'test interruption'});
++  const next = await until(()=>connections()[1]);
++  assert.equal(next.frame.resume?.stream,'stable');
++  send(next.peer,{type:'output',data:'\r\nstill running'});
++  send(next.peer,ready);
++  await until(()=>page.locator('.xterm:visible textarea').evaluate(element=>!element.closest('[inert]')));
++  await delay(150);
++  assert.equal(await viewport.evaluate(element=>element.scrollTop),0);
++});
++
++test('a phone leaving a desktop mirror restores its own viewport before accepting input', async context => {
++  const {page,requests,sessionId,send} = await openApp(context,{holdTerminal:true,mirrorFirst:true});
++  await page.setViewportSize({width:390,height:840});
++  await page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first().click();
++  const connections = () => requests.filter(({frame})=>frame.type==='init');
++  const first = await until(()=>connections()[0]);
++  assert(first.frame.cols < 80);
++  const screenWidth = () => page.locator('.xterm:visible .xterm-screen').evaluate(element=>element.clientWidth);
++  const snapshot = {type:'round_terminal_snapshot',sessionId,cols:140,rows:54};
++  const ready = {type:'round_terminal_ready',sessionId,roundId:null,truncated:false};
++  send(first.peer,snapshot);
++  send(first.peer,{type:'output',data:'active task'});
++  send(first.peer,{type:'round_terminal_mark',sessionId,stream:'desktop',offset:90,credit:80});
++  send(first.peer,ready);
++  await until(()=>requests.some(({frame})=>frame.type==='round_terminal_ack'));
++  await until(async()=>await screenWidth()>900);
++  const boundary = requests.length;
++  await page.setViewportSize({width:430,height:780});
++  await delay(350);
++  assert(!requests.slice(boundary).some(({frame})=>frame.type==='resize'));
++  await first.peer.ws.close({code:1000,reason:'Turn ended'});
++  const next = await until(()=>connections()[1]);
++  assert.equal(next.frame.resume?.stream,'desktop');
++  assert(next.frame.cols > first.frame.cols && next.frame.cols < 80,'new PTY must start at phone width');
++  send(next.peer,snapshot);
++  send(next.peer,ready);
++  await until(()=>requests.some(({frame,peer})=>peer===next.peer && frame.type==='resize' && frame.cols===next.frame.cols));
++  await until(async()=>await screenWidth()<=430);
++  await page.locator('.xterm:visible textarea').press('q');
++  await until(()=>requests.some(({frame,peer})=>peer===next.peer && frame.type==='input' && frame.data==='q'));
++});
++
++test('a long publication crosses page boundaries; a phone can view the terminal and stop while history stalls',async context=>{
++  const app=await openApp(context);
++  const {page,requests,messages,reads,publish,body}=app;
++  await page.locator('.chat-composer-shell textarea:visible').waitFor();
++  await until(()=>page.locator('.chat-composer-shell textarea:visible').isEditable());
++  for (let index=0;index<54;index++) messages.push(body('published-'+index));
++  publish({revision:1,committedSide:'shell',outcome:'completed'});
++  await page.getByText('published-53',{exact:true}).waitFor();
++  assert.ok(reads.some(entry=>entry.offset===20));
++  assert.ok(reads.every(entry=>entry.limit>0 && entry.limit<=100));
++  const release=app.holdReads();
++  try {
++    await page.getByRole('button',{name:'Shell',exact:true}).click();
++    const init=await until(()=>requests.find(entry=>entry.frame.type==='init'));
++    await page.setViewportSize({width:390,height:820});
++    publish({revision:1,roundId:'live',side:'shell',phase:'running',isOwner:false,ownerConnected:true});
++    await page.getByRole('status').getByText('Shell is working',{exact:true}).waitFor();
++    const stop=page.getByRole('button',{name:'Stop turn',exact:true});
++    await stop.click();
++    await until(()=>requests.find(entry=>entry.frame.type==='round.stop'));
++    assert.ok(!requests.some(entry=>entry.frame.type==='chat.queue'));
++    assert.equal(init.frame.delivery,1);
++  } finally { release(); }
++});
++
+ test('queue: owner can enqueue, edit and cancel, never flushes drafts or a duplicate on idle', async testContext => {
+   const {page, requests, publish, send, sessionId} = await openApp(testContext);
+   const composer = page.locator('[data-round-chat] textarea:visible');
+diff --git a/tests/session-round-ui/live.mjs b/tests/session-round-ui/live.mjs
+index 9abc7b5..c14519a 100644
+--- a/tests/session-round-ui/live.mjs
++++ b/tests/session-round-ui/live.mjs
+@@ -17,7 +17,7 @@ import { screen, menuAppearance, nativeReady, assertSlashMenu, composer, tty } f
+ const { chromium } = await import(process.env.IGEMINI_TEST_PLAYWRIGHT || 'playwright');
+ const selectedCase = process.argv.find(arg => arg.startsWith('--case='))?.slice(7);
+ const controlCases = ['menu','form','stop','manual','race'];
+-assert(!selectedCase || [...controlCases,'native','claude','codex','menu-sync','queue'].includes(selectedCase),'Unknown --case');
++assert(!selectedCase || [...controlCases,'native','claude','codex','menu-sync','queue','long-shell'].includes(selectedCase),'Unknown --case');
+ const entryOnly = process.argv.includes('--entry-only');
+ const root = await fs.realpath(process.argv[2]);
+ const cli = await fs.realpath(process.argv[3]);
+@@ -32,6 +32,9 @@ const env = {
+   DISABLE_GROWTHBOOK: '1', DISABLE_TELEMETRY: '1', DISABLE_AUTOUPDATER: '1', DISABLE_ERROR_REPORTING: '1',
+   DISABLE_INSTALLATION_CHECKS: '1', CLAUDE_CODE_ATTRIBUTION_HEADER: '0', HOST: '127.0.0.1',
+ };
++if (selectedCase==='long-shell') Object.assign(env,{
++  ANTHROPIC_MODEL:'deepseek-v4-pro[1m]',CLAUDE_CODE_AUTO_COMPACT_WINDOW:'786432',CLAUDE_CODE_EFFORT_LEVEL:'max'
++});
+ const results = [], gates = new Map(), reached = new Set(), failures = [];
+ const output = [];
+ const calls = new Map();
+@@ -56,6 +59,10 @@ const model = http.createServer(async (req, res) => {
+     });
+     let reply = { type:'text', text:'Fixture ready' };
+     if (marker) {
++      if (selectedCase==='long-shell' && marker.startsWith('NATIVE-HOLD-')) {
++        assert.equal(data.model,'deepseek-v4-pro');
++        assert(raw.includes('EARLY-BOUNDARY 0') && raw.includes('LATE-BOUNDARY 899'),'native context lost seed messages');
++      }
+       reached.add(marker);
+       calls.set(marker,(calls.get(marker)||0)+1);
+       if (gates.has(marker)) await gates.get(marker).wait;
+@@ -185,8 +192,30 @@ const readTurn = (kind,stage='CHAT') => [
+   ['text',[stage+'-ASK-'+kind]], ['tool_use',['Read',stage+'-'+kind+'.txt']],
+   ['tool_result',[stage+'-TOOL-'+kind]], ['text',[stage+'-REPLY-'+kind]],
+ ];
+-async function windowFor(id) {
+-  const context = await browser.newContext({ viewport: { width: 1500, height: 970 }, serviceWorkers: 'block' });
++async function windowFor(id,mobile=false) {
++  const viewport = mobile ? {width:390,height:840} : {width:1500,height:970};
++  const context = await browser.newContext({viewport,isMobile:mobile,hasTouch:mobile,serviceWorkers:'block'});
++  if (selectedCase==='long-shell') await context.addInitScript(slow => {
++    window.WebSocket = class extends WebSocket {
++      constructor(url,...args) {
++        super(url,...args);
++        if (new URL(url,location.href).pathname==='/shell') {
++          this.delayed = slow && !window.fixtureTerminal;
++          window.fixtureTerminal = this;
++        }
++      }
++      set onmessage(handler) {
++        if (!handler || !this.delayed) { super.onmessage = handler; return; }
++        let due = 0;
++        const encoder = new TextEncoder();
++        super.onmessage = event => {
++          const now = performance.now();
++          due = Math.max(now,due)+encoder.encode(event.data).length/22;
++          setTimeout(()=>{ if (this.readyState===WebSocket.OPEN) handler.call(this,event); },due-now);
++        };
++      }
++    };
++  },mobile && process.argv.includes('--slow-phone'));
+   await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+   await context.addInitScript(({ origin, token }) => {
+     if (location.origin !== origin) return;
+@@ -202,7 +231,7 @@ async function windowFor(id) {
+     socket.on('framereceived', ({payload}) => received.push(JSON.parse(String(payload))));
+   });
+   await page.goto(id ? origin + '/session/' + id : origin);
+-  if (id) {
++  if (id && !mobile) {
+     const observe=await until(()=>frames.find(f=>f.type==='round.observe' && f.sessionId===id && f.side==='chat'),
+       'chat observed the requested app session');
+     await until(()=>received.some(f=>f.kind==='round_state' && f.clientId===observe.clientId && f.sessionId===id && f.phase==='idle'),
+@@ -217,6 +246,106 @@ async function selectSession(page, sessionId) {
+   await link.click();
+   await page.waitForURL(url => url.pathname === '/session/' + sessionId);
+ }
++async function testLongShell() {
++  const id = (await request('/api/providers/sessions',{provider:'claude',projectPath:project})).data.sessionId;
++  const native = randomUUID();
++  const seed = path.join(config,'projects',project.replace(/[^a-z0-9-]/gi,'-'),native+'.jsonl');
++  let parentUuid = null;
++  const records = Array.from({length:900}, (_,index) => {
++    const uuid = randomUUID();
++    const role = index%2 ? 'assistant' : 'user';
++    const label = index===0 ? 'EARLY-BOUNDARY' : index===899 ? 'LATE-BOUNDARY' : 'sample';
++    const text = label+' '+index+' '+(index%2 ? 'x'.repeat(6400) : 'small request');
++    const message = index%2 ? {role,id:'msg_'+uuid,type:'message',model:'deepseek-v4-pro',stop_reason:'end_turn',
++      content:[{type:'text',text}],usage:{input_tokens:index*554,output_tokens:90}} : {role,content:text};
++    const record = {uuid,parentUuid,cwd:project,type:role,sessionId:native,isSidechain:false,userType:'external',
++      timestamp:new Date(Date.now()-(910-index)*1000).toISOString(),message};
++    parentUuid = uuid;
++    return record;
++  });
++  await source(seed,records);
++  const db = new DatabaseSync(env.DATABASE_PATH,{timeout:3000});
++  try {
++    assert.equal(db.prepare('UPDATE sessions SET provider_session_id=?, jsonl_path=? WHERE session_id=?').run(native,seed,id).changes,1);
++  } finally { db.close(); }
++
++  const task = 'NATIVE-HOLD-'+randomUUID();
++  const release = hold(task);
++  const owner = await windowFor(id);
++  const page = owner.page;
++  latestShell = page;
++  const state = view => view.received.findLast(frame=>frame.kind==='round_state' && frame.sessionId===id);
++  const shellTab = target => target.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first();
++  const chatTab = page.getByRole('button',{name:'Chat',exact:true});
++  let phone;
++  try {
++    await shellTab(page).click();
++    await nativeReady(page,until);
++    await tty(page).focus();
++    await page.keyboard.type(task);
++    await page.keyboard.press('Enter');
++    await until(()=>reached.has(task),'resumed native request',40000);
++    const token = state(owner).roundId;
++    const pid = activePid(id,token);
++    assert(pid>0);
++    const restored = async (view,edge,mirror) => {
++      await until(()=>view.received.slice(edge).some(frame=>frame.type==='round_terminal_ready'),'replay ready',55000);
++      await until(()=>tty(view.page).evaluate(element=>!element.closest('[inert]')),'parsed terminal',55000);
++      await until(async()=>(await screen(view.page)).includes(task.slice(0,21)),'live task on screen');
++      assert.equal(view.received.slice(edge).find(frame=>frame.type==='round_terminal_mode')?.mirror,mirror);
++      assert.equal(activePid(id,token),pid);
++      assert.equal(calls.get(task),1);
++    };
++    const switching = owner.received.length;
++    await chatTab.click();
++    await until(async()=>!await composer(page).isEditable(),'chat is read-only');
++    await shellTab(page).click();
++    await restored(owner,switching,false);
++    const dropped = owner.received.length;
++    await page.evaluate(()=>window.fixtureTerminal.close(4001,'test interruption'));
++    await restored(owner,dropped,false);
++
++    phone = await windowFor(id,true);
++    await shellTab(phone.page).tap();
++    await restored(phone,0,true);
++    assert.equal(phone.frames.filter(frame=>frame.type==='init').length,1);
++    assert.equal(state(phone).isOwner,false);
++    const before = phone.frames.length;
++    await tty(phone.page).focus();
++    await phone.page.keyboard.type('NOT-WRITABLE');
++    await phone.page.keyboard.press('Enter');
++    await phone.page.setViewportSize({width:430,height:780});
++    await delay(350);
++    assert(!phone.frames.slice(before).some(frame=>frame.type==='input' || frame.type==='resize'));
++    const boundary = phone.received.length;
++    release();
++    await until(()=>state(owner)?.phase==='idle' && state(owner).outcome==='completed','Shell committed');
++    await until(()=>phone.received.slice(boundary).some(frame=>frame.type==='round_terminal_mode' && frame.mirror===false),'mirror ended');
++    await nativeReady(phone.page,until);
++    await until(()=>phone.page.locator('.xterm:visible').evaluate(element=>
++      element.querySelector('.xterm-screen').clientWidth<=element.parentElement.clientWidth),'local terminal width');
++    await tty(phone.page).press('q');
++    await until(()=>phone.frames.slice(before).some(frame=>frame.type==='input' && frame.data==='q'),'local first key');
++    await tty(phone.page).press('Backspace');
++    await chatTab.click();
++    await page.getByText('CONFIRMED '+task,{exact:true}).first().waitFor();
++    await until(()=>composer(page).isEditable(),'chat unlocked');
++    const follow = 'NATIVE-PARALLEL-'+randomUUID();
++    await composer(page).fill(follow);
++    await composer(page).press('Enter');
++    await page.getByText('CONFIRMED '+follow,{exact:true}).first().waitFor({timeout:25000});
++    await shellTab(page).click();
++    await until(()=>peerTurn(page,[['text',['CONFIRMED '+follow]]]),'chat reply back in Shell');
++    assert.equal(calls.get(task),1);
++    assert.equal(calls.get(follow),1);
++    results.push({longShell:'450 turns, reconnect, mobile mirror, first key and bidirectional continuation'});
++  } finally {
++    release();
++    await phone?.context.close();
++    await owner.context.close();
++  }
++}
++
+ async function testQueue() {
+   const id = (await request('/api/providers/sessions', { provider:'claude', projectPath:project })).data.sessionId;
+   const chat = await windowFor(id), shell = await windowFor(id);
+@@ -438,7 +567,12 @@ try {
+     console.error('Entry view:',(await empty.page.locator('body').innerText()).slice(-1100));
+     throw error;
+   } finally { await empty.context.close(); }
+-  if (!entryOnly) {
++  if (!entryOnly && selectedCase==='long-shell') {
++    await testLongShell();
++    assert.deepEqual(await sourceManifest(),originals);
++    assert.deepEqual(failures,[]);
++    console.log(JSON.stringify({version,results}));
++  } else if (!entryOnly) {
+     const ids = {};
+     if (selectedCase === 'queue' || (!selectedCase && !process.argv.includes('--controls-only'))) await testQueue();
+     for (const [provider, id] of selectedCase === 'queue' ? [] : [['claude', native], ['codex', external]]) {
+diff --git a/package.json b/package.json
+index 39bba9e..fcbf6bb 100644
+--- a/package.json
++++ b/package.json
+@@ -152,8 +152,10 @@
+     "@vscode/ripgrep": "^1.17.1",
+     "@xterm/addon-clipboard": "^0.1.0",
+     "@xterm/addon-fit": "^0.10.0",
++    "@xterm/addon-serialize": "0.13.0",
+     "@xterm/addon-web-links": "^0.11.0",
+     "@xterm/addon-webgl": "^0.18.0",
++    "@xterm/headless": "5.5.0",
+     "@xterm/xterm": "^5.5.0",
+     "bcrypt": "^6.0.0",
+     "better-sqlite3": "^12.6.2",
+diff --git a/package-lock.json b/package-lock.json
+index 7278f86..3ad97f9 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -28,8 +28,10 @@
+         "@vscode/ripgrep": "^1.17.1",
+         "@xterm/addon-clipboard": "^0.1.0",
+         "@xterm/addon-fit": "^0.10.0",
++        "@xterm/addon-serialize": "0.13.0",
+         "@xterm/addon-web-links": "^0.11.0",
+         "@xterm/addon-webgl": "^0.18.0",
++        "@xterm/headless": "5.5.0",
+         "@xterm/xterm": "^5.5.0",
+         "bcrypt": "^6.0.0",
+         "better-sqlite3": "^12.6.2",
+@@ -6835,6 +6837,15 @@
+         "@xterm/xterm": "^5.0.0"
+       }
+     },
++    "node_modules/@xterm/addon-serialize": {
++      "version": "0.13.0",
++      "resolved": "https://registry.npmjs.org/@xterm/addon-serialize/-/addon-serialize-0.13.0.tgz",
++      "integrity": "sha512-kGs8o6LWAmN1l2NpMp01/YkpxbmO4UrfWybeGu79Khw5K9+Krp7XhXbBTOTc3GJRRhd6EmILjpR8k5+odY39YQ==",
++      "license": "MIT",
++      "peerDependencies": {
++        "@xterm/xterm": "^5.0.0"
++      }
++    },
+     "node_modules/@xterm/addon-web-links": {
+       "version": "0.11.0",
+       "resolved": "https://registry.npmjs.org/@xterm/addon-web-links/-/addon-web-links-0.11.0.tgz",
+@@ -6853,6 +6864,12 @@
+         "@xterm/xterm": "^5.0.0"
+       }
+     },
++    "node_modules/@xterm/headless": {
++      "version": "5.5.0",
++      "resolved": "https://registry.npmjs.org/@xterm/headless/-/headless-5.5.0.tgz",
++      "integrity": "sha512-5xXB7kdQlFBP82ViMJTwwEc3gKCLGKR/eoxQm4zge7GPBl86tCdI0IdPJjoKd8mUSFXz5V7i/25sfsEkP4j46g==",
++      "license": "MIT"
++    },
+     "node_modules/@xterm/xterm": {
+       "version": "5.5.0",
+       "resolved": "https://registry.npmjs.org/@xterm/xterm/-/xterm-5.5.0.tgz",

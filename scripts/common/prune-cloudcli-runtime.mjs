@@ -33,6 +33,8 @@ const RUNTIME_ROOTS = Object.freeze([
   // native CLI payload is intentionally excluded from current iGemini builds.
   '@openai/codex-sdk',
   '@vscode/ripgrep',
+  '@xterm/headless',
+  '@xterm/addon-serialize',
   'bcrypt',
   'better-sqlite3',
   'chokidar',
@@ -414,7 +416,7 @@ function verifyModuleImports(root, runtimeNode) {
   const probe = `
     const { createRequire } = require('node:module');
     const r = createRequire(${JSON.stringify(path.join(root, 'runtime-probe.cjs'))});
-    for (const name of ['better-sqlite3','bcrypt','node-pty','@vscode/ripgrep']) r(name);
+    for (const name of ['better-sqlite3','bcrypt','node-pty','@vscode/ripgrep','@xterm/headless','@xterm/addon-serialize']) r(name);
     Promise.all([import('@anthropic-ai/claude-agent-sdk'), import('@openai/codex-sdk')])
       .then(() => process.stdout.write('runtime imports ok\\n'))
       .catch((error) => { console.error(error); process.exit(2); });
