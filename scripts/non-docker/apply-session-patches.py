@@ -30,6 +30,9 @@ PATCHES = (
     "110-terminal-viewport-lifecycle.patch",
     "115-queue-recovery.patch",
     "120-long-sessions.patch",
+    "125-startup-recovery.patch",
+    "130-brand-identity.patch",
+    "135-stop-and-send.patch",
 )
 
 

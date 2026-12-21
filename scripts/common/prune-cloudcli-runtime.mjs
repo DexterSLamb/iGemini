@@ -83,6 +83,10 @@ const STRIP_DIST_ENTRIES = [
   // manifest and notification icon patch. Do not ship a dormant blue logo
   // that browsers or future wrappers could rediscover by convention.
   'logo-32.png', 'logo-64.png', 'logo-128.png', 'logo-256.png', 'logo-512.png',
+  'logo.svg', 'icons/icon-template.svg',
+  'icons/icon-72x72.svg', 'icons/icon-96x96.svg', 'icons/icon-128x128.svg',
+  'icons/icon-144x144.svg', 'icons/icon-152x152.svg', 'icons/icon-192x192.svg',
+  'icons/icon-384x384.svg', 'icons/icon-512x512.svg',
 ];
 const DEPENDENCY_TEST_DIRECTORY_NAMES = new Set(['test', 'tests', '__tests__']);
 

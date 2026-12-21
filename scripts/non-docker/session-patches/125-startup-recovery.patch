@@ -1,0 +1,145 @@
+diff --git a/public/sw.js b/public/sw.js
+index 22c9b9b..d57ce97 100755
+--- a/public/sw.js
++++ b/public/sw.js
+@@ -1,73 +1,20 @@
+-// Service Worker for CloudCLI PWA
+-// Cache only manifest (needed for PWA install). HTML and JS are never pre-cached
+-// so a rebuild + refresh always picks up the latest assets.
+-const CACHE_NAME = 'claude-ui-v2';
+-const urlsToCache = [
+-  '/manifest.json'
+-];
+-
+-// Install event
+ self.addEventListener('install', event => {
+-  event.waitUntil(
+-    caches.open(CACHE_NAME)
+-      .then(cache => cache.addAll(urlsToCache))
+-  );
+-  self.skipWaiting();
++  event.waitUntil(self.skipWaiting());
+ });
+ 
+-// Fetch event — network-first for everything except hashed assets
+-self.addEventListener('fetch', event => {
+-  const url = event.request.url;
+-
+-  // Never intercept API requests or WebSocket upgrades
+-  if (url.includes('/api/') || url.includes('/ws')) {
+-    return;
+-  }
+-
+-  // Navigation requests (HTML) — always go to network, no caching
+-  if (event.request.mode === 'navigate') {
+-    event.respondWith(
+-      fetch(event.request).catch(() => caches.match('/manifest.json').then(() =>
+-        new Response('<h1>Offline</h1><p>Please check your connection.</p>', {
+-          headers: { 'Content-Type': 'text/html' }
+-        })
+-      ))
+-    );
+-    return;
+-  }
+-
+-  // Hashed assets (JS/CSS in /assets/) — cache-first since filenames change per build
+-  if (url.includes('/assets/')) {
+-    event.respondWith(
+-      caches.match(event.request).then(cached => {
+-        if (cached) return cached;
+-        return fetch(event.request).then(response => {
+-          const clone = response.clone();
+-          caches.open(CACHE_NAME).then(cache => cache.put(event.request, clone));
+-          return response;
+-        });
+-      })
+-    );
+-    return;
+-  }
+-
+-  // Everything else — network-first
+-  event.respondWith(
+-    fetch(event.request).catch(() => caches.match(event.request))
+-  );
++self.addEventListener('activate', event => {
++  event.waitUntil(self.clients.claim());
+ });
+ 
+-// Activate event — purge old caches
+-self.addEventListener('activate', event => {
+-  event.waitUntil(
+-    caches.keys().then(cacheNames =>
+-      Promise.all(
+-        cacheNames
+-          .filter(name => name !== CACHE_NAME)
+-          .map(name => caches.delete(name))
+-      )
+-    )
+-  );
+-  self.clients.claim();
++self.addEventListener('fetch', event => {
++  const { request } = event;
++  if (request.method !== 'GET' || request.mode !== 'navigate') return;
++  const url = new URL(request.url);
++  if (url.origin !== self.location.origin || /^\/(?:api|ws|cdn-cgi)(?:\/|$)/.test(url.pathname)) return;
++  event.respondWith(fetch(request).catch(() =>
++    new Response('<h1>Offline</h1><p>Please check your connection.</p><button onclick="location.reload()">Retry</button>', {
++      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
++    })
++  ));
+ });
+ 
+diff --git a/index.html b/index.html
+index 3937e33..674f63b 100644
+--- a/index.html
++++ b/index.html
+@@ -7,4 +7,49 @@
+     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
+     <title>iGemini</title>
++    <script>
++      (() => {
++        const worker = navigator.serviceWorker;
++        const previous = worker?.controller;
++        const initialUrl = location.href;
++        const retryKey = 'igemini.assetRetry';
++        let failed = false;
++        let changed = false;
++        let retry;
++        function recover() {
++          const root = document.getElementById('root');
++          if (!failed || !root || root.firstChild || location.href !== initialUrl) return;
++          if (changed && previous && !location.search && !location.hash) {
++            try {
++              if (!sessionStorage.getItem(retryKey)) {
++                sessionStorage.setItem(retryKey, '1');
++                location.replace(initialUrl);
++                return;
++              }
++            } catch {}
++          }
++          if (retry) return;
++          retry = document.createElement('button');
++          retry.id = 'ig-asset-retry';
++          retry.textContent = navigator.language.startsWith('zh') ? '重新加载 iGemini' : 'Reload iGemini';
++          retry.style.cssText = 'display:block;margin:30vh auto;padding:10px 18px;font:inherit;cursor:pointer';
++          retry.onclick = () => { if (!root.firstChild && location.href === initialUrl) location.replace(initialUrl); };
++          root.after(retry);
++        }
++        window.addEventListener('error', event => {
++          const script = event.target;
++          if (script?.tagName === 'SCRIPT' && script.type === 'module' && script.src.startsWith(location.origin + '/assets/')) {
++            failed = true;
++            recover();
++          }
++        }, true);
++        worker?.addEventListener('controllerchange', () => { changed = true; recover(); }, {once:true});
++        window.addEventListener('load', () => {
++          if (failed) recover();
++          else {
++            try { sessionStorage.removeItem(retryKey); } catch {}
++          }
++        }, {once:true});
++      })();
++    </script>
+ 
+     <!-- iGemini uses the host OS font stack; no external font request. -->

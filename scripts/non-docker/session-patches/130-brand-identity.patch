@@ -1,0 +1,100 @@
+diff --git a/src/components/auth/view/AuthLoadingScreen.tsx b/src/components/auth/view/AuthLoadingScreen.tsx
+index 7e5773c..117fcec 100644
+--- a/src/components/auth/view/AuthLoadingScreen.tsx
++++ b/src/components/auth/view/AuthLoadingScreen.tsx
+@@ -1,30 +1,22 @@
+-import { MessageSquare } from 'lucide-react';
+-
+-const loadingDotAnimationDelays = ['0s', '0.1s', '0.2s'];
++import { useTranslation } from 'react-i18next';
++import frenchCommon from '../../../i18n/locales/fr/common.json';
+ 
+ export default function AuthLoadingScreen() {
+-  return (
+-    <div className="flex min-h-screen items-center justify-center bg-background p-4">
+-      <div className="text-center" role="status" aria-live="polite">
+-        <div className="mb-4 flex justify-center">
+-          <div className="flex h-16 w-16 items-center justify-center rounded-lg bg-primary shadow-sm">
+-            <MessageSquare className="h-8 w-8 text-primary-foreground" aria-hidden />
+-          </div>
+-        </div>
+-
+-        <h1 className="mb-2 text-2xl font-bold text-foreground">iGemini</h1>
++  const { t, i18n } = useTranslation('common');
++  const loading = i18n.language === 'fr' ? frenchCommon.status.loading : t('status.loading');
+ 
+-        <div aria-hidden className="flex items-center justify-center space-x-2">
+-          {loadingDotAnimationDelays.map((delay) => (
+-            <div
+-              key={delay}
+-              className="h-2 w-2 animate-bounce rounded-full bg-blue-500"
+-              style={{ animationDelay: delay }}
+-            />
+-          ))}
+-        </div>
+-
+-        <p className="mt-2 text-muted-foreground">Loading...</p>
+-      </div>
++  return (
++    <div
++      data-igemini-auth-loading=""
++      className="flex min-h-screen flex-col items-center justify-center bg-[#0b0f19] pb-16 text-center"
++      role="status"
++      aria-live="polite"
++    >
++      <img src="/igemini.png" alt="iGemini" className="h-16 w-16" />
++      <span
++        aria-hidden
++        className="mt-6 h-6 w-6 rounded-full border-2 border-[#4f7cff]/25 border-r-[#8b73ff] border-t-[#4f7cff] motion-safe:animate-spin"
++      />
++      <p className="mt-4 text-[15px] leading-5 text-[#9aa4b4]">{loading}</p>
+     </div>
+   );
+diff --git a/src/components/auth/view/AuthScreenLayout.tsx b/src/components/auth/view/AuthScreenLayout.tsx
+index 583e7b3..bc069c4 100644
+--- a/src/components/auth/view/AuthScreenLayout.tsx
++++ b/src/components/auth/view/AuthScreenLayout.tsx
+@@ -32,9 +32,5 @@ export default function AuthScreenLayout({
+           <div className="text-center">
+             <div className="mb-5 flex justify-center">
+-              {logo ?? (
+-                <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-gradient-to-br from-primary to-primary/80 shadow-lg shadow-primary/25 ring-1 ring-inset ring-white/20">
+-                  <img src="/igemini.png" alt="iGemini" className="h-9 w-9" />
+-                </div>
+-              )}
++              {logo ?? <img src="/igemini.png" alt="iGemini" className="h-16 w-16" />}
+             </div>
+             <h1 className="font-serif text-3xl font-bold tracking-tight text-foreground">{title}</h1>
+diff --git a/src/components/chat/view/subcomponents/MessageComponent.tsx b/src/components/chat/view/subcomponents/MessageComponent.tsx
+index 61cf8ee..ba26923 100644
+--- a/src/components/chat/view/subcomponents/MessageComponent.tsx
++++ b/src/components/chat/view/subcomponents/MessageComponent.tsx
+@@ -141,4 +141,6 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
+                   🔧
+                 </div>
++              ) : provider === 'claude' ? (
++                <img src="/igemini.png" alt="" className="h-8 w-8 flex-shrink-0" />
+               ) : (
+                 <div className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full p-1 text-sm text-foreground">
+diff --git a/src/components/chat/view/subcomponents/ProviderSelectionEmptyState.tsx b/src/components/chat/view/subcomponents/ProviderSelectionEmptyState.tsx
+index 9b1ab4d..91467b8 100644
+--- a/src/components/chat/view/subcomponents/ProviderSelectionEmptyState.tsx
++++ b/src/components/chat/view/subcomponents/ProviderSelectionEmptyState.tsx
+@@ -197,5 +197,5 @@ export default function ProviderSelectionEmptyState({
+                 src="/igemini.png"
+                 alt="iGemini"
+-                className="mx-auto mb-4 h-16 w-16 rounded-2xl shadow-sm ring-1 ring-border/50"
++                className="mx-auto mb-4 h-16 w-16"
+               />
+             )}
+diff --git a/src/components/onboarding/view/subcomponents/AgentConnectionsStep.tsx b/src/components/onboarding/view/subcomponents/AgentConnectionsStep.tsx
+index b1ee27f..acafc96 100644
+--- a/src/components/onboarding/view/subcomponents/AgentConnectionsStep.tsx
++++ b/src/components/onboarding/view/subcomponents/AgentConnectionsStep.tsx
+@@ -52,5 +52,5 @@ export default function AgentConnectionsStep({
+           src="/igemini.png"
+           alt="iGemini"
+-          className="mx-auto h-16 w-16 rounded-2xl shadow-sm ring-1 ring-border/50"
++          className="mx-auto h-16 w-16"
+         />
+         <h2 className="mt-4 font-serif text-xl font-bold tracking-tight text-foreground">

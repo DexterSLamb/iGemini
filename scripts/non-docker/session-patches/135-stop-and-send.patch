@@ -1,0 +1,420 @@
+diff --git a/server/modules/websocket/services/round-chat.js b/server/modules/websocket/services/round-chat.js
+index 9305b8b..518aca8 100644
+--- a/server/modules/websocket/services/round-chat.js
++++ b/server/modules/websocket/services/round-chat.js
+@@ -68,5 +68,6 @@ export async function runChat(ws, principal, data, spawnQuery, images, queuedFro
+         if (stream) chatRunRegistry.completeRunIfCurrent(stream,{exitCode:status === 'error' ? 1 : 0, aborted:run.stopped});
+         const next = run.next;
+-        if (status === 'completed' && next && run.owner === next.data.clientId)
++        const sendNext = status === 'completed' || (status === 'stopped' && next?.sendOnStop);
++        if (sendNext && next && run.owner === next.data.clientId)
+           void runChat(stream.writer.ws, principal, next.data, spawnQuery, next.images, run.token);
+       });
+diff --git a/server/modules/websocket/services/session-rounds.js b/server/modules/websocket/services/session-rounds.js
+index 43c1370..d97f90b 100644
+--- a/server/modules/websocket/services/session-rounds.js
++++ b/server/modules/websocket/services/session-rounds.js
+@@ -137,5 +137,5 @@ function sendState(target) {
+     ...(prior?.actor === hash(JSON.stringify([principal,client])) ? { committedRequest: prior.request } : {}),
+     ...(queued ? { queued: { requestId:queued.request, content:queued.content, images:JSON.parse(queued.images),
+-      automatic: Boolean(owner && run.next && !run.stopped) } } : {}),
++      automatic: Boolean(owner && run.next && (!run.stopped || run.next.sendOnStop)) } } : {}),
+     nativeEditor: Boolean(visible && !run.stopped && run.owner === client && run.hasNativeEditor?.(client)),
+     ownerConnected: Boolean(run && connected(run)), revision: prior?.revision ?? 0, committedSide:prior?.side ?? null,
+@@ -223,5 +223,5 @@ export function enqueueChat(data, principal, client, images) {
+ function changeQueued(data, principal, run) {
+   const queued = queuedMessage(data.sessionId, principal);
+-  if (!queued || queued.request !== data.queuedId ||
++  if (!queued || queued.request !== data.queuedId || run?.next?.sendOnStop ||
+       (run && (!mayOperate(run, principal, data.clientId) || run.token !== data.roundId || run.side !== 'chat')))
+     throw Error('STALE_QUEUE');
+@@ -302,6 +302,15 @@ export function control(data, principal, answer) {
+   }
+   if (!run || run.token !== data.roundId || run.principal !== principal) throw Error('STALE_ROUND');
+-  if (data.type === 'round.stop') {
++  if (data.type === 'round.stop' || data.type === 'round.stopAndSend') {
+     if (run.phase === 'syncing') throw Error('TRANSCRIPT_SYNCING');
++    if (run.next?.sendOnStop) throw Error('STALE_ROUND');
++    if (data.type === 'round.stopAndSend') {
++      if (run.side !== 'chat' || run.phase !== 'running' || !mayOperate(run, principal, data.clientId))
++        throw Error('STALE_ROUND');
++      const queued = queuedMessage(run.id, principal);
++      if (!run.next || !queued || run.next.data.requestId !== data.queuedId ||
++          queued.request !== data.queuedId || queued.parent !== run.token) throw Error('STALE_QUEUE');
++      run.next.sendOnStop = true;
++    }
+     run.stopped = true;
+     run.phase = 'stopping';
+diff --git a/server/modules/websocket/tests/session-rounds.test.js b/server/modules/websocket/tests/session-rounds.test.js
+index 914f9e2..34a2b9d 100644
+--- a/server/modules/websocket/tests/session-rounds.test.js
++++ b/server/modules/websocket/tests/session-rounds.test.js
+@@ -176,4 +176,72 @@ test('queue: owner only, one slot, atomic handoff, replay and no idle window for
+ });
+ 
++test('queue: stop and send claims only the displayed item after child exit, with no idle gap or replay', async () => {
++  const {id,owner,starts,queued,worker} = queueFixture();
++  const peer = chat(id,'shell',worker);
++  const child = new EventEmitter();
++  starts[0].options.roundRuntime.trackChild(child);
++  const control = {roundId:queued.roundId,queuedId:queued.requestId};
++  const interrupt = (sender,changes={}) => {
++    sender.frame('round.stopAndSend',{...control,...changes});
++    return sender.ws.frames.filter(frame=>frame.kind==='round_ack').at(-1).accepted;
++  };
++  assert.equal(interrupt(owner),false);
++  owner.frame('chat.queue',queued);
++  assert.equal(interrupt(peer),false);
++  assert.equal(interrupt(owner,{roundId:randomUUID()}),false);
++  assert.equal(interrupt(owner,{queuedId:randomUUID()}),false);
++  assert.equal(starts[0].options.roundRuntime.controller.signal.aborted,false);
++  const before = peer.ws.frames.length;
++  assert.equal(interrupt(owner,{content:'not the draft',options:{model:'replacement'}}),true);
++  assert.equal(starts[0].options.roundRuntime.controller.signal.aborted,true);
++  assert.equal(interrupt(owner),false);
++  owner.frame('round.removeQueued',control);
++  assert.equal(owner.state().queued.requestId,queued.requestId);
++  assert.equal(peer.state().phase,'stopping');
++  owner.ws.close();
++  starts[0].finish(1);
++  await delay(30);
++  assert.equal(starts.length,1);
++  assert(isSessionRunning(id));
++  child.emit('close');
++  await until(()=>starts.length===2,'stop and send');
++  const back = chat(id,'chat',worker,owner.client);
++  assert.equal(back.state().activeRequest,queued.requestId);
++  assert.equal(back.state().outcome,'stopped');
++  assert.equal(back.state().phase,'running');
++  const file = path.join(config,'projects',project.replace(/[^a-z0-9-]/gi,'-'),starts[1].options.sessionId+'.jsonl');
++  assert.match(fs.readFileSync(file,'utf8'),/reply first/);
++  assert.equal(starts[1].options.model,'snapshot');
++  assert.equal(starts[1].options.sessionId,starts[0].options.roundRuntime.nativeId);
++  assert(!peer.ws.frames.slice(before).some(frame=>frame.phase==='idle'));
++  assert.equal(interrupt(back),false);
++  back.frame('chat.queue',queued);
++  peer.frame('chat.send',{content:'forbidden'});
++  assert.equal(starts[1].options.roundRuntime.controller.signal.aborted,false);
++  starts[1].finish(0);
++  await until(()=>!isSessionRunning(id),'follow-up committed');
++  assert.deepEqual(starts.map(entry=>entry.content),['first','second']);
++  assert(!back.state().queued);
++});
++
++for (const action of ['round.stop','round.pauseQueued','round.removeQueued','waiting']) {
++  test('queue: stop and send cannot override '+action,async () => {
++    const {id,owner,starts,queued} = queueFixture();
++    owner.frame('chat.queue',queued);
++    const target = {roundId:queued.roundId,queuedId:queued.requestId};
++    if (action === 'waiting') starts[0].writer.send({kind:'permission_request',requestId:randomUUID(),toolName:'test'});
++    else owner.frame(action,target);
++    owner.frame('round.stopAndSend',target);
++    assert.equal(owner.ws.frames.filter(frame=>frame.kind==='round_ack').at(-1).accepted,false);
++    assert.equal(starts[0].options.roundRuntime.controller.signal.aborted,action==='round.stop');
++    if (action === 'waiting') owner.frame('round.stop',target);
++    starts[0].finish(0);
++    await until(()=>!isSessionRunning(id),'original settled');
++    assert.equal(starts.length,1);
++    if (action === 'round.removeQueued') assert(!owner.state().queued);
++    else assert.equal(owner.state().queued.automatic,false);
++  });
++}
++
+ test('queue: cancel and edit fence stale requests, switching away does not abandon the accepted message',async () => {
+   const {id, owner, starts, queued, worker} = queueFixture();
+diff --git a/src/components/chat/view/ChatInterface.tsx b/src/components/chat/view/ChatInterface.tsx
+index 5d71319..a70aca5 100644
+--- a/src/components/chat/view/ChatInterface.tsx
++++ b/src/components/chat/view/ChatInterface.tsx
+@@ -147,4 +147,5 @@ function ChatInterface({
+   const { round, view: roundView } = useSessionRound(selectedSession?.id || currentSessionId, 'chat', sessionStore.refreshFromServer, activeChat);
+   const roundId = roundView.state?.roundId;
++  const queuedId = roundView.state?.queued?.automatic ? roundView.state.queued.requestId : null;
+   const phase = roundView.state?.phase;
+   const scopedId = round.sessionId;
+@@ -429,4 +430,7 @@ function ChatInterface({
+           isDragActive={isDragActive}
+           queuedDraft={queuedDraft}
++          onStopAndSend={roundId && queuedId && phase === 'running'
++            ? () => void round.stopAndSend(roundId, queuedId)
++            : undefined}
+           onEditQueuedDraft={editQueuedDraft}
+           onDeleteQueuedDraft={deleteQueuedDraft}
+diff --git a/src/components/chat/view/subcomponents/ChatComposer.tsx b/src/components/chat/view/subcomponents/ChatComposer.tsx
+index b22fc59..a7e0c6f 100644
+--- a/src/components/chat/view/subcomponents/ChatComposer.tsx
++++ b/src/components/chat/view/subcomponents/ChatComposer.tsx
+@@ -82,4 +82,5 @@ interface ChatComposerProps {
+   isDragActive: boolean;
+   queuedDraft: QueuedDraft | null;
++  onStopAndSend?: () => void;
+   onEditQueuedDraft: () => void;
+   onDeleteQueuedDraft: () => void;
+@@ -144,4 +145,5 @@ export default function ChatComposer({
+   isDragActive,
+   queuedDraft,
++  onStopAndSend,
+   onEditQueuedDraft,
+   onDeleteQueuedDraft,
+@@ -311,4 +313,5 @@ export default function ChatComposer({
+           imageCount={queuedDraft.images.length}
+           automatic={queuedDraft.automatic}
++          onStopAndSend={onStopAndSend}
+           editDisabled={Boolean(input || attachedImages.length)}
+           onEdit={onEditQueuedDraft}
+diff --git a/src/components/chat/view/subcomponents/QueuedMessageCard.tsx b/src/components/chat/view/subcomponents/QueuedMessageCard.tsx
+index c8d5a76..9b2aeb7 100644
+--- a/src/components/chat/view/subcomponents/QueuedMessageCard.tsx
++++ b/src/components/chat/view/subcomponents/QueuedMessageCard.tsx
+@@ -7,23 +7,32 @@ interface QueuedMessageCardProps {
+   automatic: boolean;
+   editDisabled: boolean;
++  onStopAndSend?: () => void;
+   onEdit: () => void;
+   onDelete: () => void;
+ }
+ 
+-export default function QueuedMessageCard({ content, imageCount = 0, automatic, editDisabled, onEdit, onDelete }: QueuedMessageCardProps) {
++export default function QueuedMessageCard({
++  content, imageCount = 0, automatic, editDisabled, onStopAndSend, onEdit, onDelete,
++}: QueuedMessageCardProps) {
+   const { t } = useTranslation('chat');
++  const canStopAndSend = automatic && Boolean(onStopAndSend);
+ 
+   return (
+     <div className="settings-content-enter mx-auto mb-2 max-w-[54.25rem] rounded-xl border border-dashed border-primary/25 bg-primary/[0.04] px-3 py-2">
+-      <div className="flex items-start gap-2.5">
+-        <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-primary/60" aria-hidden />
++      <div className={canStopAndSend
++        ? 'grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 sm:flex sm:items-start'
++        : 'flex items-start gap-2.5'}>
++        <span className={`h-1.5 w-1.5 shrink-0 rounded-full bg-primary/60 ${canStopAndSend ? 'sm:mt-1.5' : 'mt-1.5'}`} aria-hidden />
+ 
+-        <div className="min-w-0 flex-1">
++        <div className={canStopAndSend ? 'contents sm:block sm:min-w-0 sm:flex-1' : 'min-w-0 flex-1'}>
+           <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-primary/70">
+-            <span>{t(automatic ? 'input.queue.willSend' : 'round.savedDraft')}</span>
++            {canStopAndSend && <span className="sm:hidden">{t('input.queue.label')}</span>}
++            <span className={canStopAndSend ? 'hidden sm:inline' : undefined}>
++              {t(automatic ? 'input.queue.willSend' : 'round.savedDraft')}
++            </span>
+           </div>
+-          <p className="mt-0.5 line-clamp-2 break-words text-sm text-foreground/90">{content}</p>
++          <p className="col-span-2 col-start-2 mt-0.5 line-clamp-2 min-w-0 break-words text-sm text-foreground/90">{content}</p>
+           {imageCount > 0 && (
+-            <p className="mt-0.5 text-xs text-muted-foreground">
++            <p className="col-span-2 col-start-2 mt-0.5 text-xs text-muted-foreground">
+               {t('round.attached', { count: imageCount })}
+             </p>
+@@ -31,5 +40,15 @@ export default function QueuedMessageCard({ content, imageCount = 0, automatic,
+         </div>
+ 
+-        <div className="flex shrink-0 items-center gap-0.5">
++        <div className="col-start-3 row-start-1 flex shrink-0 items-center gap-0.5">
++          {canStopAndSend && (
++            <button
++              type="button"
++              onClick={onStopAndSend}
++              title={t('input.queue.stopAndSendHint')}
++              className="whitespace-nowrap rounded-md p-1.5 text-xs font-medium leading-[14px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
++            >
++              {t('input.queue.stopAndSend')}
++            </button>
++          )}
+           <button
+             type="button"
+diff --git a/src/components/session-rounds/roundObserver.test.tsx b/src/components/session-rounds/roundObserver.test.tsx
+index 721d5bd..ba63331 100644
+--- a/src/components/session-rounds/roundObserver.test.tsx
++++ b/src/components/session-rounds/roundObserver.test.tsx
+@@ -426,4 +426,33 @@ test('open-ended Shell questions render each answer and a permission with a prom
+ });
+ 
++test('stop and send is bound to a synced chat owner, round and queue receipt, never composer data', async () => {
++  const channel = new MockChannel();
++  const round = makeRound(channel);
++  const queued = {requestId:'next',content:'confirmed',images:[],automatic:true};
++  const active = {roundId:'current',side:'chat',phase:'running',isOwner:true,queued} as const;
++  round.connect();
++  channel.state(active);
++  assert.equal(await round.stopAndSend('current','next'),false);
++  await tick();
++  for (const change of [{isOwner:false},{side:'shell'},{phase:'waiting'},{phase:'stopping'},
++    {phase:'syncing'},{queued:undefined},{queued:{...queued,automatic:false}}] as Partial<RoundState>[]) {
++    channel.state({...active,...change});
++    assert.equal(await round.stopAndSend('current','next'),false);
++  }
++  channel.state(active);
++  assert.equal(await round.stopAndSend('old','next'),false);
++  assert.equal(await round.stopAndSend('current','other'),false);
++  const pending = round.stopAndSend('current','next');
++  assert.equal(await round.stopAndSend('current','next'),false);
++  const requests = channel.sent.filter(frame=>frame.type==='round.stopAndSend');
++  assert.equal(requests.length,1);
++  assert.equal(requests[0].queuedId,'next');
++  assert.equal(requests[0].roundId,'current');
++  assert(!('content' in requests[0]) && !('options' in requests[0]));
++  channel.ack(requests[0]);
++  assert(await pending);
++  round.disconnect();
++});
++
+ test('a synced success leaves no persistent status; the owner may draft but never start a second turn', async () => {
+   const channel = new MockChannel();
+diff --git a/src/components/session-rounds/roundObserver.ts b/src/components/session-rounds/roundObserver.ts
+index c852216..1def5bc 100644
+--- a/src/components/session-rounds/roundObserver.ts
++++ b/src/components/session-rounds/roundObserver.ts
+@@ -210,4 +210,10 @@ export class RoundObserver {
+       ? state.roundId : null;
+   }
++  async stopAndSend(roundId: string, queuedId: string) {
++    const { state } = this.view;
++    if (this.side !== 'chat' || !this.canEditDraft() || state?.phase !== 'running' ||
++        state.roundId !== roundId || !state.queued?.automatic || state.queued.requestId !== queuedId) return false;
++    return this.request({ type: 'round.stopAndSend', sessionId: this.sessionId, roundId, queuedId, requestId: newRequestId() });
++  }
+   async changeQueued(type: 'round.removeQueued' | 'round.pauseQueued', queuedId: string) {
+     const { state, synced, pending } = this.view;
+diff --git a/src/i18n/locales/en/chat.json b/src/i18n/locales/en/chat.json
+index 66b3ad3..6c9946c 100644
+--- a/src/i18n/locales/en/chat.json
++++ b/src/i18n/locales/en/chat.json
+@@ -208,4 +208,6 @@
+     "queue": {
+       "sendNext": "Queue next message",
++      "stopAndSend": "Stop & send",
++      "stopAndSendHint": "Stop this turn and send the queued message after syncing",
+       "update": "Update queued message",
+       "label": "Queued",
+diff --git a/src/i18n/locales/zh-CN/chat.json b/src/i18n/locales/zh-CN/chat.json
+index 2699bd1..3a9d0d3 100644
+--- a/src/i18n/locales/zh-CN/chat.json
++++ b/src/i18n/locales/zh-CN/chat.json
+@@ -197,4 +197,7 @@
+     "queue": {
+       "sendNext": "加入待发送",
++      "label": "已排队",
++      "stopAndSend": "停止并发送",
++      "stopAndSendHint": "停止本轮，同步后发送这条排队消息",
+       "willSend": "已排队 · 本轮正常结束后发送",
+       "keepDraft": "请先清空当前草稿，再编辑这条消息",
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index b945a99..b6a1a4e 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -437,4 +437,56 @@ test('a long publication crosses page boundaries; a phone can view the terminal
+ });
+ 
++test('queue: stop and send only targets the accepted card and leaves the next draft intact', async context => {
++  const {page,requests,publish,send,sessionId} = await openApp(context);
++  const composer = page.locator('[data-round-chat] textarea:visible');
++  const active = {phase:'running',side:'chat',roundId:'first',isOwner:true,ownerConnected:true};
++  const queued = {content:'confirmed follow-up',images:[],automatic:true,requestId:'queued'};
++  const action = page.getByRole('button',{name:'Stop & send',exact:true});
++  const frames = type => requests.filter(entry=>entry.frame.type===type);
++  publish(active);
++  await until(()=>composer.isEditable());
++  await composer.fill('never submit my draft');
++  assert.equal(await action.count(),0);
++  publish({...active,queued});
++  await action.waitFor();
++  for (const width of [1366,390,320]) {
++    await page.setViewportSize({width,height:800});
++    await action.click({trial:true});
++    assert(await action.evaluate(button=>{
++      const bounds=button.getBoundingClientRect();
++      return bounds.left>=0 && bounds.right<=innerWidth && button.scrollWidth<=button.clientWidth &&
++        button.contains(document.elementFromPoint(bounds.left+bounds.width/2,bounds.top+bounds.height/2));
++    }));
++  }
++  await action.click();
++  const {peer,frame} = await until(()=>frames('round.stopAndSend')[0]);
++  assert.equal(frame.roundId,active.roundId);
++  assert.equal(frame.queuedId,queued.requestId);
++  assert(!('content' in frame) && !('options' in frame));
++  publish({...active,queued,phase:'stopping'});
++  send(peer,{kind:'round_ack',sessionId,requestId:frame.requestId,accepted:true});
++  await action.waitFor({state:'hidden'});
++  publish({...active,roundId:'second',revision:1,outcome:'stopped',activeRequest:queued.requestId});
++  await until(()=>composer.isEditable());
++  assert.equal(await composer.inputValue(),'never submit my draft');
++  assert.equal(await action.count(),0);
++  publish({revision:2,queued:{...queued,automatic:false}});
++  await page.getByRole('button',{name:'Edit queued message'}).waitFor();
++  assert.equal(await action.count(),0);
++  assert.equal(frames('round.stopAndSend').length,1);
++  assert(!requests.some(entry=>['chat.send','chat.queue','round.stop'].includes(entry.frame.type)));
++  publish({...active,revision:2,roundId:'third',queued:{...queued,requestId:'another'}});
++  await action.waitFor();
++  await page.getByRole('button',{name:'Stop turn',exact:true}).click();
++  const stop = await until(()=>frames('round.stop')[0]);
++  assert.equal(stop.frame.roundId,'third');
++  assert.equal(frames('round.stopAndSend').length,1);
++  publish({revision:3,outcome:'stopped',committedSide:'chat',queued:{...queued,requestId:'another',automatic:false}});
++  send(stop.peer,{kind:'round_ack',sessionId,requestId:stop.frame.requestId,accepted:true});
++  await page.getByText('Saved draft',{exact:true}).waitFor();
++  assert.equal(await action.count(),0);
++  assert.equal(await composer.inputValue(),'never submit my draft');
++});
++
+ test('queue: owner can enqueue, edit and cancel, never flushes drafts or a duplicate on idle', async testContext => {
+   const {page, requests, publish, send, sessionId} = await openApp(testContext);
+diff --git a/tests/session-round-ui/live.mjs b/tests/session-round-ui/live.mjs
+index c14519a..8b9e5c0 100644
+--- a/tests/session-round-ui/live.mjs
++++ b/tests/session-round-ui/live.mjs
+@@ -347,5 +347,5 @@ async function testLongShell() {
+ }
+ 
+-async function testQueue() {
++async function testQueue(interrupt = false) {
+   const id = (await request('/api/providers/sessions', { provider:'claude', projectPath:project })).data.sessionId;
+   const chat = await windowFor(id), shell = await windowFor(id);
+@@ -370,7 +370,17 @@ async function testQueue() {
+   await editor.fill('unsent third draft');
+   assert(!reached.has(next));
+-  releaseFirst();
++  if (interrupt) {
++    await chat.page.getByRole('button',{name:'Stop & send',exact:true}).click();
++  } else {
++    releaseFirst();
++  }
+   await until(()=>reached.has(next),'queued query');
+-  await until(()=>visible(panel,'CONFIRMED '+first),'Shell received previous reply while next is running');
++  if (interrupt) {
++    releaseFirst();
++    assert(shell.received.some(frame=>frame.sessionId===id && frame.kind==='round_state' &&
++      frame.outcome==='stopped' && frame.phase==='running'));
++  } else {
++    await until(()=>visible(panel,'CONFIRMED '+first),'Shell received previous reply while next is running');
++  }
+   await until(()=>visible(chatBody,next),'queued user echo');
+   assert.equal(unlocks(),before);
+@@ -386,9 +396,13 @@ async function testQueue() {
+   const messages = (await request('/api/providers/sessions/'+id+'/messages')).data.messages;
+   for (const marker of [first,next]) {
+-    assert.equal(messages.filter(message=>message.role==='user' && message.content===marker).length,1);
+-    assert.equal(messages.filter(message=>message.role==='assistant' && message.content==='CONFIRMED '+marker).length,1);
++    const interrupted = interrupt && marker === first;
++    const prompts = messages.filter(message=>message.role==='user' && message.content===marker);
++    if (interrupted) assert(prompts.length<=1);
++    else assert.equal(prompts.length,1);
++    assert.equal(messages.filter(message=>message.role==='assistant' && message.content==='CONFIRMED '+marker).length,interrupted?0:1);
+   }
+   assert.equal(messages.some(message=>message.content==='unsent third draft'),false);
+-  results.push({queue:'exactly once',noIntermediateUnlock:true});
++  assert.equal(chat.frames.filter(frame=>frame.type==='round.stopAndSend').length,interrupt?1:0);
++  results.push({queue:'exactly once',interrupt,noIntermediateUnlock:true});
+   await chat.context.close();
+   await shell.context.close();
+@@ -575,5 +589,8 @@ try {
+   } else if (!entryOnly) {
+     const ids = {};
+-    if (selectedCase === 'queue' || (!selectedCase && !process.argv.includes('--controls-only'))) await testQueue();
++    if (selectedCase === 'queue' || (!selectedCase && !process.argv.includes('--controls-only'))) {
++      await testQueue();
++      await testQueue(true);
++    }
+     for (const [provider, id] of selectedCase === 'queue' ? [] : [['claude', native], ['codex', external]]) {
+       const result = (await request('/api/session-copies/import', { provider, sourceIds: [id] })).results[0];
