@@ -20,117 +20,185 @@ index a6c67f5..7c99b65 100755
              if (error.code === 'ENOENT') {
                  return res.status(404).json({ error: 'Session file not found', path: jsonlPath });
 diff --git a/server/modules/providers/list/claude/claude-sessions.provider.ts b/server/modules/providers/list/claude/claude-sessions.provider.ts
-index 207dd01..39ed960 100644
+index 207dd01..dcf5576 100644
 --- a/server/modules/providers/list/claude/claude-sessions.provider.ts
 +++ b/server/modules/providers/list/claude/claude-sessions.provider.ts
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,6 @@
  import fs from 'node:fs';
 +import { historyWindow } from '../../../websocket/services/history-window.js';
++import { publishedRevision } from '../../../websocket/services/session-rounds.js';
  import { openCommittedTranscript } from '../../../websocket/services/round-transcript-reader.js';
  import fsp from 'node:fs/promises';
  import path from 'node:path';
-@@ -107,6 +108,7 @@ async function getSessionMessages(
+@@ -107,23 +109,22 @@ async function getSessionMessages(
    providerSessionId: string,
    limit: number | null,
    offset: number,
 +  pageRows?: AnyRecord[],
  ): Promise<ClaudeHistoryMessagesResult> {
-   try {
-     // The DB row is keyed by the app-facing session id, while the JSONL rows
-@@ -118,30 +120,30 @@ async function getSessionMessages(
-     }
+-  try {
+-    // The DB row is keyed by the app-facing session id, while the JSONL rows
+-    // on disk carry the provider-native id — both ids are needed here.
+-    const jsonLPath = sessionsDb.getSessionById(sessionId)?.jsonl_path;
++  // The DB row is keyed by the app-facing session id, while the JSONL rows
++  // on disk carry the provider-native id — both ids are needed here.
++  const jsonLPath = sessionsDb.getSessionById(sessionId)?.jsonl_path;
  
-     const projectDir = path.dirname(jsonLPath);
+-    if (!jsonLPath) {
+-      return { messages: [], total: 0, hasMore: false };
+-    }
++  if (!jsonLPath) {
++    return { messages: [], total: 0, hasMore: false };
++  }
+ 
+-    const projectDir = path.dirname(jsonLPath);
 -    const files = await fsp.readdir(projectDir);
 -    const agentFiles = files.filter((file) => file.endsWith('.jsonl') && file.startsWith('agent-'));
++  const projectDir = path.dirname(jsonLPath);
  
 -    const messages: AnyRecord[] = [];
-+    const messages: AnyRecord[] = pageRows ?? [];
-     const agentToolsCache = new Map<string, AnyRecord[]>();
+-    const agentToolsCache = new Map<string, AnyRecord[]>();
++  const messages: AnyRecord[] = pageRows ?? [];
++  const agentToolsCache = new Map<string, AnyRecord[]>();
  
--    const fileStream = openCommittedTranscript(sessionId,jsonLPath);
--    const rl = readline.createInterface({
--      input: fileStream,
--      crlfDelay: Infinity,
--    });
-+    if (!pageRows) {
-+      const fileStream = openCommittedTranscript(sessionId,jsonLPath);
-+      const rl = readline.createInterface({
-+        input: fileStream,
-+        crlfDelay: Infinity,
-+      });
++  if (!pageRows) {
+     const fileStream = openCommittedTranscript(sessionId,jsonLPath);
+     const rl = readline.createInterface({
+       input: fileStream,
+@@ -144,63 +145,62 @@ async function getSessionMessages(
+         // Skip malformed JSONL lines that can happen during concurrent writes.
+       }
+     }
++  }
  
--    for await (const line of rl) {
--      if (!line.trim()) {
+-    const agentIds = new Set<string>();
+-    for (const message of messages) {
+-      const agentId = message.toolUseResult?.agentId;
+-      if (agentId) {
+-        agentIds.add(String(agentId));
+-      }
++  const agentIds = new Set<string>();
++  for (const message of messages) {
++    const agentId = message.toolUseResult?.agentId;
++    if (agentId) {
++      agentIds.add(String(agentId));
+     }
++  }
+ 
+-    for (const agentId of agentIds) {
+-      const agentFileName = `agent-${agentId}.jsonl`;
+-      if (!agentFiles.includes(agentFileName)) {
 -        continue;
 -      }
-+      for await (const line of rl) {
-+        if (!line.trim()) {
-+          continue;
-+        }
- 
--      try {
--        const entry = JSON.parse(line) as AnyRecord;
--        if (entry.sessionId === providerSessionId) {
--          messages.push(entry);
-+        try {
-+          const entry = JSON.parse(line) as AnyRecord;
-+          if (entry.sessionId === providerSessionId) {
-+            messages.push(entry);
-+          }
-+        } catch {
-+          // Skip malformed JSONL lines that can happen during concurrent writes.
-         }
--      } catch {
--        // Skip malformed JSONL lines that can happen during concurrent writes.
-       }
+-
+-      const agentFilePath = path.join(projectDir, agentFileName);
+-      const tools = await parseAgentTools(agentFilePath);
+-      agentToolsCache.set(agentId, tools);
++  const agentFiles = agentIds.size ? await fsp.readdir(projectDir) : [];
++  for (const agentId of agentIds) {
++    const agentFileName = `agent-${agentId}.jsonl`;
++    if (!agentFiles.includes(agentFileName)) {
++      continue;
      }
  
-@@ -153,6 +155,7 @@ async function getSessionMessages(
-       }
+-    for (const message of messages) {
+-      const agentId = message.toolUseResult?.agentId;
+-      if (!agentId) {
+-        continue;
+-      }
++    const agentFilePath = path.join(projectDir, agentFileName);
++    const tools = await parseAgentTools(agentFilePath);
++    agentToolsCache.set(agentId, tools);
++  }
+ 
+-      const agentTools = agentToolsCache.get(String(agentId));
+-      if (agentTools && agentTools.length > 0) {
+-        message.subagentTools = agentTools;
+-      }
++  for (const message of messages) {
++    const agentId = message.toolUseResult?.agentId;
++    if (!agentId) {
++      continue;
      }
  
-+    const agentFiles = agentIds.size ? await fsp.readdir(projectDir) : [];
-     for (const agentId of agentIds) {
-       const agentFileName = `agent-${agentId}.jsonl`;
-       if (!agentFiles.includes(agentFileName)) {
-@@ -176,6 +179,7 @@ async function getSessionMessages(
-       }
+-    const sortedMessages = messages.sort(
+-      (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime(),
+-    );
+-    const total = sortedMessages.length;
+-
+-    if (limit === null) {
+-      return sortedMessages;
++    const agentTools = agentToolsCache.get(String(agentId));
++    if (agentTools && agentTools.length > 0) {
++      message.subagentTools = agentTools;
      }
++  }
  
-+    if (pageRows) return messages;
-     const sortedMessages = messages.sort(
-       (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime(),
-     );
-@@ -198,6 +202,7 @@ async function getSessionMessages(
-       limit,
-     };
-   } catch (error) {
-+    if (pageRows) throw error;
-     console.error(`Error reading messages for session ${sessionId}:`, error);
-     return limit === null ? [] : { messages: [], total: 0, hasMore: false };
+-    const startIndex = Math.max(0, total - offset - limit);
+-    const endIndex = total - offset;
+-    const paginatedMessages = sortedMessages.slice(startIndex, endIndex);
+-    const hasMore = startIndex > 0;
++  if (pageRows) return messages;
++  const sortedMessages = messages.sort(
++    (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime(),
++  );
++  const total = sortedMessages.length;
+ 
+-    return {
+-      messages: paginatedMessages,
+-      total,
+-      hasMore,
+-      offset,
+-      limit,
+-    };
+-  } catch (error) {
+-    console.error(`Error reading messages for session ${sessionId}:`, error);
+-    return limit === null ? [] : { messages: [], total: 0, hasMore: false };
++  if (limit === null) {
++    return sortedMessages;
    }
-@@ -589,12 +594,16 @@ export class ClaudeSessionsProvider implements IProviderSessions {
++
++  const startIndex = Math.max(0, total - offset - limit);
++  const endIndex = total - offset;
++  const paginatedMessages = sortedMessages.slice(startIndex, endIndex);
++  const hasMore = startIndex > 0;
++
++  return {
++    messages: paginatedMessages,
++    total,
++    hasMore,
++    offset,
++    limit,
++  };
+ }
+ 
+ /**
+@@ -589,16 +589,14 @@ export class ClaudeSessionsProvider implements IProviderSessions {
      const { limit = null, offset = 0 } = options;
      const providerSessionId = options.providerSessionId ?? sessionId;
  
+-    let result: ClaudeHistoryResult;
+-    try {
+-      // Load full history first so `total` reflects frontend-normalized messages,
+-      // not raw JSONL records.
+-      result = await getSessionMessages(sessionId, providerSessionId, null, 0);
+-    } catch (error) {
+-      const message = error instanceof Error ? error.message : String(error);
+-      console.warn(`[ClaudeProvider] Failed to load session ${sessionId}:`, message);
+-      return { messages: [], total: 0, hasMore: false, offset: 0, limit: null };
+-    }
 +    const file = sessionsDb.getSessionById(sessionId)?.jsonl_path;
 +    const window = file && limit != null && limit > 0 && limit <= 1000
 +      ? await historyWindow(sessionId, file, providerSessionId, limit, offset,
 +        (row: AnyRecord) => this.normalizeMessage(row, sessionId))
 +      : null;
-     let result: ClaudeHistoryResult;
-     try {
--      // Load full history first so `total` reflects frontend-normalized messages,
--      // not raw JSONL records.
--      result = await getSessionMessages(sessionId, providerSessionId, null, 0);
-+      result = await getSessionMessages(sessionId, providerSessionId, null, 0, window?.rows);
-     } catch (error) {
-+      if (window) throw error;
-       const message = error instanceof Error ? error.message : String(error);
-       console.warn(`[ClaudeProvider] Failed to load session ${sessionId}:`, message);
-       return { messages: [], total: 0, hasMore: false, offset: 0, limit: null };
-@@ -619,8 +628,11 @@ export class ClaudeSessionsProvider implements IProviderSessions {
++    const revision = window?.meta.revision ?? publishedRevision(sessionId);
++    const result: ClaudeHistoryResult = await getSessionMessages(sessionId, providerSessionId, null, 0, window?.rows);
++    if (publishedRevision(sessionId) !== revision) throw Error('History advanced while reading');
+ 
+     const rawMessages = Array.isArray(result) ? result : (result.messages || []);
+ 
+@@ -619,8 +617,11 @@ export class ClaudeSessionsProvider implements IProviderSessions {
      }
  
      const normalized: NormalizedMessage[] = [];
@@ -144,7 +212,7 @@ index 207dd01..39ed960 100644
      }
  
      for (const msg of normalized) {
-@@ -641,6 +653,7 @@ export class ClaudeSessionsProvider implements IProviderSessions {
+@@ -641,6 +642,7 @@ export class ClaudeSessionsProvider implements IProviderSessions {
        }
      }
  
@@ -152,6 +220,14 @@ index 207dd01..39ed960 100644
      let total = 0;
      for (const msg of normalized) {
        if (msg.kind !== 'tool_result') {
+@@ -652,6 +654,7 @@ export class ClaudeSessionsProvider implements IProviderSessions {
+     const { page, hasMore } = sliceTailPage(normalized, normalizedLimit, normalizedOffset);
+ 
+     return {
++      revision,
+       messages: page,
+       total,
+       hasMore,
 diff --git a/server/modules/websocket/services/history-window.js b/server/modules/websocket/services/history-window.js
 new file mode 100644
 index 0000000..9251818
@@ -457,7 +533,7 @@ index b0822e6..228828c 100644
      const proc = term.proc;
      if (!proc || proc.killing || proc.exited) return;
 diff --git a/server/modules/websocket/services/round-terminal-replay.js b/server/modules/websocket/services/round-terminal-replay.js
-index dff84cf..2d88857 100644
+index dff84cf..cfb1c61 100644
 --- a/server/modules/websocket/services/round-terminal-replay.js
 +++ b/server/modules/websocket/services/round-terminal-replay.js
 @@ -1,4 +1,5 @@
@@ -466,15 +542,33 @@ index dff84cf..2d88857 100644
  import path from 'node:path';
  import { promisify } from 'node:util';
  import { StringDecoder } from 'node:string_decoder';
-@@ -7,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
+@@ -7,6 +8,25 @@ import { setTimeout as delay } from 'node:timers/promises';
  const write = promisify(fs.write);
  const read = promisify(fs.read);
  const highWater = 512 * 1024;
-+let checkpointWorkers = 0;
++const workers = new Set();
++const waiting = new Set();
++let releasing = false;
++
++function dispatchCheckpoints() {
++  while (waiting.size && workers.size < 4) {
++    const replay = waiting.values().next().value;
++    waiting.delete(replay);
++    replay.checkpoint();
++  }
++  if (!waiting.size || releasing) return;
++  for (const replay of workers) {
++    if (!replay.idle || replay.finished || replay.checkpointBusy) continue;
++    releasing = true;
++    replay.retiring = true;
++    void replay.worker.terminate();
++    break;
++  }
++}
  
  // A tail of VT escape sequences cannot reconstruct a live menu. Keep every
  // output and geometry change for this turn in a private temporary file.
-@@ -15,6 +17,7 @@ export class TurnTerminalReplay {
+@@ -15,6 +35,7 @@ export class TurnTerminalReplay {
    constructor(directory, token, flow = () => {}) {
      this.file = path.join(directory,token+'.vt');
      this.fd = fs.openSync(this.file,'wx+',0o600);
@@ -482,7 +576,7 @@ index dff84cf..2d88857 100644
      this.bytes = 0;
      this.written = 0;
      this.queue = [];
-@@ -28,6 +31,7 @@ export class TurnTerminalReplay {
+@@ -28,6 +49,7 @@ export class TurnTerminalReplay {
  
    append(frame,wire = JSON.stringify(frame)) {
      if (this.finished || this.error) return;
@@ -490,7 +584,7 @@ index dff84cf..2d88857 100644
      const chunk = Buffer.from(wire+'\n');
      if (this.bytes - this.written + chunk.length > 8 * highWater) {
        this.fail(Error('Terminal replay backlog exceeded'));
-@@ -53,6 +57,7 @@ export class TurnTerminalReplay {
+@@ -53,6 +75,7 @@ export class TurnTerminalReplay {
          offset += bytesWritten;
        }
        this.written += offset;
@@ -498,47 +592,73 @@ index dff84cf..2d88857 100644
      })().catch(error => this.fail(error)).finally(() => {
        this.writing = null;
        if (this.paused && (this.error || this.bytes - this.written < highWater / 2)) {
-@@ -69,18 +74,56 @@ export class TurnTerminalReplay {
+@@ -65,22 +88,82 @@ export class TurnTerminalReplay {
+   }
+ 
+   fail(error) {
++    waiting.delete(this);
+     this.error = error;
      this.queue = [];
    }
  
 -  async replay(ws, send) {
 +  scheduleCheckpoint() {
 +    if (!this.initialSize || this.finished || this.error || this.disabled || this.checkpointBusy ||
-+        this.timer || this.written - (this.scanned ?? 0) < 256*1024) return;
++        this.timer || this.retiring || waiting.has(this) || this.written - (this.scanned ?? 0) < 256*1024) return;
 +    this.timer = setTimeout(() => {
 +      this.timer = null;
-+      if (this.finished || this.error || this.disabled) return;
-+      if (!this.worker) {
-+        if (checkpointWorkers >= 4) return;
-+        let worker;
-+        try {
-+          worker = new Worker(new URL('./terminal-checkpoint.js',import.meta.url),{
-+            workerData:{fd:this.fd,...this.initialSize},execArgv:[],trackUnmanagedFds:false
-+          });
-+        } catch { this.disabled = true; return; }
-+        this.worker = worker;
-+        checkpointWorkers++;
-+        this.readers++;
-+        worker.on('message', snapshot => {
-+          this.scanned = snapshot.end;
-+          if (typeof snapshot.data === 'string') this.snapshot = snapshot;
-+          this.checkpointBusy = false;
-+          this.scheduleCheckpoint();
-+        });
-+        worker.on('error', () => { this.disabled = true; });
-+        worker.once('exit', () => {
-+          checkpointWorkers--;
-+          this.disabled = true;
-+          this.readers--;
-+          this.closeIfFinished();
-+        });
-+        worker.unref();
++      if (this.finished || this.error || this.disabled || this.retiring) return;
++      if (this.worker) this.checkpoint();
++      else {
++        waiting.add(this);
++        dispatchCheckpoints();
 +      }
-+      this.checkpointBusy = true;
-+      this.worker.postMessage(this.written);
 +    },300);
 +    this.timer.unref();
++  }
++
++  checkpoint() {
++    if (this.finished || this.error || this.disabled || this.retiring) return;
++    clearTimeout(this.idleTimer);
++    this.idle = false;
++    if (!this.worker) {
++      try {
++        this.worker = new Worker(new URL('./terminal-checkpoint.js',import.meta.url),{
++          workerData:{fd:this.fd,...this.initialSize},execArgv:[],trackUnmanagedFds:false
++        });
++      } catch { this.disabled = true; return; }
++      workers.add(this);
++      this.readers++;
++      this.worker.on('message', snapshot => {
++        if (this.finished || this.retiring) return;
++        this.scanned = snapshot.end;
++        if (typeof snapshot.data === 'string') this.snapshot = snapshot;
++        this.checkpointBusy = false;
++        this.scheduleCheckpoint();
++        this.idleTimer = setTimeout(() => {
++          this.idle = true;
++          dispatchCheckpoints();
++        },5000);
++        this.idleTimer.unref();
++      });
++      this.worker.on('error', () => { this.disabled = true; });
++      this.worker.once('exit', () => {
++        clearTimeout(this.idleTimer);
++        workers.delete(this);
++        this.worker = null;
++        if (this.retiring) {
++          releasing = false;
++          this.retiring = false;
++          this.scheduleCheckpoint();
++        } else this.disabled = true;
++        this.readers--;
++        this.closeIfFinished();
++        dispatchCheckpoints();
++      });
++      this.worker.unref();
++    }
++    this.checkpointBusy = true;
++    this.worker.postMessage(this.written);
 +  }
 +
 +  async replay(ws, send, start = 0, end = this.bytes, throttle = undefined) {
@@ -558,7 +678,7 @@ index dff84cf..2d88857 100644
          const { bytesRead } = await read(this.fd,block,0,Math.min(block.length,end-offset),offset);
          if (!bytesRead) throw Error('Incomplete terminal replay');
          offset += bytesRead;
-@@ -88,7 +131,12 @@ export class TurnTerminalReplay {
+@@ -88,7 +171,12 @@ export class TurnTerminalReplay {
          tail = lines.pop();
          for (const line of lines) {
            if (ws.readyState !== 1) return;
@@ -572,10 +692,12 @@ index dff84cf..2d88857 100644
            while (ws.readyState === 1 && ws.bufferedAmount > highWater) await delay(5);
          }
        }
-@@ -101,6 +149,9 @@ export class TurnTerminalReplay {
+@@ -101,6 +189,11 @@ export class TurnTerminalReplay {
  
    finish() {
      this.finished = true;
++    waiting.delete(this);
++    clearTimeout(this.idleTimer);
 +    clearTimeout(this.timer);
 +    this.worker?.ref();
 +    void this.worker?.terminate();
@@ -616,6 +738,42 @@ index 9015bde..3724f98 100644
        if (data.type === 'init') {
          if (initialized) throw new Error('Socket already initialized');
          initialized = true;
+diff --git a/server/modules/websocket/services/socket-heartbeat.js b/server/modules/websocket/services/socket-heartbeat.js
+new file mode 100644
+index 0000000..280799e
+--- /dev/null
++++ b/server/modules/websocket/services/socket-heartbeat.js
+@@ -0,0 +1,30 @@
++const responsive = new WeakSet();
++
++export function recordProgress(ws) {
++  responsive.add(ws);
++}
++
++export function startHeartbeat(ws) {
++  const alive = () => recordProgress(ws);
++  alive();
++  ws.on('pong', alive);
++  const heartbeat = setInterval(() => {
++    if (ws.readyState !== ws.OPEN) return;
++    if (!responsive.delete(ws)) {
++      ws.terminate();
++      return;
++    }
++    try {
++      ws.ping();
++    } catch {
++      ws.terminate();
++    }
++  }, 30_000);
++  const stop = () => {
++    clearInterval(heartbeat);
++    ws.off('pong', alive);
++    responsive.delete(ws);
++  };
++  ws.once('close', stop);
++  ws.once('error', stop);
++}
 diff --git a/server/modules/websocket/services/terminal-checkpoint.js b/server/modules/websocket/services/terminal-checkpoint.js
 new file mode 100644
 index 0000000..540f6c3
@@ -672,12 +830,13 @@ index 0000000..540f6c3
 +});
 diff --git a/server/modules/websocket/services/terminal-delivery.js b/server/modules/websocket/services/terminal-delivery.js
 new file mode 100644
-index 0000000..6704d27
+index 0000000..93dd6a5
 --- /dev/null
 +++ b/server/modules/websocket/services/terminal-delivery.js
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,133 @@
 +import { setTimeout as delay } from 'node:timers/promises';
 +import { send } from './round-protocol.js';
++import { recordProgress } from './socket-heartbeat.js';
 +
 +const credits = new WeakMap();
 +const windowSize = 512*1024;
@@ -708,14 +867,24 @@ index 0000000..6704d27
 +    send(ws,{type:'round_terminal_mark',sessionId,stream,offset:checkpoint ? cursor : null,credit:sent});
 +  }
 +  credits.set(ws, data => {
-+    if (data.stream === stream && Number.isSafeInteger(data.credit) &&
-+        data.credit <= marked && data.credit > accepted) accepted = data.credit;
++    if (current() && data.stream === stream && Number.isSafeInteger(data.credit) &&
++        data.credit <= marked && data.credit > accepted) {
++      accepted = data.credit;
++      recordProgress(ws);
++    }
 +  });
 +  const blocked = () => sent-accepted >= windowSize || ws.bufferedAmount > windowSize;
 +  async function drain(checkpoint = true) {
 +    mark(checkpoint);
-+    const until = Date.now()+30000;
++    let until = Date.now()+30000;
++    let confirmed = accepted;
++    let buffered = ws.bufferedAmount;
 +    while (current() && blocked()) {
++      if (accepted > confirmed || ws.bufferedAmount < buffered) {
++        confirmed = accepted;
++        buffered = ws.bufferedAmount;
++        until = Date.now()+30000;
++      }
 +      if (Date.now() > until) {
 +        ws.close(1013,'Terminal client stalled');
 +        return false;
@@ -749,12 +918,13 @@ index 0000000..6704d27
 +          sent++;
 +          for (let index=0;index<snapshot.data.length;) {
 +            if (blocked() && !(await drain(false))) return;
-+            let end = Math.min(snapshot.data.length,index+65536);
++            let end = Math.min(snapshot.data.length,index+16384);
 +            if (end < snapshot.data.length && /[\uD800-\uDBFF]/.test(snapshot.data[end-1])) end--;
 +            const data = snapshot.data.slice(index,end);
 +            index = end;
 +            send(ws,{type:'output',data});
 +            sent += Buffer.byteLength(data);
++            if (index < snapshot.data.length && sent-marked >= 64*1024) mark(false);
 +          }
 +          cursor = snapshot.end;
 +          mark();
@@ -798,23 +968,38 @@ index 0000000..6704d27
 +  return () => ready && current() && !peer.mirror;
 +}
 diff --git a/server/modules/websocket/services/websocket-server.service.ts b/server/modules/websocket/services/websocket-server.service.ts
-index fefe960..124156b 100644
+index fefe960..068bb81 100644
 --- a/server/modules/websocket/services/websocket-server.service.ts
 +++ b/server/modules/websocket/services/websocket-server.service.ts
-@@ -38,9 +38,13 @@ export function createWebSocketServer(
+@@ -6,6 +6,7 @@ import { handleChatConnection } from '@/modules/websocket/services/chat-websocke
+ import { verifyWebSocketClient } from '@/modules/websocket/services/websocket-auth.service.js';
+ import { handlePluginWsProxy } from '@/modules/websocket/services/plugin-websocket-proxy.service.js';
+ import { shutdownRoundTerminals } from './round-shell.js';
++import { startHeartbeat } from './socket-heartbeat.js';
+ import { handleShellConnection } from '@/modules/websocket/services/shell-websocket.service.js';
+ import { handleDesktopNotificationsConnection } from '@/modules/notifications/index.js';
+ import type { AuthenticatedWebSocketRequest } from '@/shared/types.js';
+@@ -37,19 +38,7 @@ export function createWebSocketServer(
+     // AWS ALB 60s, nginx 60s, etc.). Without app-level pings these connections
      // are silently torn down even when the UI is active, causing repeated
      // reconnect cycles. ws library heartbeat is opt-in.
-     const HEARTBEAT_INTERVAL_MS = 30_000;
-+    let alive = true;
-+    ws.on('pong', () => { alive = true; });
-     const heartbeat = setInterval(() => {
-       if (ws.readyState === ws.OPEN) {
-         try {
-+          if (!alive) return ws.terminate();
-+          alive = false;
-           ws.ping();
-         } catch {
-           // socket may have been closed concurrently — interval will be cleared below
+-    const HEARTBEAT_INTERVAL_MS = 30_000;
+-    const heartbeat = setInterval(() => {
+-      if (ws.readyState === ws.OPEN) {
+-        try {
+-          ws.ping();
+-        } catch {
+-          // socket may have been closed concurrently — interval will be cleared below
+-        }
+-      }
+-    }, HEARTBEAT_INTERVAL_MS);
+-    const stopHeartbeat = () => clearInterval(heartbeat);
+-    ws.on('close', stopHeartbeat);
+-    ws.on('error', stopHeartbeat);
++    startHeartbeat(ws);
+ 
+     const incomingRequest = request as AuthenticatedWebSocketRequest;
+     const url = incomingRequest.url ?? '/';
 diff --git a/server/modules/websocket/tests/round-native.test.js b/server/modules/websocket/tests/round-native.test.js
 index dc18d08..bf21443 100644
 --- a/server/modules/websocket/tests/round-native.test.js
@@ -853,10 +1038,14 @@ index c0c9fd6..e198169 100644
 +  assert.equal(JSON.parse(await latestUsage(id,file,native)).message.usage.input_tokens,42);
 +});
 diff --git a/server/modules/websocket/tests/round-terminal-replay.test.js b/server/modules/websocket/tests/round-terminal-replay.test.js
-index c68eefa..a15c50b 100644
+index c68eefa..6572270 100644
 --- a/server/modules/websocket/tests/round-terminal-replay.test.js
 +++ b/server/modules/websocket/tests/round-terminal-replay.test.js
-@@ -3,6 +3,8 @@ import fs from 'node:fs/promises';
+@@ -1,8 +1,12 @@
+ import assert from 'node:assert/strict';
++import { EventEmitter } from 'node:events';
++import { startHeartbeat } from '../services/socket-heartbeat.js';
+ import fs from 'node:fs/promises';
  import os from 'node:os';
  import path from 'node:path';
  import test from 'node:test';
@@ -865,7 +1054,7 @@ index c68eefa..a15c50b 100644
  import { TurnTerminalReplay } from '../services/round-terminal-replay.js';
  
  const socket = () => ({readyState:1,bufferedAmount:0});
-@@ -59,3 +61,75 @@ test('overload is explicit rather than reporting a partial snapshot as ready',as
+@@ -59,3 +63,149 @@ test('overload is explicit rather than reporting a partial snapshot as ready',as
    await replay.finish();
    assert.deepEqual(pressure,[true,false]);
  });
@@ -891,6 +1080,37 @@ index c68eefa..a15c50b 100644
 +  return {connection,frames,peer,writable,ready:()=>frames.some(frame=>frame.type==='round_terminal_ready'),
 +    output:()=>frames.filter(frame=>frame.type==='output').map(frame=>frame.data).join('')};
 +}
++
++test('only advancing credit on the live stream can cover a pong queued behind replay', context => {
++  context.mock.timers.enable({apis:['setInterval']});
++  const data = 'x'.repeat(160000);
++  const replay = {stream:'current', bytes:data.length, snapshot:{data, end:data.length, size:data.length}};
++  const {connection, frames, peer} = subscribe(replay, {auto:false});
++  const mark = frames.filter(frame => frame.type === 'round_terminal_mark').at(-1);
++  const events = new EventEmitter();
++  let pings = 0;
++  Object.assign(connection, {
++    OPEN:1, on:events.on.bind(events), once:events.once.bind(events), off:events.off.bind(events),
++    ping() { pings++; },
++    terminate() { connection.close(); events.emit('close'); }
++  });
++  startHeartbeat(connection);
++  const tick = () => context.mock.timers.tick(30000);
++  tick();
++  acknowledge(connection, mark);
++  tick();
++  assert.equal(pings,2);
++  events.emit('pong');
++  tick();
++  assert.equal(pings,3);
++  acknowledge(connection, mark);
++  acknowledge(connection, {...mark, credit:mark.credit + 1});
++  acknowledge(connection, {...mark, stream:'previous'});
++  tick();
++  assert.equal(connection.readyState,3);
++  assert.equal(events.listenerCount('pong'),0);
++  peer.release();
++});
 +
 +test('live checkpoint preserves a native menu; a reconnect with the same screen receives only the delta',async context=>{
 +  const replay=await fixture(context);
@@ -920,6 +1140,49 @@ index c68eefa..a15c50b 100644
 +  console.log('terminal fixture',{raw:screen.end,screen:Buffer.byteLength(viewer.output()),delta:Buffer.byteLength(owner.output())});
 +});
 +
++test('a partial screen earns incremental credit but never a resumable offset',async context=>{
++  const replay=await fixture(context);
++  const data='中🌏a'.repeat(150000);
++  replay.snapshot={data,size:Buffer.byteLength(data),cols:90,rows:32,end:2000000};
++  replay.bytes=replay.snapshot.end;
++  const slow=subscribe(replay,{auto:false,mirror:true});
++  const marks=()=>slow.frames.filter(frame=>frame.type==='round_terminal_mark');
++  assert.ok(marks().length>1);
++  assert.ok(marks()[0].credit<=128*1024);
++  assert.ok(marks().every(frame=>frame.offset===null));
++  assert.equal(slow.ready(),false);
++  let index=0;
++  while (!slow.ready()) {
++    const mark=marks()[index++];
++    assert.ok(mark && mark.offset===null);
++    acknowledge(slow.connection,mark);
++    await delay(30);
++  }
++  assert.equal(slow.output(),data);
++  assert.equal(marks().at(-1).offset,replay.bytes);
++  assert.equal(slow.writable(),false);
++});
++
++test('waiting screens get a freed or idle worker without another write; closed waiters never restart',async context=>{
++  const terms=await Promise.all(Array.from({length:7},()=>fixture(context)));
++  const write=term=>{
++    term.append({type:'round_terminal_size',cols:80,rows:24});
++    term.append({type:'output',data:'line\r'.repeat(60000)});
++  };
++  terms.slice(0,4).forEach(write);
++  await waitFor(()=>terms.slice(0,4).every(term=>term.snapshot));
++  terms.slice(4).forEach(write);
++  await delay(500);
++  assert.ok(terms.slice(4).every(term=>!term.worker));
++  await terms[4].finish();
++  await terms[0].finish();
++  await waitFor(()=>terms[5].snapshot);
++  await waitFor(()=>terms[6].snapshot);
++  assert.equal(terms[4].worker,undefined);
++  assert.equal(terms.filter(term=>term.worker).length,4);
++  assert.equal(terms[6].snapshot.end,terms[6].bytes);
++});
++
 +test('slow peer gets ordered catch-up without blocking other clients; a partial escape is not snapshotted',async context=>{
 +  const replay=await fixture(context);
 +  replay.append({type:'round_terminal_size',cols:80,rows:24,sessionId:'fixture'});
@@ -942,7 +1205,7 @@ index c68eefa..a15c50b 100644
 +  assert.equal(slow.output(),data.repeat(140)+'\x1b[32mend');
 +});
 diff --git a/server/modules/websocket/tests/session-rounds.test.js b/server/modules/websocket/tests/session-rounds.test.js
-index 4516e46..e1ee563 100644
+index 4516e46..914f9e2 100644
 --- a/server/modules/websocket/tests/session-rounds.test.js
 +++ b/server/modules/websocket/tests/session-rounds.test.js
 @@ -31,7 +31,12 @@ const db = getConnection();
@@ -1011,7 +1274,25 @@ index 4516e46..e1ee563 100644
    assert.equal(attached.readyState,3);
    const oldLength=attached.frames.length;
    old.sendFrame({type:'input',data:'my later private draft'});
-@@ -454,9 +474,30 @@ test('peer REST pages, global search and subscribe expose a completed prefix whi
+@@ -444,6 +464,17 @@ test('pre-hook startup terminal can be explicitly taken over, with no automated
+   } finally { fs.rmSync(flag); }
+ });
+ 
++test('even an empty first history carries its published revision',async ()=>{
++  const {sessionsService}=await import('../../providers/services/sessions.service.js');
++  const id=makeSession();
++  const read=()=>sessionsService.fetchHistory(id,{limit:20,offset:0});
++  assert.equal((await read()).revision,0);
++  const row=db.prepare('INSERT INTO ig_session_rounds(session,token,actor,request,outcome) VALUES (?,?,?,?,?) RETURNING revision')
++    .get(id,randomUUID(),randomUUID(),randomUUID(),'stopped');
++  assert.equal((await read()).revision,row.revision);
++  assert.deepEqual((await read()).messages,[]);
++});
++
+ test('peer REST pages, global search and subscribe expose a completed prefix while a native worker is writing', async () => {
+   const {ClaudeSessionsProvider} = await import('../../providers/list/claude/claude-sessions.provider.js');
+   const {searchConversations} = await import('../../providers/services/session-conversations-search.service.js');
+@@ -454,9 +485,30 @@ test('peer REST pages, global search and subscribe expose a completed prefix whi
    fs.mkdirSync(path.dirname(file),{recursive:true});
    const append=(role,content)=>fs.appendFileSync(file,JSON.stringify({type:role,sessionId:native,
      uuid:randomUUID(),timestamp:new Date().toISOString(),cwd:project,message:{role,content}})+'\n');
@@ -1042,7 +1323,7 @@ index 4516e46..e1ee563 100644
    const oldRead=openCommittedTranscript(id,file);
    const marker='uniqueunpublishedword';
    let finish;
-@@ -482,7 +523,10 @@ test('peer REST pages, global search and subscribe expose a completed prefix whi
+@@ -482,7 +534,10 @@ test('peer REST pages, global search and subscribe expose a completed prefix whi
    assert.equal((await searchConversations(marker)).totalMatches,0);
    finish();
    await until(()=>peer.state().outcome==='completed','published');
@@ -1073,7 +1354,7 @@ index d4f527b..092d81d 100644
          }
  
 diff --git a/src/components/chat/hooks/useChatSessionState.ts b/src/components/chat/hooks/useChatSessionState.ts
-index 7adfec5..7f0dd8f 100644
+index 7adfec5..e5bb1a3 100644
 --- a/src/components/chat/hooks/useChatSessionState.ts
 +++ b/src/components/chat/hooks/useChatSessionState.ts
 @@ -13,6 +13,7 @@ const MESSAGES_PER_PAGE = 20;
@@ -1084,7 +1365,19 @@ index 7adfec5..7f0dd8f 100644
    selectedProject: Project | null;
    selectedSession: ProjectSession | null;
    externalMessageUpdate?: number;
-@@ -87,6 +88,7 @@ function chatMessageToNormalized(
+@@ -28,6 +29,11 @@ interface ScrollRestoreState {
+   top: number;
+ }
+ 
++interface SearchTarget {
++  snippet: string;
++  timestamp?: string;
++}
++
+ /* ------------------------------------------------------------------ */
+ /*  Helper: Convert a ChatMessage to a NormalizedMessage for the store */
+ /* ------------------------------------------------------------------ */
+@@ -87,6 +93,7 @@ function chatMessageToNormalized(
  /* ------------------------------------------------------------------ */
  
  export function useChatSessionState({
@@ -1092,7 +1385,130 @@ index 7adfec5..7f0dd8f 100644
    selectedProject,
    selectedSession,
    externalMessageUpdate,
-@@ -520,7 +522,11 @@ export function useChatSessionState({
+@@ -107,13 +114,14 @@ export function useChatSessionState({
+   const [allMessagesLoaded, setAllMessagesLoaded] = useState(false);
+   const [isLoadingAllMessages, setIsLoadingAllMessages] = useState(false);
+   const [loadAllJustFinished, setLoadAllJustFinished] = useState(false);
+-  const [showLoadAllOverlay, setShowLoadAllOverlay] = useState(false);
++  const [showLoadAllOverlay, setShowLoadAllOverlay] = useState<boolean | 'retry'>(false);
+   const [viewHiddenCount, setViewHiddenCount] = useState(0);
+ 
+   const scrollContainerRef = useRef<HTMLDivElement>(null);
+   const wasNearTopRef = useRef(false);
+-  const [searchTarget, setSearchTarget] = useState<{ timestamp?: string; uuid?: string; snippet?: string } | null>(null);
+-  const searchScrollActiveRef = useRef(false);
++  const [searchTarget, setSearchTarget] = useState<SearchTarget | null>(null);
++  const searchScrollActiveRef = useRef<SearchTarget | null>(null);
++  const viewRef = useRef<AbortSignal | null>(null);
+   const isLoadingSessionRef = useRef(false);
+   const isLoadingMoreRef = useRef(false);
+   const allMessagesLoadedRef = useRef(false);
+@@ -177,8 +185,9 @@ export function useChatSessionState({
+     setViewHiddenCount(0);
+     setSearchTarget(null);
+     wasNearTopRef.current = false;
+-    searchScrollActiveRef.current = false;
++    searchScrollActiveRef.current = null;
+     topLoadLockRef.current = false;
++    isLoadingMoreRef.current = false;
+     pendingScrollRestoreRef.current = null;
+     pendingInitialScrollRef.current = true;
+     lastLoadedSessionKeyRef.current = null;
+@@ -198,6 +207,19 @@ export function useChatSessionState({
+   /* ---------------------------------------------------------------- */
+ 
+   const activeSessionId = selectedSession?.id || currentSessionId || null;
++  useLayoutEffect(() => {
++    const controller = new AbortController();
++    viewRef.current = controller.signal;
++    return () => {
++      controller.abort();
++      searchScrollActiveRef.current = null;
++      isLoadingMoreRef.current = false;
++      pendingScrollRestoreRef.current = null;
++      topLoadLockRef.current = false;
++      if (loadAllOverlayTimerRef.current) clearTimeout(loadAllOverlayTimerRef.current);
++      if (loadAllFinishedTimerRef.current) clearTimeout(loadAllFinishedTimerRef.current);
++    };
++  }, [selectedProject?.projectId, selectedSession?.id, newSessionTrigger]);
+ 
+   // The activity indicator always reflects the latest status of the session
+   // being viewed — never stale local UI state from the last time it was
+@@ -320,6 +342,8 @@ export function useChatSessionState({
+       if (allMessagesLoadedRef.current) return false;
+       if (!hasMoreMessages || !selectedSession || !selectedProject) return false;
+ 
++      const view = viewRef.current;
++      if (!view || view.aborted || searchScrollActiveRef.current) return false;
+       isLoadingMoreRef.current = true;
+       const previousScrollHeight = container.scrollHeight;
+       const previousScrollTop = container.scrollTop;
+@@ -327,8 +351,9 @@ export function useChatSessionState({
+       try {
+         const slot = await sessionStore.fetchMore(selectedSession.id, {
+           limit: MESSAGES_PER_PAGE,
++          view,
+         });
+-        if (!slot) return false;
++        if (!slot || view.aborted || searchScrollActiveRef.current || allMessagesLoadedRef.current) return false;
+         if (slot.serverMessages.length === 0) {
+           if (!slot.hasMore) {
+             setHasMoreMessages(false);
+@@ -358,7 +383,7 @@ export function useChatSessionState({
+         }
+         return true;
+       } finally {
+-        isLoadingMoreRef.current = false;
++        if (!view.aborted) isLoadingMoreRef.current = false;
+       }
+     },
+     [hasMoreMessages, isLoadingMoreMessages, selectedProject, selectedSession, sessionStore],
+@@ -366,10 +391,12 @@ export function useChatSessionState({
+ 
+   const handleScroll = useCallback(async () => {
+     const container = scrollContainerRef.current;
+-    if (!container) return;
++    const view = viewRef.current;
++    if (!container || !view || view.aborted) return;
+ 
+     const nearBottom = isNearBottom();
+     setIsUserScrolledUp(!nearBottom);
++    if (searchScrollActiveRef.current) return;
+ 
+     const scrolledNearTop = container.scrollTop < 100;
+ 
+@@ -396,7 +423,7 @@ export function useChatSessionState({
+         return;
+       }
+       const didLoad = await loadOlderMessages(container);
+-      if (didLoad) topLoadLockRef.current = true;
++      if (didLoad && !view.aborted) topLoadLockRef.current = true;
+     }
+   }, [hasMoreMessages, isNearBottom, loadOlderMessages]);
+ 
+@@ -462,10 +489,12 @@ export function useChatSessionState({
+     return () => {
+       if (rafId) cancelAnimationFrame(rafId);
+     };
+-  }, [chatMessages.length, isLoadingSessionMessages, scrollToBottom]);
++  }, [chatMessages.length, isLoadingSessionMessages, scrollToBottom, selectedProject?.projectId, selectedSession?.id, newSessionTrigger]);
+ 
+   // Main session loading effect — store-based
+   useEffect(() => {
++    const view = viewRef.current;
++    if (!view || view.aborted) return;
+     if (!selectedSession || !selectedProject) {
+       // A freshly created session can be mid-run before the router has a
+       // canonical selectedSession (the URL effect synthesizes one on the
+@@ -476,6 +505,7 @@ export function useChatSessionState({
+ 
+       resetStreamingState();
+       setCurrentSessionId(null);
++      setIsLoadingSessionMessages(false);
+       messagesOffsetRef.current = 0;
+       setHasMoreMessages(false);
+       setTotalMessages(0);
+@@ -520,22 +550,34 @@ export function useChatSessionState({
  
      lastLoadedSessionKeyRef.current = sessionKey;
  
@@ -1105,24 +1521,55 @@ index 7adfec5..7f0dd8f 100644
      setIsLoadingSessionMessages(true);
      sessionStore.fetchFromServer(selectedSessionId, {
        limit: MESSAGES_PER_PAGE,
-@@ -536,6 +542,7 @@ export function useChatSessionState({
+       offset: 0,
++      view,
+     }).then(slot => {
++      if (view.aborted) return;
+       if (slot) {
+         setHasMoreMessages(slot.hasMore);
+         setTotalMessages(slot.total);
+         if (slot.tokenUsage) setTokenBudget(slot.tokenUsage as Record<string, unknown>);
++      } else {
++        setShowLoadAllOverlay('retry');
+       }
        setIsLoadingSessionMessages(false);
+     }).catch(() => {
+-      setIsLoadingSessionMessages(false);
++      if (!view.aborted) {
++        setShowLoadAllOverlay('retry');
++        setIsLoadingSessionMessages(false);
++      }
      });
    }, [
 +    activeChat,
      resetStreamingState,
      selectedProject,
      selectedSession?.id,
-@@ -544,7 +551,7 @@ export function useChatSessionState({
+@@ -544,7 +586,9 @@ export function useChatSessionState({
  
    // External message update (e.g. WebSocket reconnect, background refresh)
    useEffect(() => {
 -    if (!externalMessageUpdate || !selectedSession || !selectedProject) return;
 +    if (!activeChat || !externalMessageUpdate || !selectedSession || !selectedProject) return;
++    const view = viewRef.current;
++    if (!view || view.aborted) return;
  
      const reloadExternalMessages = async () => {
        try {
-@@ -563,6 +570,7 @@ export function useChatSessionState({
+@@ -552,8 +596,10 @@ export function useChatSessionState({
+         if (!isProcessing) {
+           await sessionStore.refreshFromServer(selectedSession.id);
+ 
+-          if (isNearBottom()) {
+-            setTimeout(() => scrollToBottom(), 200);
++          if (!view.aborted && isNearBottom()) {
++            setTimeout(() => {
++              if (!view.aborted && !searchScrollActiveRef.current) scrollToBottom();
++            }, 200);
+           }
+         }
+       } catch (error) {
+@@ -563,6 +609,7 @@ export function useChatSessionState({
  
      reloadExternalMessages();
    }, [
@@ -1130,15 +1577,195 @@ index 7adfec5..7f0dd8f 100644
      externalMessageUpdate,
      isNearBottom,
      scrollToBottom,
-@@ -671,6 +679,7 @@ export function useChatSessionState({
+@@ -572,53 +619,94 @@ export function useChatSessionState({
+     isProcessing,
+   ]);
+ 
+-  // Search navigation target
++  const loadFullHistory = useCallback(async (target: SearchTarget | null) => {
++    const view = viewRef.current;
++    if (!view || view.aborted || !selectedSession || !selectedProject) return false;
++    const current = () => !view.aborted && searchScrollActiveRef.current === target;
++    if (!current()) return false;
++    if (target && allMessagesLoadedRef.current && !isLoadingAllMessages) {
++      setVisibleMessageCount(Infinity);
++      return true;
++    }
++    const container = scrollContainerRef.current;
++    const restore = !target && container ? {height: container.scrollHeight, top: container.scrollTop} : null;
++    if (loadAllOverlayTimerRef.current) clearTimeout(loadAllOverlayTimerRef.current);
++    if (loadAllFinishedTimerRef.current) clearTimeout(loadAllFinishedTimerRef.current);
++    setLoadAllJustFinished(false);
++    setShowLoadAllOverlay(true);
++    setIsLoadingAllMessages(true);
++    isLoadingMoreRef.current = true;
++    pendingScrollRestoreRef.current = null;
++    try {
++      const slot = await sessionStore.fetchFromServer(selectedSession.id, {limit: null, offset: 0, view});
++      if (!current()) return false;
++      if (!slot || slot.status === 'error' || slot.hasMore) throw Error('Incomplete history');
++      pendingScrollRestoreRef.current = restore;
++      setHasMoreMessages(false);
++      setTotalMessages(slot.total);
++      messagesOffsetRef.current = slot.total;
++      setVisibleMessageCount(Infinity);
++      setAllMessagesLoaded(true);
++      allMessagesLoadedRef.current = true;
++      setShowLoadAllOverlay(false);
++      if (!target) {
++        setLoadAllJustFinished(true);
++        loadAllFinishedTimerRef.current = setTimeout(() => {
++          setLoadAllJustFinished(false);
++          loadAllFinishedTimerRef.current = null;
++        }, 2500);
++      }
++      return true;
++    } catch {
++      if (current()) {
++        topLoadLockRef.current = false;
++        wasNearTopRef.current = false;
++        setShowLoadAllOverlay('retry');
++      }
++      return false;
++    } finally {
++      if (current()) {
++        isLoadingMoreRef.current = false;
++        setIsLoadingAllMessages(false);
++      }
++    }
++  }, [selectedSession, selectedProject, sessionStore, isLoadingAllMessages]);
++
++  const loadAllMessages = useCallback(() => {
++    if (isLoadingAllMessages) return;
++    if (searchScrollActiveRef.current) setSearchTarget(searchScrollActiveRef.current);
++    else void loadFullHistory(null);
++  }, [isLoadingAllMessages, loadFullHistory]);
++
+   useEffect(() => {
+     const session = selectedSession as Record<string, unknown> | null;
+-    const targetSnippet = session?.__searchTargetSnippet;
+-    const targetTimestamp = session?.__searchTargetTimestamp;
+-    if (typeof targetSnippet === 'string' && targetSnippet) {
+-      searchScrollActiveRef.current = true;
+-      setSearchTarget({
+-        snippet: targetSnippet,
+-        timestamp: typeof targetTimestamp === 'string' ? targetTimestamp : undefined,
+-      });
++    const snippet = session?.__searchTargetSnippet;
++    const timestamp = session?.__searchTargetTimestamp;
++    if (typeof snippet === 'string' && snippet) {
++      const target = {snippet, timestamp: typeof timestamp === 'string' ? timestamp : undefined};
++      searchScrollActiveRef.current = target;
++      pendingInitialScrollRef.current = false;
++      setSearchTarget(target);
+     }
+   }, [selectedSession]);
+ 
+-  // Scroll to search target
+   useEffect(() => {
+-    if (!searchTarget || chatMessages.length === 0 || isLoadingSessionMessages) return;
+-
++    const view = viewRef.current;
++    if (!searchTarget || !activeChat || isLoadingSessionMessages || !selectedProject || !view || view.aborted) return;
+     const target = searchTarget;
+     setSearchTarget(null);
++    if (searchScrollActiveRef.current !== target) return;
+ 
+     const scrollToTarget = async () => {
+-      if (!allMessagesLoadedRef.current && selectedSession && selectedProject) {
+-          try {
+-            // Load all messages into the store for search navigation
+-            const slot = await sessionStore.fetchFromServer(selectedSession.id, {
+-              limit: null,
+-              offset: 0,
+-            });
+-            if (slot) {
+-              setHasMoreMessages(false);
+-              setTotalMessages(slot.total);
+-              messagesOffsetRef.current = slot.total;
+-              setVisibleMessageCount(Infinity);
+-              setAllMessagesLoaded(true);
+-              allMessagesLoadedRef.current = true;
+-              await new Promise(resolve => setTimeout(resolve, 300));
+-            }
+-          } catch {
+-            // Fall through and scroll in current messages
+-          }
+-      }
+-      setVisibleMessageCount(Infinity);
++      if (!await loadFullHistory(target)) return;
+ 
+       const findAndScroll = (retriesLeft: number) => {
++        if (view.aborted || searchScrollActiveRef.current !== target) return;
+         const container = scrollContainerRef.current;
+-        if (!container) return;
++        if (!container) {
++          searchScrollActiveRef.current = null;
++          return;
++        }
+ 
+         let targetElement: Element | null = null;
+ 
+@@ -637,12 +725,10 @@ export function useChatSessionState({
+         if (!targetElement && target.timestamp) {
+           const targetDate = new Date(target.timestamp).getTime();
+           const messageElements = container.querySelectorAll('[data-message-timestamp]');
+-          let closestDiff = Infinity;
+           for (const el of messageElements) {
+             const ts = el.getAttribute('data-message-timestamp');
+             if (!ts) continue;
+-            const diff = Math.abs(new Date(ts).getTime() - targetDate);
+-            if (diff < closestDiff) { closestDiff = diff; targetElement = el; }
++            if (new Date(ts).getTime() === targetDate) { targetElement = el; break; }
+           }
+         }
+ 
+@@ -650,20 +736,19 @@ export function useChatSessionState({
+           targetElement.scrollIntoView({ block: 'center', behavior: 'smooth' });
+           targetElement.classList.add('search-highlight-flash');
+           setTimeout(() => targetElement?.classList.remove('search-highlight-flash'), 4000);
+-          searchScrollActiveRef.current = false;
++          searchScrollActiveRef.current = null;
+         } else if (retriesLeft > 0) {
+           setTimeout(() => findAndScroll(retriesLeft - 1), 200);
+         } else {
+-          searchScrollActiveRef.current = false;
++          searchScrollActiveRef.current = null;
+         }
+       };
+ 
+       setTimeout(() => findAndScroll(15), 150);
+     };
+ 
+-    scrollToTarget();
+-  // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [chatMessages.length, isLoadingSessionMessages, searchTarget]);
++    void scrollToTarget();
++  }, [activeChat, isLoadingSessionMessages, selectedProject, searchTarget, loadFullHistory]);
+ 
+   // Initial token usage fetch for providers with file-backed usage data.
+   useEffect(() => {
+@@ -671,22 +756,22 @@ export function useChatSessionState({
        setTokenBudget(null);
        return;
      }
 +    if (!activeChat) return;
++    const view = viewRef.current;
++    if (!view || view.aborted) return;
      const fetchInitialTokenUsage = async () => {
        try {
          // The backend resolves the provider from the indexed session row.
-@@ -686,7 +695,7 @@ export function useChatSessionState({
+         const url = `/api/projects/${selectedProject.projectId}/sessions/${selectedSession.id}/token-usage`;
+         const response = await authenticatedFetch(url);
+-        if (response.ok) {
+-          setTokenBudget(await response.json());
+-        } else {
+-          setTokenBudget(null);
+-        }
++        const budget = response.ok ? await response.json() : null;
++        if (!view.aborted) setTokenBudget(budget);
+       } catch (error) {
+         console.error('Failed to fetch initial token usage:', error);
        }
      };
      fetchInitialTokenUsage();
@@ -1147,6 +1774,95 @@ index 7adfec5..7f0dd8f 100644
  
    const visibleMessages = useMemo(() => {
      if (chatMessages.length <= visibleMessageCount) return chatMessages;
+@@ -705,8 +790,10 @@ export function useChatSessionState({
+     if (searchScrollActiveRef.current) return;
+ 
+     if (!isUserScrolledUp) {
+-      setTimeout(() => scrollToBottom(), 50);
+-      return;
++      const timer = setTimeout(() => {
++        if (!searchScrollActiveRef.current) scrollToBottom();
++      }, 50);
++      return () => clearTimeout(timer);
+     }
+ 
+     const container = scrollContainerRef.current;
+@@ -715,7 +802,7 @@ export function useChatSessionState({
+     const newHeight = container.scrollHeight;
+     const heightDiff = newHeight - prevHeight;
+     if (heightDiff > 0 && prevTop > 0) container.scrollTop = prevTop + heightDiff;
+-  }, [chatMessages.length, isLoadingMoreMessages, isUserScrolledUp, scrollToBottom]);
++  }, [chatMessages.length, isLoadingMoreMessages, isUserScrolledUp, scrollToBottom, selectedProject?.projectId, selectedSession?.id, newSessionTrigger]);
+ 
+   useEffect(() => {
+     const container = scrollContainerRef.current;
+@@ -724,66 +811,6 @@ export function useChatSessionState({
+     return () => container.removeEventListener('scroll', handleScroll);
+   }, [handleScroll]);
+ 
+-  // "Load all" overlay visibility is driven by scroll-to-top in handleScroll;
+-  // timers are cleared on session change via the reset effect above.
+-
+-  const loadAllMessages = useCallback(async () => {
+-    if (!selectedSession || !selectedProject) return;
+-    if (isLoadingAllMessages) return;
+-    const requestSessionId = selectedSession.id;
+-    allMessagesLoadedRef.current = true;
+-    isLoadingMoreRef.current = true;
+-    setIsLoadingAllMessages(true);
+-    setShowLoadAllOverlay(true);
+-    if (loadAllOverlayTimerRef.current) {
+-      clearTimeout(loadAllOverlayTimerRef.current);
+-      loadAllOverlayTimerRef.current = null;
+-    }
+-
+-    const container = scrollContainerRef.current;
+-    const previousScrollHeight = container ? container.scrollHeight : 0;
+-    const previousScrollTop = container ? container.scrollTop : 0;
+-
+-    try {
+-      const slot = await sessionStore.fetchFromServer(requestSessionId, {
+-        limit: null,
+-        offset: 0,
+-      });
+-
+-      if (currentSessionId !== requestSessionId) return;
+-
+-      if (slot) {
+-        if (container) {
+-          pendingScrollRestoreRef.current = { height: previousScrollHeight, top: previousScrollTop };
+-        }
+-
+-        setHasMoreMessages(false);
+-        setTotalMessages(slot.total);
+-        messagesOffsetRef.current = slot.total;
+-        setVisibleMessageCount(Infinity);
+-        setAllMessagesLoaded(true);
+-
+-        setLoadAllJustFinished(true);
+-        if (loadAllFinishedTimerRef.current) clearTimeout(loadAllFinishedTimerRef.current);
+-        loadAllFinishedTimerRef.current = setTimeout(() => {
+-          setLoadAllJustFinished(false);
+-          setShowLoadAllOverlay(false);
+-          loadAllFinishedTimerRef.current = null;
+-        }, 2500);
+-      } else {
+-        allMessagesLoadedRef.current = false;
+-        setShowLoadAllOverlay(false);
+-      }
+-    } catch (error) {
+-      console.error('Error loading all messages:', error);
+-      allMessagesLoadedRef.current = false;
+-      setShowLoadAllOverlay(false);
+-    } finally {
+-      isLoadingMoreRef.current = false;
+-      setIsLoadingAllMessages(false);
+-    }
+-  }, [selectedSession, selectedProject, isLoadingAllMessages, currentSessionId, sessionStore]);
+-
+   const loadEarlierMessages = useCallback(() => {
+     setVisibleMessageCount((prev) => prev + 100);
+   }, []);
 diff --git a/src/components/chat/types/types.ts b/src/components/chat/types/types.ts
 index 4ec7ffe..598ca51 100644
 --- a/src/components/chat/types/types.ts
@@ -1742,7 +2458,7 @@ index 42492c0..a773b5f 100644
  
          {overlayMode && (
 diff --git a/src/i18n/locales/en/chat.json b/src/i18n/locales/en/chat.json
-index 9a3fd08..79cadbc 100644
+index 9a3fd08..66b3ad3 100644
 --- a/src/i18n/locales/en/chat.json
 +++ b/src/i18n/locales/en/chat.json
 @@ -1,5 +1,6 @@
@@ -1752,8 +2468,16 @@ index 9a3fd08..79cadbc 100644
      "draft": "Chat draft",
      "removeImage": "Remove {{name}}",
      "savedDraft": "Saved draft",
+@@ -254,6 +255,7 @@
+       "showingLast": "Showing last {{count}} messages ({{total}} total)",
+       "loadEarlier": "Load earlier messages",
+       "loadAll": "Load all messages",
++      "retryAll": "Couldn’t load all messages · Retry",
+       "loadingAll": "Loading all messages...",
+       "allLoaded": "All messages loaded",
+       "perfWarning": "All messages loaded — scrolling may be slower. Click \"Scroll to bottom\" to restore performance."
 diff --git a/src/i18n/locales/zh-CN/chat.json b/src/i18n/locales/zh-CN/chat.json
-index 7937a6b..32ba7dc 100644
+index 7937a6b..2699bd1 100644
 --- a/src/i18n/locales/zh-CN/chat.json
 +++ b/src/i18n/locales/zh-CN/chat.json
 @@ -1,5 +1,6 @@
@@ -1763,12 +2487,20 @@ index 7937a6b..32ba7dc 100644
      "draft": "聊天草稿",
      "removeImage": "移除 {{name}}",
      "savedDraft": "已保存的草稿",
+@@ -240,6 +241,7 @@
+       "showingLast": "显示最近 {{count}} 条消息（共 {{total}} 条）",
+       "loadEarlier": "加载更早的消息",
+       "loadAll": "加载全部消息",
++      "retryAll": "未能加载全部消息，点击重试",
+       "loadingAll": "正在加载全部消息...",
+       "allLoaded": "全部消息已加载",
+       "perfWarning": "已加载全部消息 - 滚动可能变慢。点击「滚动到底部」恢复性能。"
 diff --git a/src/stores/historyPage.ts b/src/stores/historyPage.ts
 new file mode 100644
-index 0000000..fa78806
+index 0000000..80ade9b
 --- /dev/null
 +++ b/src/stores/historyPage.ts
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,110 @@
 +import { authenticatedFetch } from '../utils/api';
 +import { scopedTranscript } from '../components/session-rounds/transcriptScope';
 +import type { SessionSlot, NormalizedMessage } from './useSessionStore';
@@ -1786,6 +2518,27 @@ index 0000000..fa78806
 +const requests = new Map<string, Promise<Page>>();
 +let account: string | null = null;
 +
++async function readHistory(response: Response, progress: () => void) {
++  if (!response.body) return response.json();
++  const reader = response.body.getReader();
++  const decoder = new TextDecoder();
++  const parts: string[] = [];
++  try {
++    for (;;) {
++      const {done, value} = await reader.read();
++      if (done) break;
++      if (value.length) {
++        progress();
++        parts.push(decoder.decode(value, {stream: true}));
++      }
++    }
++    parts.push(decoder.decode());
++    return JSON.parse(parts.join(''));
++  } finally {
++    reader.releaseLock();
++  }
++}
++
 +export function historyPage(sessionId: string, limit: number | null, offset = 0) {
 +  const active = localStorage.getItem('auth-token');
 +  if (active !== account) {
@@ -1797,11 +2550,17 @@ index 0000000..fa78806
 +  const pending = requests.get(url);
 +  if (pending) return pending;
 +  const controller = new AbortController();
-+  const timer = setTimeout(() => controller.abort(), 30000);
++  let timer: ReturnType<typeof setTimeout>;
++  const progress = () => {
++    clearTimeout(timer);
++    timer = setTimeout(() => controller.abort(), 30_000);
++  };
++  progress();
 +  const task: Promise<Page> = authenticatedFetch(url, {signal:controller.signal,cache:'no-store'})
 +    .then(async (response: Response) => {
 +      if (!response.ok) throw Error('History HTTP ' + response.status);
-+      const body = await response.json();
++      progress();
++      const body = await readHistory(response, progress);
 +      const current = localStorage.getItem('auth-token');
 +      if (active !== current && (!current || response.headers.get('X-Refreshed-Token') !== current))
 +        throw Error('Account changed');
@@ -1822,9 +2581,10 @@ index 0000000..fa78806
 +
 +export async function latestHistory(id: string, slot: SessionSlot, revision?: number) {
 +  let page = await historyPage(id,20);
-+  if (page.revision != null && revision != null && page.revision < revision) page = await historyPage(id,20);
-+  if (page.revision != null && (page.revision < (slot.revision ?? 0) ||
-+      (revision != null && page.revision !== revision))) throw Error('Stale revision');
++  const expected = Math.max(revision ?? 0, slot.revision ?? 0);
++  if ((page.revision ?? -1) < expected) page = await historyPage(id,20);
++  if (!Number.isSafeInteger(page.revision) || (page.revision ?? -1) < (slot.revision ?? 0) ||
++      (revision != null && page.revision !== revision)) throw Error('Stale revision');
 +  if (!page.hasMore || !slot.fetchedAt) return page;
 +  const previous = slot.serverMessages;
 +  const appended = Math.max(0,(page.count ?? page.total) - (slot.count ?? slot.total));
@@ -1852,7 +2612,7 @@ index 0000000..fa78806
 +  return {...page, messages:chunks.flat(), hasMore:page.count == null ? more : fetched < page.count};
 +}
 diff --git a/src/stores/useSessionStore.ts b/src/stores/useSessionStore.ts
-index 3e964ee..80cba83 100644
+index 3e964ee..5ab87fe 100644
 --- a/src/stores/useSessionStore.ts
 +++ b/src/stores/useSessionStore.ts
 @@ -9,8 +9,7 @@
@@ -1875,7 +2635,15 @@ index 3e964ee..80cba83 100644
    serverMessages: NormalizedMessage[];
    realtimeMessages: NormalizedMessage[];
    merged: NormalizedMessage[];
-@@ -477,23 +479,10 @@ export function useSessionStore() {
+@@ -469,6 +471,7 @@ export function useSessionStore() {
+     opts: {
+       limit?: number | null;
+       offset?: number;
++      view?: AbortSignal;
+     } = {},
+   ) => {
+     const slot = getSlot(sessionId);
+@@ -477,30 +480,22 @@ export function useSessionStore() {
      notify(sessionId);
  
      try {
@@ -1899,12 +2667,14 @@ index 3e964ee..80cba83 100644
 +      const data = opts.limit === 20 && !opts.offset && slot.fetchedAt
 +        ? await latestHistory(sessionId,slot)
 +        : await historyPage(sessionId,opts.limit ?? null,opts.offset);
++      if (opts.view?.aborted) return null;
 +      const messages = data.messages;
  
        // A later-started fetch already applied: this response is stale.
        if (fetchTicket <= slot._appliedFetchSeq) {
-@@ -501,6 +490,9 @@ export function useSessionStore() {
+         return slot;
        }
++      if ((data.revision ?? -1) < (slot.revision ?? 0)) throw Error('Stale revision');
        slot._appliedFetchSeq = fetchTicket;
  
 +      slot.revision = data.revision;
@@ -1913,7 +2683,34 @@ index 3e964ee..80cba83 100644
        slot.serverMessages = messages;
        slot.total = data.total ?? messages.length;
        slot.hasMore = Boolean(data.hasMore);
-@@ -538,26 +530,22 @@ export function useSessionStore() {
+@@ -515,13 +510,18 @@ export function useSessionStore() {
+       notify(sessionId);
+       return slot;
+     } catch (error) {
++      if (opts.view?.aborted) return null;
+       console.error(`[SessionStore] fetch failed for ${sessionId}:`, error);
+       // Don't clobber a newer fetch's result with a stale failure.
+       if (fetchTicket > slot._appliedFetchSeq) {
+         slot.status = 'error';
+         notify(sessionId);
+       }
+-      return slot;
++      return null;
++    } finally {
++      if (opts.view?.aborted && fetchTicket === slot._fetchSeq && slot.status === 'loading') {
++        slot.status = 'idle';
++      }
+     }
+   }, [getSlot, notify]);
+ 
+@@ -532,32 +532,31 @@ export function useSessionStore() {
+     sessionId: string,
+     opts: {
+       limit?: number;
++      view?: AbortSignal;
+     } = {},
+   ) => {
+     const slot = getSlot(sessionId);
      if (!slot.hasMore) return slot;
  
      const fetchTicket = ++slot._fetchSeq;
@@ -1937,9 +2734,11 @@ index 3e964ee..80cba83 100644
 -      // flight — prepending onto the new array would duplicate or misorder.
 -      if (fetchTicket <= slot._appliedFetchSeq) {
 +      const data = await historyPage(sessionId,opts.limit ?? 20,offset);
++      if (opts.view?.aborted) return null;
 +      if (slot.offset !== offset || fetchTicket <= slot._appliedFetchSeq) return slot;
 +      if (!sameSnapshot(slot,data)) {
 +        const updated = await latestHistory(sessionId,slot);
++        if (opts.view?.aborted) return null;
 +        if (fetchTicket <= slot._appliedFetchSeq || offset !== slot.offset) return slot;
 +        slot._appliedFetchSeq = fetchTicket;
 +        Object.assign(slot,{revision:updated.revision,generation:updated.generation,count:updated.count,
@@ -1953,7 +2752,18 @@ index 3e964ee..80cba83 100644
        slot._appliedFetchSeq = fetchTicket;
  
        // Prepend older messages (they're earlier in the conversation)
-@@ -618,25 +606,19 @@ export function useSessionStore() {
+@@ -568,8 +567,8 @@ export function useSessionStore() {
+       notify(sessionId);
+       return slot;
+     } catch (error) {
+-      console.error(`[SessionStore] fetchMore failed for ${sessionId}:`, error);
+-      return slot;
++      if (!opts.view?.aborted) console.error(`[SessionStore] fetchMore failed for ${sessionId}:`, error);
++      return null;
+     }
+   }, [getSlot, notify]);
+ 
+@@ -618,25 +617,19 @@ export function useSessionStore() {
    const refreshFromServer = useCallback(async (
      sessionId: string,
      committed = false,
@@ -1988,7 +2798,7 @@ index 3e964ee..80cba83 100644
        slot.serverMessages = messages;
        slot.total = data.total ?? slot.serverMessages.length;
 diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
-index 4332f9d..ead0d6c 100644
+index 4332f9d..b945a99 100644
 --- a/tests/session-round-ui/browser.test.mjs
 +++ b/tests/session-round-ui/browser.test.mjs
 @@ -19,7 +19,7 @@ async function until(fn) {
@@ -1996,7 +2806,7 @@ index 4332f9d..ead0d6c 100644
  }
  
 -async function openApp(t, { shared, storageState, account = 1, home = false, projects = 1, holdTerminal = false } = {}) {
-+async function openApp(t, { shared, storageState, account = 1, home = false, projects = 1, holdTerminal = false, mirrorFirst = false, retain = false } = {}) {
++async function openApp(t, { shared, storageState, account = 1, home = false, projects = 1, holdTerminal = false, mirrorFirst = false, retain = false, secondSession = false } = {}) {
    const context = shared || await browser.newContext({ viewport: { width: 1366, height: 900 }, storageState, serviceWorkers: 'block' });
    if (!shared) t.after(() => context.close());
    const page = await context.newPage();
@@ -2008,7 +2818,7 @@ index 4332f9d..ead0d6c 100644
    const sockets = [];
    const requests = [];
    const origin = 'http://igemini.test';
-@@ -61,7 +62,8 @@ async function openApp(t, { shared, storageState, account = 1, home = false, pro
+@@ -61,13 +62,18 @@ async function openApp(t, { shared, storageState, account = 1, home = false, pro
        } else if (frame.type === 'round.unobserve') {
          peer.bindings.delete(frame.clientId);
        } else if (frame.type === 'init' && !frame.attach) {
@@ -2018,9 +2828,24 @@ index 4332f9d..ead0d6c 100644
          if (!holdTerminal) send(peer, { type: 'round_terminal_ready', sessionId, roundId: null, truncated: false });
        }
      });
-@@ -87,14 +89,20 @@ async function openApp(t, { shared, storageState, account = 1, home = false, pro
+   });
+   const project = { projectId: 'p1', fullPath: '/fixtures/project', path: '/fixtures/project', displayName: 'Fixture',
+     sessions: [{ id: sessionId, provider: 'claude', summary: 'Mock conversation' }], sessionMeta: { total: 1 } };
++  if (secondSession) {
++    project.sessions.push({id:'second-session',provider:'claude',summary:'Other conversation'});
++    project.sessionMeta.total++;
++  }
+   await page.route('**/*', async route => {
+     const url = new URL(route.request().url());
+     if (url.origin !== origin) return route.abort();
+@@ -86,15 +92,25 @@ async function openApp(t, { shared, storageState, account = 1, home = false, pro
+       ? { ...project, projectId: 'p' + (index + 1), displayName: 'Second', sessions: [] } : project));
      if (path === '/api/projects/p1/sessions') return json({ sessions: project.sessions });
      if (path === '/api/session-copies') return json({ copies: [] });
++    if (path.endsWith('/second-session/messages')) {
++      const rows = Array.from({length:20}, (_,index) => ({...body('other-row-'+index),sessionId:'second-session'}));
++      return json({data:{messages:rows,total:80,count:80,hasMore:true,generation:'second',revision:0}});
++    }
      if (path.endsWith('/messages')) {
 +      const limit=Number(url.searchParams.get('limit')) || messages.length;
 +      const offset=Number(url.searchParams.get('offset')) || 0;
@@ -2041,7 +2866,7 @@ index 4332f9d..ead0d6c 100644
      let release;
      readBarrier = new Promise(resolve => { release = resolve; });
      return () => { readBarrier = null; release(); };
-@@ -114,6 +122,13 @@ test('terminal only takes focus and the first key after replay; early keys never
+@@ -114,6 +130,13 @@ test('terminal only takes focus and the first key after replay; early keys never
    await page.keyboard.press('x');
    await page.keyboard.press('Enter');
    await page.keyboard.press('Escape');
@@ -2055,7 +2880,7 @@ index 4332f9d..ead0d6c 100644
    app.send(peer,{type:'round_terminal_ready',sessionId,roundId:null,truncated:false});
    await until(() => tty.evaluate(element => !element.closest('[inert]') && document.activeElement === element));
    assert.deepEqual(inputs(),[]);
-@@ -122,6 +137,95 @@ test('terminal only takes focus and the first key after replay; early keys never
+@@ -122,6 +145,297 @@ test('terminal only takes focus and the first key after replay; early keys never
    assert.deepEqual(inputs(),['z']);
  });
  
@@ -2078,9 +2903,29 @@ index 4332f9d..ead0d6c 100644
 +  await until(()=>requests.some(({frame})=>frame.type==='round_terminal_ack'));
 +  await until(atBottom);
 +  await scrollBack();
++  await viewport.evaluate(async element => {
++    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
++    await frame();
++    await frame();
++    const scroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
++    Object.defineProperty(element, 'scrollTop', {
++      configurable: true,
++      get: scroll.get,
++      set(value) {
++        scroll.set.call(this, value);
++        if (value <= 0) return;
++        delete this.scrollTop;
++        queueMicrotask(() => {
++          const screen = element.closest('.xterm').querySelector('.xterm-screen');
++          element.dataset.followed = String(element.scrollTop === element.scrollHeight - element.clientHeight);
++          screen.dispatchEvent(new WheelEvent('wheel',{bubbles:true,cancelable:true,deltaY:-100000}));
++        });
++      },
++    });
++  });
 +  send(peer,ready);
-+  await until(atBottom);
-+  await scrollBack();
++  await until(()=>viewport.evaluate(element=>element.dataset.followed === 'true'));
++  await until(()=>viewport.evaluate(element=>element.scrollTop===0));
 +  await peer.ws.close({code:4001,reason:'test interruption'});
 +  const next = await until(()=>connections()[1]);
 +  assert.equal(next.frame.resume?.stream,'stable');
@@ -2123,6 +2968,188 @@ index 4332f9d..ead0d6c 100644
 +  await until(()=>requests.some(({frame,peer})=>peer===next.peer && frame.type==='input' && frame.data==='q'));
 +});
 +
++test('an unversioned response never unlocks a published turn; a successful retry does',async context=>{
++  const app=await openApp(context);
++  const {page,publish,body}=app;
++  const editor=page.locator('.chat-composer-shell textarea:visible');
++  await editor.waitFor();
++  await until(()=>editor.isEditable());
++  let count=0;
++  let release;
++  const gate=new Promise(resolve=>{release=resolve;});
++  await page.route('**/messages?**',async route=>{
++    if (++count===1) return route.fulfill({json:{data:{messages:[],total:0,hasMore:false}}});
++    await gate;
++    return route.fulfill({json:{data:{messages:[body('first published response')],revision:1,count:1,
++      total:1,generation:'fixture',hasMore:false}}});
++  });
++  publish({revision:1,committedSide:'shell',outcome:'completed'});
++  try {
++    await until(()=>count===2);
++    assert.equal(await editor.isEditable(),false);
++  } finally { release(); }
++  await page.getByText('first published response',{exact:true}).waitFor();
++  await until(()=>editor.isEditable());
++});
++
++test('failed load all leaves the current page and offers a retry instead of reporting success',async context=>{
++  const app=await openApp(context);
++  const {page,messages,body}=app;
++  for (let index=0;index<81;index++) messages.push(body('history-row-'+index));
++  await page.reload();
++  await page.getByText('history-row-80',{exact:true}).waitFor();
++  let attempts=0;
++  await page.route('**/messages',route=>++attempts===1 ? route.fulfill({status:503,body:''}) : route.fallback());
++  const pane=page.locator('.chat-messages-pane:visible');
++  await until(()=>pane.evaluate(node=>node.scrollTop>0));
++  await pane.evaluate(node=>{node.scrollTop=0;});
++  await page.getByRole('button',{name:/Load all messages/}).click();
++  const retry=page.getByRole('button',{name:/Retry/});
++  await retry.waitFor();
++  assert.equal(await page.getByText('All messages loaded').count(),0);
++  assert.equal(await page.getByText('history-row-80',{exact:true}).count(),1);
++  await retry.click();
++  await page.getByText('All messages loaded').waitFor();
++  await page.getByText('history-row-0',{exact:true}).waitFor();
++  assert.equal(attempts,2);
++});
++
++test('history times out on inactivity, not elapsed transfer time', async context=>{
++  const {page, messages, body} = await openApp(context);
++  for (let index=0;index<50;index++) messages.push(body('slow-row-'+index));
++  messages[0].content = 'slow start 测🌍';
++  await page.reload();
++  await page.getByText('slow-row-49',{exact:true}).waitFor();
++  await page.clock.install();
++  await page.evaluate(()=>{
++    const request = window.fetch.bind(window);
++    window.fetch = async (url, options) => {
++      const response = await request(url, options);
++      if (!String(url).endsWith('/messages')) return response;
++      const data = new Uint8Array(await response.arrayBuffer());
++      const split = data.indexOf(0xf0);
++      if (split < 0) throw Error('Missing multibyte character');
++      return new Response(new ReadableStream({start(controller) {
++        options.signal.addEventListener('abort',()=>controller.error(options.signal.reason),{once:true});
++        controller.enqueue(data.slice(0,split+1));
++        window.nextChunk = () => controller.enqueue(data.slice(split+1,split+2));
++        window.finishPage = () => {controller.enqueue(data.slice(split+2)); controller.close();};
++      }}));
++    };
++  });
++  const pane = page.locator('.chat-messages-pane:visible');
++  await until(()=>pane.evaluate(node=>node.scrollTop>0));
++  await pane.evaluate(node=>{node.scrollTop=0;});
++  await page.getByRole('button',{name:/Load all messages/}).click();
++  await until(()=>page.evaluate(()=>!!window.nextChunk));
++  await page.clock.fastForward(31000);
++  const retry = page.getByRole('button',{name:/Retry/});
++  await retry.waitFor();
++  await page.evaluate(()=>{ window.nextChunk = null; });
++  await retry.click();
++  await until(()=>page.evaluate(()=>!!window.nextChunk));
++  await page.clock.fastForward(20000);
++  await page.evaluate(()=>window.nextChunk());
++  await page.clock.fastForward(20000);
++  await page.evaluate(()=>window.finishPage());
++  await page.getByText('slow start 测🌍',{exact:true}).waitFor();
++  assert.equal(await retry.count(),0);
++});
++
++async function searchFixture({page, messages, body, sessionId}) {
++  for (let index=0;index<81;index++) messages.push(body('history-row-'+index));
++  await page.reload();
++  await page.getByText('history-row-80',{exact:true}).waitFor();
++  const projectResult = {projectId:'p1',projectName:'Fixture',projectDisplayName:'Fixture',sessions:[
++    {sessionId,sessionSummary:'Search destination',provider:'claude',
++      matches:[{snippet:'history-row-10',role:'assistant',timestamp:'2026-12-01T00:00:00Z',highlights:[]}]}
++  ]};
++  await page.route('**/api/providers/search/sessions?*', route => route.fulfill({
++    contentType:'text/event-stream',
++    body:'event: result\ndata: '+JSON.stringify({projectResult,totalMatches:1})+'\n\nevent: done\ndata: {}\n\n'
++  }));
++  await page.getByText('Conversations',{exact:true}).filter({visible:true}).first().click();
++  await page.getByPlaceholder('Search in conversations...').filter({visible:true}).fill('history-row-10');
++  await page.getByText('Search destination',{exact:true}).filter({visible:true}).first().click();
++}
++
++test('failed search preserves the last page and retries the original target without approximate highlighting',async context=>{
++  const app = await openApp(context);
++  const {page} = app;
++  let attempts = 0;
++  await page.route('**/messages', route => ++attempts === 1 ? route.fulfill({status:503,body:''}) : route.fallback());
++  await searchFixture(app);
++  const retry = page.getByRole('button',{name:/Retry/});
++  await retry.waitFor();
++  await delay(350);
++  assert.equal(await page.locator('.search-highlight-flash').count(),0);
++  assert.equal(await page.getByText('history-row-80',{exact:true}).count(),1);
++  await retry.click();
++  await page.locator('.search-highlight-flash').getByText('history-row-10',{exact:true}).waitFor();
++  assert.equal(attempts,2);
++});
++
++test('a delayed search callback cannot highlight the next conversation',async context=>{
++  const app = await openApp(context,{secondSession:true});
++  const {page} = app;
++  await page.addInitScript(()=>{
++    const schedule = window.setTimeout;
++    window.setTimeout = (fn,ms,...args) => {
++      if (ms === 150 && document.querySelector('.chat-messages-pane')) {
++        (window.deferredSearch ||= []).push(()=>fn(...args));
++        return 0;
++      }
++      return schedule(fn,ms,...args);
++    };
++  });
++  await searchFixture(app);
++  await page.locator('.chat-messages-pane').getByText('history-row-10',{exact:true}).waitFor();
++  await until(()=>page.evaluate(()=>window.deferredSearch?.length));
++  await page.getByPlaceholder('Search in conversations...').filter({visible:true}).fill('');
++  await page.getByText('Projects',{exact:true}).filter({visible:true}).first().click();
++  await page.getByTitle('Fixture',{exact:true}).filter({visible:true}).first().waitFor();
++  if (!await page.getByRole('link',{name:/Other conversation/}).count()) {
++    await page.getByTitle('Fixture',{exact:true}).filter({visible:true}).first().click();
++  }
++  await page.getByRole('link',{name:/Other conversation/}).first().click();
++  await page.getByText('other-row-19',{exact:true}).waitFor();
++  await page.evaluate(()=>window.deferredSearch.splice(0).forEach(run=>run()));
++  assert.equal(await page.locator('.search-highlight-flash').count(),0);
++});
++
++for (const back of [false,true]) test('late pagination cannot change the selected view after '+(back?'A-B-A':'A-B'), async context=>{
++  const {page,messages,body} = await openApp(context,{secondSession:true});
++  for (let index=0;index<40;index++) messages.push(body('history-row-'+index));
++  await page.reload();
++  await page.getByText('history-row-39',{exact:true}).waitFor();
++  let release;
++  const gate = new Promise(resolve => { release = resolve; });
++  let waiting = false;
++  await page.route('**/messages?limit=20&offset=20', async route => {
++    waiting = true;
++    await gate;
++    await route.fallback();
++  });
++  const pane = page.locator('.chat-messages-pane:visible');
++  await until(()=>pane.evaluate(node=>node.scrollTop>0));
++  await pane.evaluate(node=>{ node.scrollTop=0; });
++  await until(()=>waiting);
++  await page.getByRole('link',{name:/Other conversation/}).first().click();
++  await page.getByText('other-row-19',{exact:true}).waitFor();
++  if (back) {
++    await page.getByRole('link',{name:/Mock conversation/}).first().click();
++    await page.getByText('history-row-39',{exact:true}).waitFor();
++  }
++  await until(()=>pane.evaluate(node=>node.scrollTop>0));
++  const end = page.waitForResponse(response=>response.url().endsWith('offset=20'));
++  release();
++  await end;
++  await delay(300);
++  assert.equal(await page.getByText('history-row-0',{exact:true}).count(),0);
++  assert.equal(await page.locator('.chat-message').count(),20);
++  assert.ok(await pane.evaluate(node=>node.scrollTop>0));
++});
++
 +test('a long publication crosses page boundaries; a phone can view the terminal and stop while history stalls',async context=>{
 +  const app=await openApp(context);
 +  const {page,requests,messages,reads,publish,body}=app;
@@ -2151,6 +3178,23 @@ index 4332f9d..ead0d6c 100644
  test('queue: owner can enqueue, edit and cancel, never flushes drafts or a duplicate on idle', async testContext => {
    const {page, requests, publish, send, sessionId} = await openApp(testContext);
    const composer = page.locator('[data-round-chat] textarea:visible');
+@@ -645,6 +959,16 @@ test('Shell wheel leaves following on the first upward tick during output and re
+   await until(async () => (await metrics())[0] === 0);
+   await wheel(0.25, 256);
+   await until(async () => Math.abs((await metrics())[0] - 64) < 4);
++  await screen.evaluate(async node => {
++    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
++    await frame();
++    await frame();
++    for (const deltaY of [-100000, 128])
++      node.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY }));
++    await frame();
++    await frame();
++  });
++  await until(async () => Math.abs((await metrics())[0] - 128) < 4);
+   assert(!requests.some(item => item.frame.type === 'input'));
+   output('\x1b[?1049h\x1b[?1000h\x1b[?1006h');
+   await until(async () => (await metrics())[1] === 0);
 diff --git a/tests/session-round-ui/live.mjs b/tests/session-round-ui/live.mjs
 index 9abc7b5..c14519a 100644
 --- a/tests/session-round-ui/live.mjs
@@ -2407,3 +3451,119 @@ index 7278f86..3ad97f9 100644
      "node_modules/@xterm/xterm": {
        "version": "5.5.0",
        "resolved": "https://registry.npmjs.org/@xterm/xterm/-/xterm-5.5.0.tgz",
+diff --git a/server/shared/types.ts b/server/shared/types.ts
+index 639bf93..62677f1 100644
+--- a/server/shared/types.ts
++++ b/server/shared/types.ts
+@@ -296,6 +296,7 @@ export type FetchHistoryOptions = {
+  * Use this as the contract for APIs that return paginated conversation history.
+  */
+ export type FetchHistoryResult = {
++  revision?: number;
+   messages: NormalizedMessage[];
+   total: number;
+   hasMore: boolean;
+diff --git a/server/modules/providers/services/sessions.service.ts b/server/modules/providers/services/sessions.service.ts
+index 1eb412a..6a48eb3 100644
+--- a/server/modules/providers/services/sessions.service.ts
++++ b/server/modules/providers/services/sessions.service.ts
+@@ -5,6 +5,7 @@ import path from 'node:path';
+ 
+ import { projectsDb, sessionsDb } from '@/modules/database/index.js';
+ import { chatRunRegistry } from '@/modules/websocket/index.js';
++import { publishedRevision } from '@/modules/websocket/services/session-rounds.js';
+ import { providerRegistry } from '@/modules/providers/provider.registry.js';
+ import type {
+   FetchHistoryOptions,
+@@ -165,8 +166,9 @@ export const sessionsService = {
+ 
+     // App-created sessions that never produced a provider transcript yet
+     // (e.g. first message still streaming) simply have no history.
+-    if (!session.provider_session_id) {
++    if (!session.provider_session_id || (session.provider === 'claude' && !session.jsonl_path)) {
+       return {
++        revision: publishedRevision(sessionId),
+         messages: [],
+         total: 0,
+         hasMore: false,
+diff --git a/src/components/chat/view/subcomponents/ChatMessagesPane.tsx b/src/components/chat/view/subcomponents/ChatMessagesPane.tsx
+index 23ffaef..3049c8d 100644
+--- a/src/components/chat/view/subcomponents/ChatMessagesPane.tsx
++++ b/src/components/chat/view/subcomponents/ChatMessagesPane.tsx
+@@ -57,7 +57,7 @@ interface ChatMessagesPaneProps {
+   allMessagesLoaded: boolean;
+   isLoadingAllMessages: boolean;
+   loadAllJustFinished: boolean;
+-  showLoadAllOverlay: boolean;
++  showLoadAllOverlay: boolean | 'retry';
+   createDiff: any;
+   onFileOpen?: (filePath: string, diffInfo?: unknown) => void;
+   onShowSettings?: () => void;
+@@ -172,6 +172,14 @@ function ChatMessagesPane({
+             <p>{t('session.loading.sessionMessages')}</p>
+           </div>
+         </div>
++      ) : chatMessages.length === 0 && (showLoadAllOverlay === 'retry' || isLoadingAllMessages) ? (
++        <LoadAllMessagesOverlay
++          showLoadAllOverlay={showLoadAllOverlay}
++          isLoadingAllMessages={isLoadingAllMessages}
++          loadAllJustFinished={false}
++          totalMessages={totalMessages}
++          onLoadAllMessages={loadAllMessages}
++        />
+       ) : chatMessages.length === 0 ? (
+         <ProviderSelectionEmptyState
+           selectedSession={selectedSession}
+diff --git a/src/components/chat/view/subcomponents/LoadAllMessagesOverlay.tsx b/src/components/chat/view/subcomponents/LoadAllMessagesOverlay.tsx
+index ef24675..210991c 100644
+--- a/src/components/chat/view/subcomponents/LoadAllMessagesOverlay.tsx
++++ b/src/components/chat/view/subcomponents/LoadAllMessagesOverlay.tsx
+@@ -14,7 +14,7 @@ const loadAllOverlayAnimationStyle = `
+ `;
+ 
+ interface LoadAllMessagesOverlayProps {
+-  showLoadAllOverlay: boolean;
++  showLoadAllOverlay: boolean | 'retry';
+   isLoadingAllMessages: boolean;
+   loadAllJustFinished: boolean;
+   totalMessages: number;
+@@ -34,10 +34,11 @@ export default function LoadAllMessagesOverlay({
+     return null;
+   }
+ 
++  const fade = !isLoadingAllMessages && showLoadAllOverlay !== 'retry';
+   return (
+     <div
+-      className={`pointer-events-none sticky top-2 z-20 flex justify-center ${!isLoadingAllMessages ? 'load-all-overlay-auto-fade' : ''}`}
+-      style={!isLoadingAllMessages ? { animation: 'loadAllOverlayAutoFade 2500ms ease forwards' } : undefined}
++      className={`pointer-events-none sticky top-2 z-20 flex justify-center ${fade ? 'load-all-overlay-auto-fade' : ''}`}
++      style={fade ? { animation: 'loadAllOverlayAutoFade 2500ms ease forwards' } : undefined}
+     >
+       <style>{loadAllOverlayAnimationStyle}</style>
+       {loadAllJustFinished ? (
+@@ -59,6 +60,7 @@ export default function LoadAllMessagesOverlay({
+           <span>
+             {isLoadingAllMessages
+               ? t('session.messages.loadingAll')
++              : showLoadAllOverlay === 'retry' ? t('session.messages.retryAll')
+               : <>{t('session.messages.loadAll')} {totalMessages > 0 && `(${totalMessages})`}</>}
+           </span>
+         </button>
+diff --git a/src/components/shell/utils/historyWheel.ts b/src/components/shell/utils/historyWheel.ts
+index dbe9334..0e3ec46 100644
+--- a/src/components/shell/utils/historyWheel.ts
++++ b/src/components/shell/utils/historyWheel.ts
+@@ -21,6 +21,13 @@ export function installHistoryWheel(terminal: Terminal) {
+     let lines = direction * Math.max(0, Math.floor(direction * distance + 0.5));
+     if (!lines && event.deltaY < 0 && buffer.viewportY === buffer.baseY) lines = -1;
+     if (lines) terminal.scrollLines(lines);
++    if (lines < 0 && buffer.viewportY === 0) {
++      const viewport = terminal.element?.querySelector<HTMLElement>('.xterm-viewport');
++      if (viewport) requestAnimationFrame(() => {
++        if (viewport.isConnected && terminal.buffer.active === buffer && buffer.viewportY === 0 &&
++            terminal.modes.mouseTrackingMode === 'none' && viewport.scrollTop > 0) viewport.scrollTop = 0;
++      });
++    }
+     const reachedEdge = (lines < 0 && buffer.viewportY === 0) || (lines > 0 && buffer.viewportY === buffer.baseY);
+     remainder = reachedEdge ? 0 : distance - lines;
+     if (event.cancelable) event.preventDefault();
