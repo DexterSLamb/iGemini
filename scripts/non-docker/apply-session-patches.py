@@ -33,19 +33,45 @@ PATCHES = (
     "125-startup-recovery.patch",
     "130-brand-identity.patch",
     "135-stop-and-send.patch",
+    "140-shell-markdown.patch",
+    "145-shell-handoff.patch",
 )
+
+
+SHELL_PATCHES = (
+    "shell-reader.patch",
+    "shell-follow.patch",
+    "150-shared-shell.patch",
+    "155-shell-lifecycle.patch",
+)
+
+
+def apply_shell(tree, patch_dir, service):
+    command = ["git", "apply", "--binary", "--whitespace=nowarn"]
+    if not service:
+        command.append("--exclude=tests/session-round-ui/browser.test.mjs")
+    series = b"".join((patch_dir / name).read_bytes() for name in SHELL_PATCHES)
+    for options in (["--check"], []):
+        subprocess.run(command + options + ["-"], input=series, cwd=tree, check=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source_tree", type=pathlib.Path)
     parser.add_argument("--docker", type=pathlib.Path, metavar="NATIVE_PATCH")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--service", action="store_true")
+    mode.add_argument("--service-shell", action="store_true")
     args = parser.parse_args()
     patch_dir = pathlib.Path(__file__).resolve().parent / "session-patches"
-    files = [patch_dir / name for name in PATCHES]
-    for patch in files:
+    if args.service_shell and args.docker:
+        parser.error("The Docker variant is selected before the Shell layer")
+    files = [] if args.service_shell else [patch_dir / name for name in PATCHES]
+    for patch in files + [patch_dir / name for name in SHELL_PATCHES]:
         if not patch.is_file() or not patch.stat().st_size:
             parser.error(f"Missing session patch: {patch.name}")
+    if args.service_shell:
+        return apply_shell(args.source_tree, patch_dir, True)
     # Later layers can refine a file introduced or edited by an earlier one.
     # Feed Git one ordered stream so its dry run sees the same intermediate
     # file contents as the actual application. Neither pass changes the index.
@@ -68,6 +94,8 @@ def main():
             parser.error("Unexpected Docker session library contents")
         if "CopyStore" in (library / "index.js").read_text(encoding="utf-8"):
             parser.error("Docker must not initialize personal session storage")
+    elif not args.service:
+        apply_shell(args.source_tree, patch_dir, False)
 
 
 if __name__ == "__main__":

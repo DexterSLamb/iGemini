@@ -1,0 +1,1482 @@
+diff --git a/server/modules/websocket/services/round-protocol.js b/server/modules/websocket/services/round-protocol.js
+index 129e5d3..9d57308 100644
+--- a/server/modules/websocket/services/round-protocol.js
++++ b/server/modules/websocket/services/round-protocol.js
+@@ -12,11 +12,27 @@ export function newChannel(ws, principal) {
+   });
+ }
+ function key(id,client) { return JSON.stringify([id,client]); }
+-export function bind(ws,id,client) {
++export function bind(ws,id,client,shell) {
+   const ctx = channels.get(ws);
+   if (!sessionsDb.getSessionById(id)) throw Error('Unknown app session');
+   const k = key(id,validateClient(client));
+-  if (!ctx.bindings.has(k)) ctx.bindings.set(k,observe(id,ctx.principal,client,msg => send(ws,msg)));
++  const existing = ctx.bindings.get(k);
++  if (existing) { existing.refresh(shell); return; }
++  let pending;
++  const deliver = (message,previewOnly) => {
++    clearTimeout(pending);
++    if (message.shellFeed?.length && ws.bufferedAmount > 512*1024) {
++      if (!previewOnly) send(ws,{...message,shellFeed:[]});
++      pending = setTimeout(() => {
++        if (ws.readyState === 1) ctx.bindings.get(k)?.refresh(undefined,true);
++      },300);
++      pending.unref();
++    } else send(ws,message);
++  };
++  const detach = observe(id,ctx.principal,client,deliver,shell);
++  const close = () => { clearTimeout(pending); detach(); };
++  close.refresh = detach.refresh;
++  ctx.bindings.set(k,close);
+ }
+ export function clientFor(ws,id,client) {
+   const ctx = channels.get(ws);
+@@ -33,12 +49,17 @@ export function ack(ws,data,token,error = undefined) {
+ export function roundMessage(ws,data,answer) {
+   const ctx = channels.get(ws);
+   try {
+-    if (data.type === 'round.observe') { bind(ws,data.sessionId,data.clientId); return; }
++    if (data.type === 'round.observe') { bind(ws,data.sessionId,data.clientId,data.side==='shell' && data.follow !== false); return; }
+     if (data.type === 'round.unobserve') {
+       const k = key(data.sessionId,data.clientId);
+       ctx.bindings.get(k)?.(); ctx.bindings.delete(k); return;
+     }
+     clientFor(ws,data.sessionId,validateClient(data.clientId));
++    if (data.type === 'round.refreshShell') {
++      ctx.bindings.get(key(data.sessionId,data.clientId)).refresh();
++      ack(ws,data,null);
++      return;
++    }
+     ack(ws,data,control(data,ctx.principal,answer));
+   } catch (e) { ack(ws,data,data.roundId,e.message); }
+ }
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+index 7e87b25..60c3634 100644
+--- a/server/modules/websocket/services/round-shell.js
++++ b/server/modules/websocket/services/round-shell.js
+@@ -18,6 +18,7 @@ import { ManualTerminalReplay, TurnTerminalReplay } from './round-terminal-repla
+ import { claudeArgs, mainSessionEvent, shellToolHook } from './round-shell-hooks.js';
+ import { privateConfigRoot } from '../../session-copies/ownership.js';
+ import { consumeBackgroundWake } from './round-shell-input.js';
++import { followShell } from './shell-follow.js';
+ 
+ const consoles = new Map();
+ const attachments = new Map();
+@@ -159,6 +160,7 @@ function beginJob(term,scope) {
+   try {
+     workerStarted(run,term.proc.pty.pid);
+     bindNative(scope);
++    job.stopFollowing = followShell(job);
+   } catch (e) {
+     stopProcess(term.proc);
+     throw e;
+@@ -182,7 +184,7 @@ async function finish(job) {
+   clearInterrupt(job);
+   if (job.finishing) return job.finishing;
+   const {term,run} = job;
+-  for (const [socket,viewer] of term.peers) if (viewer.mirror) socket.close(1000,'Turn ended');
++  job.stopFollowing?.();
+   detachGuests(term,run.token);
+   run.controller.signal.removeEventListener('abort',job.abort);
+   for (const reply of job.answers.values()) reply({allow:false,message:'Turn ended'});
+@@ -575,7 +577,6 @@ export async function attachConsole(ws,principal,data) {
+   const id = data.sessionId;
+   const client = validateClient(data.clientId);
+   let term;
+-  let mirror = false;
+   const cols = size(data.cols,80), rows = size(data.rows,24);
+   if (data.attach) {
+     term = attachments.get(data.roundId);
+@@ -587,30 +588,21 @@ export async function attachConsole(ws,principal,data) {
+   } else {
+     if (!currentRound(id)?.scope) runnable(id);
+     const key = JSON.stringify([principal,id,client]);
+-    const local = consoles.get(key);
+-    const manual = local && (await local.catch(() => null))?.manual;
+-    const active = currentRound(id);
+-    const original = active && attachments.get(active.token);
+-    if (data.delivery === 1 && !manual && active?.side === 'shell' && active.principal === principal &&
+-        active.owner !== client && original?.client !== client && original?.job?.run === active &&
+-        !original.job.finishing && !original.manual) {
+-      term = original;
+-      mirror = true;
+-    } else {
+-      let pending = consoles.get(key);
+-      if (!pending) { pending = createConsole(key,id,principal,client,cols,rows); consoles.set(key,pending); }
+-      try { term = await pending; } catch (e) { consoles.delete(key); throw e; }
+-    }
++    let pending = consoles.get(key);
++    if (!pending) { pending = createConsole(key,id,principal,client,cols,rows); consoles.set(key,pending); }
++    try { term = await pending; } catch (e) { consoles.delete(key); throw e; }
+   }
+   if (ws.readyState !== 1) { evictWhenUnused(term); return; }
+   if (term.replayFailed || term.replay?.error) throw Error('Original terminal replay unavailable');
+-  const peer = {client,mirror,delivery:data.delivery === 1,token:data.attach ? data.roundId : null,pending:[],bytes:0};
++  const peer = {client,mirror:false,delivery:data.delivery === 1,token:data.attach ? data.roundId : null,pending:[],bytes:0};
+   const detach = observe(id,principal,client,() => {});
+   clearTimeout(term.timer);
+   term.peers.set(ws,peer);
+   const release = () => { peer.release?.(); term.peers.delete(ws); detach(); evictWhenUnused(term); };
+   ws.once('close',release);
+-  if (peer.delivery && term.replay instanceof TurnTerminalReplay) {
++  if (peer.delivery && !term.proc && !term.replay) {
++    send(ws,{type:'round_terminal_wait',sessionId:id});
++  } else if (peer.delivery && term.replay instanceof TurnTerminalReplay) {
+     peer.writable = terminalDelivery(term,peer,ws,data);
+   } else {
+     send(ws,{type:'round_terminal_mode',sessionId:id,mode:term.manual ? 'manual' : 'claude'});
+@@ -629,8 +621,7 @@ export async function attachConsole(ws,principal,data) {
+     send(ws,{type:'round_terminal_ready',sessionId:id,roundId:peer.token,truncated:Boolean(term.replay?.truncated)});
+   }
+   return msg => {
+-    if (mirror && msg.type === 'round_terminal_history' && msg.sessionId === id) peer.history?.();
+-    if (mirror || (peer.writable && !peer.writable())) return;
++    if (peer.writable && !peer.writable()) return;
+     if (msg.type !== 'resize' && msg.type !== 'input') return;
+     const proc = term.proc;
+     if (!proc || proc.killing || proc.exited) return;
+diff --git a/server/modules/websocket/services/round-transcript.js b/server/modules/websocket/services/round-transcript.js
+index 284dbab..1c30d8d 100644
+--- a/server/modules/websocket/services/round-transcript.js
++++ b/server/modules/websocket/services/round-transcript.js
+@@ -157,12 +157,30 @@ function startsPrompt(record) {
+ 
+ function scanPrompt(file,scope,promptId,early,visit) {
+   if (!promptId) return scanTranscript(file,scope,visit);
++  return scanTranscript(file,scope,promptVisitor(value => value === promptId,early,visit));
++}
++
++export function followTranscript(scope,promptIds,visit) {
++  const cursor = {...scope};
++  const receive = promptVisitor(value => promptIds.has(value),null,(record,leg) => {
++    if (leg.linked && !record.isMeta && !record.interruptedMessageId && record.uuid &&
++        (startsPrompt(record) || record.type === 'assistant')) visit(record);
++  },true);
++  return async () => {
++    const file = transcriptFile(cursor);
++    if (!file) return;
++    cursor.file = file;
++    cursor.offset = await scanTranscript(file,cursor,receive);
++  };
++}
++
++function promptVisitor(matches,early,visit,requireParent = false) {
+   const branches = new Map();
+   const waiting = new Map();
+   const pendingInterruptions = new Set();
+   let active = false;
+   let seen = false;
+-  return scanTranscript(file,scope,record => {
++  return record => {
+     const receipt = early?.(record);
+     const parentId = record.parentUuid ?? record.logicalParentUuid;
+     if (startsPrompt(record)) {
+@@ -180,11 +198,11 @@ function scanPrompt(file,scope,promptId,early,visit) {
+       const parent = item.parentUuid ?? item.logicalParentUuid;
+       let linked = branches.get(parent);
+       if (startsPrompt(item)) {
+-        active = linked = item.promptId === promptId;
++        active = linked = matches(item.promptId);
+         if (active) seen = true;
+         if (active && parent && !branches.has(parent)) branches.set(parent,false);
+       } else if (item.promptId) {
+-        linked = item.promptId === promptId && linked !== false;
++        linked = matches(item.promptId) && (requireParent ? linked === true : linked !== false);
+       }
+       if (!seen && linked === undefined) linked = false;
+       if (item.uuid) branches.set(item.uuid,linked);
+@@ -197,7 +215,7 @@ function scanPrompt(file,scope,promptId,early,visit) {
+         if (!child.interruptedMessageId || pendingInterruptions.delete(child)) ready.push(child);
+       }
+     }
+-  });
++  };
+ }
+ 
+ function isNativeInterruption(record,linked,messages) {
+diff --git a/server/modules/websocket/services/session-rounds.js b/server/modules/websocket/services/session-rounds.js
+index d97f90b..4078deb 100644
+--- a/server/modules/websocket/services/session-rounds.js
++++ b/server/modules/websocket/services/session-rounds.js
+@@ -121,25 +121,40 @@ export function currentRound(id) { return live.get(id); }
+ function publish(id) {
+   for (const target of observers.get(id) ?? []) sendState(target);
+ }
+-function sendState(target) {
++function follows(target,run) {
++  return target.shell && run?.side === 'shell' && target.principal === run.principal && target.client !== run.editor;
++}
++export function hasShellViewers(run) {
++  return live.get(run.id) === run && [...(observers.get(run.id) ?? [])].some(target => follows(target,run));
++}
++export function updateShellFeed(run,rows) {
++  if (live.get(run.id) !== run || run.phase === 'syncing') return;
++  run.shellFeed = rows;
++  for (const target of observers.get(run.id) ?? []) if (follows(target,run)) sendState(target,true);
++}
++function sendState(target,previewOnly = false) {
+   const { id, principal, client, send } = target;
+   const run = live.get(id);
+   const lost = !run && orphan(id);
+-  const prior = journal().prepare('SELECT revision,outcome,side,actor,request FROM ig_session_rounds WHERE session=? AND outcome IS NOT NULL ORDER BY revision DESC LIMIT 1').get(id);
++  const [prior,previous] = journal().prepare('SELECT revision,outcome,side,actor,request FROM ig_session_rounds WHERE session=? AND outcome IS NOT NULL ORDER BY revision DESC LIMIT 2').all(id);
+   const visible = run && run.principal === principal;
+   const owner = visible && run.owner === client;
++  const question = visible ? run.questions[0] : null;
+   const queued = (!run || (owner && run.side === 'chat')) && queuedMessage(id, principal);
+   const offer = !run && !lost && availableOffer(id,principal,client);
+   send({ ...(offer ? {terminalOffer:{id:offer.token,isOwner:offer.claimed && offer.owner === client}} : {}), kind: 'round_state', clientId: client, sessionId: id,
+     roundId: run?.token ?? lost?.token ?? null, phase: run?.phase ?? (recovering.has(id) ? 'syncing' : lost ? 'stopping' : 'idle'),
+     side: run?.side ?? null, isOwner: Boolean(owner),
++    previousRevision: previous?.revision ?? 0,
++    ...(follows(target,run) ? {shellFeed:run.shellFeed ?? []} : {}),
+     ...(owner && run.side === 'chat' ? { activeRequest: run.request } : {}),
+     ...(prior?.actor === hash(JSON.stringify([principal,client])) ? { committedRequest: prior.request } : {}),
+     ...(queued ? { queued: { requestId:queued.request, content:queued.content, images:JSON.parse(queued.images),
+       automatic: Boolean(owner && run.next && (!run.stopped || run.next.sendOnStop)) } } : {}),
+     nativeEditor: Boolean(visible && !run.stopped && run.owner === client && run.hasNativeEditor?.(client)),
+     ownerConnected: Boolean(run && connected(run)), revision: prior?.revision ?? 0, committedSide:prior?.side ?? null,
+-    outcome: prior?.outcome ?? null, question: visible ? (run.questions[0] ?? null) : null });
++    outcome: prior?.outcome ?? null, question: question && !owner && run.side === 'shell'
++      ? {id:question.id,mode:question.mode,toolName:question.toolName} : question ?? null },previewOnly);
+ }
+ function connected(run) {
+   return [...(observers.get(run.id) ?? [])].some(x => x.principal === run.principal && x.client === run.owner);
+@@ -148,10 +163,10 @@ export function validateClient(value) {
+   if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{16,150}$/.test(value)) throw Error('Invalid round client identity');
+   return value;
+ }
+-export function observe(id, principal, client, send) {
++export function observe(id, principal, client, send, shell = false) {
+   validateClient(client);
+   if (principal == null) throw Error('Authentication required');
+-  const entry = { id, principal, client, send };
++  const entry = { id, principal, client, send, shell };
+   let group = observers.get(id);
+   if (!group) observers.set(id, group = new Set());
+   group.add(entry);
+@@ -164,12 +179,17 @@ export function observe(id, principal, client, send) {
+     if (!orphan(id)) { clearInterval(timer); publish(id); }
+   }, 1000) : null;
+   timer?.unref();
+-  return () => {
++  const detach = () => {
+     if (timer) clearInterval(timer);
+     group.delete(entry);
+     if (!group.size) observers.delete(id);
+     publish(id);
+   };
++  detach.refresh = (next = entry.shell,previewOnly = false) => {
++    entry.shell = next;
++    sendState(entry,previewOnly);
++  };
++  return detach;
+ }
+ 
+ export function receipt(id, principal, client, request, queuedFrom) {
+@@ -266,7 +286,7 @@ export function startRound(id, principal, client, side, request, scope, hasNativ
+     db.prepare('INSERT INTO ig_round_boundaries(revision,native,offset,resume) VALUES (?,?,?,?)')
+       .run(row.lastInsertRowid,scope.nativeId,scope.offset,Number(scope.resume));
+   })();
+-  const run = { id, token, request, scope, offset:scope.offset, principal, owner: client, side, hasNativeEditor, phase: 'running', questions: [],
++  const run = { id, token, request, scope, offset:scope.offset, principal, owner: client, editor: client, side, hasNativeEditor, phase: 'running', questions: [],
+     controller: new AbortController(), stopped: false };
+   live.set(id, run);
+   publish(id);
+diff --git a/server/modules/websocket/services/shell-follow.js b/server/modules/websocket/services/shell-follow.js
+new file mode 100644
+index 0000000..ff7969e
+--- /dev/null
++++ b/server/modules/websocket/services/shell-follow.js
+@@ -0,0 +1,66 @@
++import { followTranscript } from './round-transcript.js';
++import { currentRound, hasShellViewers, updateShellFeed } from './session-rounds.js';
++
++export function followShell(job) {
++  const {run,scope,promptIds} = job;
++  const rows = [];
++  const ids = new Set();
++  let length = 0;
++  let dirty = false;
++  let warned = false;
++  let stopped = false;
++  let timer;
++  function append(id,kind,text) {
++    if (ids.has(id) || typeof text !== 'string' || !text.trim()) return;
++    const visible = text.length > 32768 ? text.slice(0,32768)+'…' : text;
++    ids.add(id);
++    rows.push({id,kind,text:visible});
++    length += visible.length;
++    while (rows.length > 128 || length > 65536) {
++      const first = rows.shift();
++      ids.delete(first.id);
++      length -= first.text.length;
++    }
++    dirty = true;
++  }
++  const recordRow = record => {
++    const content = record.message?.content;
++    if (typeof content === 'string') append(record.uuid,record.type,content);
++    else if (Array.isArray(content)) content.forEach((block,index) => {
++      if (block?.type === 'text') append(record.uuid+':'+index,record.type,block.text);
++      else if (record.type === 'assistant' && block?.type === 'tool_use') append(record.uuid+':'+index,'tool',block.name);
++    });
++  };
++  let knownPrompts = 0;
++  let read;
++  async function tick() {
++    if (stopped || currentRound(run.id) !== run) return;
++    const watching = hasShellViewers(run);
++    if (watching && promptIds.size) {
++      try {
++        if (knownPrompts !== promptIds.size) {
++          knownPrompts = promptIds.size;
++          read = followTranscript(scope,new Set(promptIds),recordRow);
++          rows.length = 0;
++          ids.clear();
++          length = 0;
++        }
++        await read();
++        warned = false;
++        if (!stopped && dirty) {
++          updateShellFeed(run,rows.slice());
++          dirty = false;
++        }
++      } catch {
++        if (!stopped && !warned) console.warn('[Rounds] Shell preview unavailable; waiting for committed history');
++        warned = true;
++      }
++    }
++    if (!stopped) {
++      timer = setTimeout(tick,watching ? 300 : 800);
++      timer.unref();
++    }
++  }
++  timer = setTimeout(tick,0);
++  return () => { stopped = true; clearTimeout(timer); };
++}
+diff --git a/server/modules/websocket/tests/round-transcript-boundary.test.js b/server/modules/websocket/tests/round-transcript-boundary.test.js
+index 4a5d882..ca04c37 100644
+--- a/server/modules/websocket/tests/round-transcript-boundary.test.js
++++ b/server/modules/websocket/tests/round-transcript-boundary.test.js
+@@ -23,8 +23,8 @@ const deps = new Set(['../../database/index.js','../../database/connection.js',
+ const hooks = registerHooks({resolve(name,context,next) {
+   return context.parentURL === subject.href && deps.has(name) ? {url:stub,shortCircuit:true} : next(name,context);
+ }});
+-let syncTranscript, hasNativeInterruption, verifyResume;
+-try { ({syncTranscript,hasNativeInterruption,verifyResume} = await import(subject.href)); }
++let syncTranscript, hasNativeInterruption, verifyResume, followTranscript;
++try { ({syncTranscript,hasNativeInterruption,verifyResume,followTranscript} = await import(subject.href)); }
+ finally { hooks.deregister(); }
+ const persistence = await import(stub);
+ 
+@@ -166,6 +166,13 @@ test('a prompt id on an orphan tool result cannot stand in for the question',asy
+   const {scope,append} = fixture();
+   append(user('tool','B',null,[{type:'tool_result',content:'choice'}]),answer('done','tool','final'));
+   await assert.rejects(syncTranscript(scope,completed),/final native message/);
++  const visible = [];
++  const refresh = followTranscript(scope,new Set(['B']),record=>visible.push(record.uuid));
++  await refresh();
++  assert.deepEqual(visible,[]);
++  append(...menuTurn());
++  await refresh();
++  assert.deepEqual(visible,['question','ask','answer']);
+ });
+ 
+ function earlyFixture() {
+diff --git a/server/modules/websocket/tests/session-rounds.test.js b/server/modules/websocket/tests/session-rounds.test.js
+index 34a2b9d..7b0ce78 100644
+--- a/server/modules/websocket/tests/session-rounds.test.js
++++ b/server/modules/websocket/tests/session-rounds.test.js
+@@ -357,6 +357,29 @@ test('two-way continuation in the same terminal, committed tool records, atomic
+   tty.sendFrame({type:'input',data:'exit\r'});
+ });
+ 
++test('slow observers keep the lease state and only stop the current turn, never the next one',async () => {
++  const id=makeSession(), origin=chat(id,'shell'), peer=chat(id,'shell');
++  const first=shell(id,origin.client);
++  await until(()=>first.output().includes('fixture TUI ready'),'fixture ready');
++  peer.ws.bufferedAmount=600*1024;
++  first.sendFrame({type:'input',data:'hold\r'});
++  await until(()=>origin.state().phase==='running','owner running');
++  assert.equal(peer.state().roundId,origin.state().roundId);
++  assert.deepEqual(peer.state().shellFeed,[]);
++  const previous=peer.state().roundId;
++  peer.frame('round.stop',{roundId:previous});
++  await until(()=>peer.state().outcome==='stopped' && !isSessionRunning(id),'peer stopped');
++  const second=shell(id,peer.client);
++  await until(()=>second.output().includes('fixture TUI ready'),'peer input ready');
++  second.sendFrame({type:'input',data:'hold\r'});
++  await until(()=>peer.state().isOwner && peer.state().phase==='running','peer owns next');
++  origin.frame('round.stop',{roundId:previous});
++  assert.equal(origin.ws.frames.at(-1).error,'STALE_ROUND');
++  assert.equal(peer.state().phase,'running');
++  origin.frame('round.stop',{roundId:peer.state().roundId});
++  await until(()=>!isSessionRunning(id),'original owner can stop new turn');
++});
++
+ test('disconnect preserves original menu, explicit takeover reattaches to the same process', async () => {
+   const id=makeSession(), origin=chat(id,'shell'), peer=chat(id,'chat');
+   const prior=shell(id,peer.client);
+@@ -368,9 +391,16 @@ test('disconnect preserves original menu, explicit takeover reattaches to the sa
+   await until(()=>peer.state().phase==='waiting' && first.output().match(/menu-worker-\d+/),'native question');
+   const marker=first.output().match(/menu-worker-\d+/)[0], roundId=peer.state().roundId;
+   const viewer=shell(id,peer.client,{delivery:1,cols:43,rows:10});
+-  await until(()=>viewer.frames.some(frame=>frame.type==='round_terminal_ready'),'read-only mobile mirror');
+-  assert.ok(viewer.frames.find(frame=>frame.type==='round_terminal_mode').mirror);
+-  assert.ok(viewer.output().includes(marker));
++  await until(()=>viewer.frames.some(frame=>frame.type==='round_terminal_ready'),'separate mobile console');
++  assert.equal(viewer.frames.find(frame=>frame.type==='round_terminal_mode').mirror,false);
++  assert(!viewer.output().includes(marker));
++  peer.frame('round.observe',{side:'shell'});
++  assert(Array.isArray(peer.state().shellFeed));
++  assert.equal(peer.state().question.input,undefined);
++  peer.frame('round.observe',{side:'shell',follow:false});
++  assert.equal(peer.state().shellFeed,undefined);
++  peer.frame('round.observe',{side:'shell',follow:true});
++  assert(Array.isArray(peer.state().shellFeed));
+   viewer.sendFrame({type:'input',data:'y'});
+   viewer.sendFrame({type:'resize',cols:23,rows:13});
+   await delay(60);
+@@ -397,12 +427,14 @@ test('disconnect preserves original menu, explicit takeover reattaches to the sa
+   assert.equal(isSessionRunning(id),false);
+   assert.equal(old.frames.find(frame=>frame.type==='round_terminal_mode').mirror,false);
+   assert.equal(old.readyState,1);
+-  assert.equal(viewer.readyState,3);
++  assert.equal(viewer.readyState,1);
++  assert(!viewer.output().includes(marker));
+   assert.equal(attached.readyState,3);
+   const oldLength=attached.frames.length;
+   old.sendFrame({type:'input',data:'my later private draft'});
+   await delay(50);
+   assert.equal(attached.frames.length,oldLength);
++  assert(!viewer.output().includes('my later private draft'));
+   const stale=shell(id,peer.client,{roundId,attach:true});
+   await until(()=>stale.frames.find(f=>f.type==='error'),'stale terminal rejected');
+ });
+diff --git a/src/components/session-rounds/RoundControls.tsx b/src/components/session-rounds/RoundControls.tsx
+index 0a39eed..137d006 100644
+--- a/src/components/session-rounds/RoundControls.tsx
++++ b/src/components/session-rounds/RoundControls.tsx
+@@ -60,6 +60,10 @@ export default function RoundControls({ round, project, session, showStop = true
+   const queuedId = question && round.side === 'chat' && state?.queued?.automatic ? state.queued.requestId : null;
+   const offer = state?.phase === 'idle' && synced ? state.terminalOffer : null;
+   const terminalId = question?.mode === 'terminal' ? state?.roundId : offer?.isOwner ? offer.id : null;
+-  const showingTerminal = Boolean(opened && opened === terminalId);
++  const terminalKey = terminalId ? JSON.stringify([terminalId,question?.id]) : null;
++  const showingTerminal = Boolean(opened && opened === terminalKey);
++  useEffect(() => {
++    if (opened && (terminalKey ? opened !== terminalKey : state?.phase === 'idle' && !offer)) open(null);
++  }, [opened,terminalKey,state?.phase,offer]);
+   useEffect(() => {
+     if (!focusScope.current || document.activeElement !== document.body) return;
+@@ -102,15 +106,15 @@ export default function RoundControls({ round, project, session, showStop = true
+           onClick={() => void round.control('round.takeover', { roundId: offer.id })}>{t('takeoverTerminal')}</Button>}
+       {terminalId &&
+         <Button ref={opener} type="button" size="sm" variant="outline" className="h-6 px-2" aria-expanded={showingTerminal}
+-          onClick={() => open(showingTerminal ? null : terminalId)}>{t(showingTerminal ? 'closeTerminal' : 'openTerminal')}</Button>}
++          onClick={() => open(showingTerminal ? null : terminalKey)}>{t(showingTerminal ? 'closeTerminal' : 'openTerminal')}</Button>}
+     </div>
+     {error && <p role="alert">{t(error, { defaultValue: error })}</p>}
+     {question?.mode === 'form' && <fieldset disabled={pending} className="pb-2 text-sm text-foreground">
+       <FormQuestion key={question.id} question={question} round={round} />
+     </fieldset>}
+-    {showingTerminal && opened && project && session &&
++    {showingTerminal && terminalId && project && session &&
+       <Suspense fallback={<p role="status">{t('terminalConnecting')}</p>}>
+-        <OriginalTerminal key={opened} round={round} id={opened} project={project} session={session} opener={opener} />
++        <OriginalTerminal key={terminalKey} round={round} id={terminalId} project={project} session={session} opener={opener} />
+       </Suspense>}
+   </section>;
+ }
+diff --git a/src/components/session-rounds/ShellHistory.tsx b/src/components/session-rounds/ShellHistory.tsx
+index 63611cc..be163bd 100644
+--- a/src/components/session-rounds/ShellHistory.tsx
++++ b/src/components/session-rounds/ShellHistory.tsx
+@@ -1,8 +1,8 @@
+-import { useEffect, useId, useRef, useState } from 'react';
+-import { ChevronDown, History, X } from 'lucide-react';
++import { Component, type HTMLAttributes, type MutableRefObject, type RefObject, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
++import { ArrowDown, ChevronDown, History, X } from 'lucide-react';
+ import { useTranslation } from 'react-i18next';
+ import type { TFunction } from 'i18next';
+-import type { NormalizedMessage } from '../../stores/useSessionStore';
++import type { NormalizedMessage, SessionStore } from '../../stores/useSessionStore';
+ import type { RoundObserver, RoundState } from './roundObserver';
+ import { Button } from '../../shared/view/ui/Button';
+ import { Dialog, DialogContent, DialogTrigger } from '../../shared/view/ui/Dialog';
+@@ -22,7 +22,9 @@ function row(message: NormalizedMessage, t: TFunction) {
+   return null;
+ }
+ 
+-export function ShellTranscript({ messages, compact = false }: { messages: NormalizedMessage[]; compact?: boolean }) {
++export function ShellTranscript({ messages, compact = false, label }: {
++  messages: NormalizedMessage[]; compact?: boolean; label?: string;
++}) {
+   const { t } = useTranslation('chat');
+   const scroller = useRef<HTMLDivElement>(null);
+   const atEnd = useRef(true);
+@@ -35,7 +37,7 @@ export function ShellTranscript({ messages, compact = false }: { messages: Norma
+     if (prepended) scroller.current.scrollTop = 0;
+     else if (atEnd.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+   }, [compact, messages]);
+-  return <div ref={scroller} role="region" tabIndex={0} aria-label={t(compact ? 'round.peerTurn' : 'round.history')}
++  return <div ref={scroller} role="region" tabIndex={0} aria-label={label ?? t(compact ? 'round.peerTurn' : 'round.history')}
+     className={compact ? "min-h-0 select-text space-y-1 overflow-auto overscroll-contain text-xs" : "min-h-0 select-text space-y-2 overflow-y-auto text-sm"} onScroll={event => {
+       const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+       atEnd.current = scrollHeight - scrollTop - clientHeight < 16;
+@@ -43,8 +45,8 @@ export function ShellTranscript({ messages, compact = false }: { messages: Norma
+     {messages.map(message => {
+       const entry = row(message, t);
+       return entry && <div key={message.id} data-message-kind={message.kind}
+-        className={compact ? "grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-2" : undefined}>
+-        <strong>{entry[0]}</strong>
++        className={compact ? "grid grid-cols-[fit-content(30%)_minmax(0,1fr)] items-baseline gap-x-2" : undefined}>
++        <strong className={compact ? "min-w-0 [overflow-wrap:anywhere]" : undefined}>{entry[0]}</strong>
+         {isAnswer(message) ? <ShellAnswer text={entry[1]} />
+           : <pre className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{entry[1]}</pre>}
+       </div>;
+@@ -52,6 +54,155 @@ export function ShellTranscript({ messages, compact = false }: { messages: Norma
+   </div>;
+ }
+ 
++type ReaderAnchor = { element: HTMLElement; offset: number };
++
++function readingPosition(reader: HTMLDivElement): ReaderAnchor | null {
++  if (reader.scrollHeight - reader.clientHeight - reader.scrollTop <= 4) return null;
++  const middle = reader.scrollTop + reader.clientHeight / 2;
++  let first = 0;
++  let last = reader.children.length - 1;
++  while (first < last) {
++    const index = Math.floor((first + last + 1) / 2);
++    if ((reader.children[index] as HTMLElement).offsetTop <= middle) first = index;
++    else last = index - 1;
++  }
++  const element = reader.children[first] as HTMLElement;
++  return { element, offset: element.offsetTop - reader.scrollTop };
++}
++
++type ViewportProps = HTMLAttributes<HTMLDivElement> & {
++  scroller: RefObject<HTMLDivElement>;
++  anchor: MutableRefObject<ReaderAnchor | null>;
++};
++
++class FeedViewport extends Component<ViewportProps> {
++  getSnapshotBeforeUpdate() {
++    const reader = this.props.scroller.current;
++    return reader?.clientHeight ? readingPosition(reader) : this.props.anchor.current;
++  }
++
++  componentDidUpdate(_previous: ViewportProps, _state: unknown, position?: ReaderAnchor | null) {
++    if (position !== undefined) this.props.anchor.current = position;
++  }
++
++  render() {
++    const { scroller, anchor, ...props } = this.props;
++    return <div ref={scroller} {...props} />;
++  }
++}
++
++export function ShellFeedReader({ sessionId, store, feed }: {
++  sessionId: string; store: SessionStore; feed: NonNullable<RoundState['shellFeed']>;
++}) {
++  const { t: translate } = useTranslation('chat');
++  const scroller = useRef<HTMLDivElement>(null);
++  const anchor = useRef<ReaderAnchor | null>(null);
++  const request = useRef<AbortController | null>(null);
++  const revealOlder = useRef(false);
++  const touchStart = useRef<number>();
++  const [away, setAway] = useState(false);
++  const [paging, setPaging] = useState<'idle' | 'loading' | 'failed'>('idle');
++  const slot = store.getSessionSlot(sessionId);
++  const history = slot?.serverMessages;
++  const hasMore = slot?.hasMore;
++  const historyRows = useMemo(() => history?.map(message => {
++    const entry = row(message, translate);
++    return entry && <div key={message.id} data-message-kind={message.kind} className="text-gray-300">
++      <strong className="text-xs text-gray-400">{entry[0]}</strong>
++      {isAnswer(message) ? <ShellAnswer text={entry[1]} /> : <div className="whitespace-pre-wrap">{entry[1]}</div>}
++    </div>;
++  }), [history, translate]);
++
++  const loadOlder = useCallback(async () => {
++    if (!hasMore || request.current) return;
++    const reader = scroller.current;
++    const short = reader && reader.scrollHeight <= reader.clientHeight + 4;
++    const controller = new AbortController();
++    request.current = controller;
++    try {
++      setPaging('loading');
++      const result = await store.fetchMore(sessionId, { view: controller.signal });
++      if (controller.signal.aborted) return;
++      const stalled = !result || (result.hasMore && result.serverMessages[0]?.id === history?.[0]?.id);
++      revealOlder.current = Boolean(short && !stalled);
++      setPaging(stalled ? 'failed' : 'idle');
++    } finally {
++      request.current = null;
++    }
++  }, [hasMore, history, sessionId, store]);
++
++  useLayoutEffect(() => () => request.current?.abort(), []);
++
++  const restore = useCallback(() => {
++    const reader = scroller.current;
++    if (!reader || !reader.clientHeight) return;
++    const saved = anchor.current;
++    if (!saved) reader.scrollTop = reader.scrollHeight - (revealOlder.current ? reader.clientHeight * 1.5 : 0);
++    else if (saved.element.parentElement === reader) reader.scrollTop = saved.element.offsetTop - saved.offset;
++    revealOlder.current = false;
++    anchor.current = readingPosition(reader);
++    setAway(Boolean(anchor.current));
++  }, []);
++
++  useLayoutEffect(restore, [restore, history, feed, hasMore, paging]);
++  useLayoutEffect(() => {
++    const observer = new ResizeObserver(restore);
++    if (scroller.current) observer.observe(scroller.current);
++    return () => observer.disconnect();
++  }, [restore]);
++
++  useEffect(() => {
++    const reader = scroller.current;
++    if (away && reader && reader.scrollTop < reader.clientHeight / 2 && paging === 'idle') void loadOlder();
++  }, [away, loadOlder, paging]);
++
++  function upwardIntent(reader: HTMLDivElement) {
++    if (!hasMore || paging !== 'idle' || reader.scrollTop >= reader.clientHeight / 2) return;
++    void loadOlder();
++  }
++
++  return <>
++    <FeedViewport scroller={scroller} anchor={anchor} data-terminal-reader="" role="region" tabIndex={0} aria-label={translate('round.shellFeed')}
++      className="absolute inset-0 select-text space-y-3 overflow-y-auto overscroll-y-none bg-gray-900 px-3 py-2 text-sm leading-relaxed text-gray-100 [overflow-wrap:anywhere]"
++      style={{ overflowAnchor: 'none' }}
++      onScroll={event => {
++        const reader = event.currentTarget;
++        anchor.current = readingPosition(reader);
++        setAway(Boolean(anchor.current));
++        if (anchor.current) upwardIntent(reader);
++      }}
++      onWheel={event => { if (event.deltaY < 0 && !event.ctrlKey) upwardIntent(event.currentTarget); }}
++      onKeyDown={event => {
++        if (['PageUp', 'Home', 'ArrowUp'].includes(event.key)) upwardIntent(event.currentTarget);
++      }}
++      onTouchStart={event => { touchStart.current = event.touches.length === 1 ? event.touches[0].clientY : undefined; }}
++      onTouchMove={event => {
++        if (touchStart.current !== undefined && event.touches.length === 1 && event.touches[0].clientY > touchStart.current + 12) {
++          touchStart.current = undefined;
++          upwardIntent(event.currentTarget);
++        }
++      }}>
++      {hasMore && <button type="button" disabled={paging === 'loading'}
++        className="block min-h-9 w-full text-center text-sm text-sky-300 disabled:text-gray-400"
++        onClick={() => void loadOlder()}>
++        {translate(paging === 'loading' ? 'session.loading.olderMessages' : paging === 'failed' ? 'round.retryOlder' : 'round.older')}
++      </button>}
++      {historyRows}
++      <div className="border-t border-gray-700 pt-2 text-xs font-medium text-sky-300">{translate('round.shellFeed')}</div>
++      {!feed.length && <p role="status" className="text-gray-400">{translate('round.awaitingFeed')}</p>}
++      {feed.map(entry => <div key={entry.id} data-message-kind={entry.kind}>
++        <strong className="text-xs text-sky-200">{translate(entry.kind === 'user' ? 'round.peerUser'
++          : entry.kind === 'tool' ? 'round.tool' : 'messageTypes.claude')}</strong>
++        {entry.kind === 'assistant' ? <ShellAnswer text={entry.text} /> : <div className="whitespace-pre-wrap">{entry.text}</div>}
++      </div>)}
++    </FeedViewport>
++    {away && <button type="button" className="absolute bottom-3 right-4 flex items-center gap-1 rounded-full bg-sky-800 px-3 py-2 text-xs text-white shadow"
++      onClick={() => { anchor.current = null; restore(); scroller.current?.focus({ preventScroll: true }); }}>
++      <ArrowDown size={14} aria-hidden="true" />{translate('round.followLatest')}
++    </button>}
++  </>;
++}
++
+ export default function ShellHistory({ messages, older }: { messages: NormalizedMessage[]; older?: () => Promise<unknown> }) {
+   const { t } = useTranslation(['chat', 'common']);
+   const [open, setOpen] = useState(false);
+@@ -82,9 +233,10 @@ export default function ShellHistory({ messages, older }: { messages: Normalized
+ 
+ // The preceding REST row protects stopped/failed turns that appended nothing.
+ // On reconnect, several commits may have elapsed. Only show the latest turn.
+-export function latestPeerMessages(messages: NormalizedMessage[], precedingId?: string) {
++export function latestPeerMessages(messages: NormalizedMessage[], precedingId?: string, wholeRound = false) {
+   const start = precedingId ? messages.findIndex(message => message.id === precedingId) + 1 : 0;
+   const rows = messages.slice(start).filter(message => visibleKinds.has(message.kind));
++  if (wholeRound) return rows;
+   let prompt = -1;
+   for (let i = 0; i < rows.length; i++) {
+     const message = rows[i];
+@@ -108,15 +260,20 @@ export function observeShellCommit(cursors: Map<string, ShellCursor>, key: strin
+     cursors.set(key, seen);
+   }
+   if (!synced || state.revision < seen.revision) return;
++  const lastId = messages[messages.length - 1]?.id;
+   if (state.revision === seen.revision) {
+-    if (!seen.hydrated && state.phase === 'idle') {
+-      seen.lastId = messages.at(-1)?.id;
++    if (!seen.hydrated) {
++      seen.lastId = lastId;
+       seen.hydrated = true;
+     }
+     return;
+   }
+-  const rows = state.committedSide === 'chat' ? latestPeerMessages(messages, seen.lastId) : [];
+-  cursors.set(key, { revision: state.revision, hydrated: true, lastId: messages.at(-1)?.id });
++  const peer = state.committedSide === 'chat' || (state.committedSide === 'shell' && !state.committedRequest);
++  const noBoundary = !seen.hydrated || state.previousRevision !== seen.revision ||
++    (seen.lastId && !messages.some(message => message.id === seen.lastId));
++  const uncertain = noBoundary && (state.outcome === 'stopped' || state.outcome === 'error');
++  const rows = peer && !uncertain ? latestPeerMessages(messages, seen.lastId, !noBoundary) : [];
++  cursors.set(key, { revision: state.revision, hydrated: true, lastId });
+   return rows;
+ }
+ 
+@@ -132,7 +289,9 @@ export function ShellPeerTurn({ round, messages }: { round: RoundObserver; messa
+     const rows = observeShellCommit(shellCursors, key, state, synced, messages);
+     if (rows) setTurn(rows.length ? { revision: state.revision, rows } : null);
+   }, [key, messages, round.sessionId, state, synced]);
+-  if (!turn || !state || state.side === 'shell') return null;
++  if (!turn || !state || turn.revision !== state.revision || state.side === 'shell') return null;
++  if (state.committedSide === 'shell' && state.committedRequest) return null;
++  const label = t(state.committedSide === 'shell' ? 'round.peerShellTurn' : 'round.peerTurn');
+   const expanded = turn.revision !== collapsed;
+   return <section data-shell-peer-turn={turn.revision}
+     className="flex min-h-0 max-h-[35%] shrink-0 flex-col border-b border-gray-700 bg-gray-900 px-3 text-gray-200">
+@@ -140,10 +299,10 @@ export function ShellPeerTurn({ round, messages }: { round: RoundObserver; messa
+       onClick={() => setCollapsed(expanded ? turn.revision : null)}
+       className="flex min-h-7 items-center gap-1 self-start rounded text-xs font-medium focus-visible:outline">
+       <ChevronDown size={14} aria-hidden="true" className={expanded ? undefined : "-rotate-90"} />
+-      <span role="status">{t('round.peerTurn')}</span>
++      <span role="status">{label}</span>
+     </button>
+     <div id={bodyId} hidden={!expanded} className={expanded ? "flex min-h-0 flex-col pb-2" : undefined}>
+-      {expanded && <ShellTranscript key={turn.revision} messages={turn.rows} compact />}
++      {expanded && <ShellTranscript key={turn.revision} messages={turn.rows} label={label} compact />}
+     </div>
+   </section>;
+ }
+diff --git a/src/components/session-rounds/roundObserver.test.tsx b/src/components/session-rounds/roundObserver.test.tsx
+index 135954e..9aebc4c 100644
+--- a/src/components/session-rounds/roundObserver.test.tsx
++++ b/src/components/session-rounds/roundObserver.test.tsx
+@@ -344,7 +344,32 @@ test('switching back or reconnecting reveals a missed Chat commit once, after it
+   assert.deepEqual(observeShellCommit(views, 'window A, copy', update, true, appended), appended.slice(1));
+   assert.equal(observeShellCommit(views, 'window A, copy', update, true, appended), undefined);
+   assert.equal(observeShellCommit(views, 'window B, copy', update, true, appended), undefined);
+-  assert.deepEqual(observeShellCommit(views, 'window A, copy', { ...update, revision: 12, committedSide: 'shell' }, true, appended), []);
++  const next = [...appended, {id:'peer',kind:'text',role:'user',content:'from peer'} as NormalizedMessage];
++  assert.deepEqual(observeShellCommit(views, 'window A, copy', { ...update, revision: 12, committedSide: 'shell' }, true, next), next.slice(-1));
++  assert.deepEqual(observeShellCommit(views, 'window A, copy', { ...update, revision: 13, committedSide: 'shell', committedRequest:'mine' }, true, next), []);
++});
++
++test('an uninterrupted peer revision shows every submission, but never an earlier round', () => {
++  const views = new Map();
++  const idle = {phase:'idle',revision:7,committedSide:'shell'} as RoundState;
++  const messages = ['prior','first','answer','more','end'].map((content,index) =>
++    ({id:content,kind:'text',role:index%2 ? 'user' : 'assistant',content} as NormalizedMessage));
++  observeShellCommit(views,'peer',idle,true,messages.slice(0,1));
++  assert.deepEqual(observeShellCommit(views,'peer',{...idle,revision:12,previousRevision:7},true,messages),messages.slice(1));
++});
++
++test('stopped or failed turns cannot inherit a missed answer from the same session', () => {
++  for (const outcome of ['stopped','error'] as const) {
++    const views = new Map();
++    const state = {sessionId:'copy',phase:'idle',revision:6,committedSide:'shell'} as RoundState;
++    const prior = [{id:'old',kind:'text',role:'assistant',content:'old'}] as NormalizedMessage[];
++    const next = [...prior,{id:'response',kind:'text',role:'assistant',content:'prior answer'} as NormalizedMessage];
++    observeShellCommit(views,'missed',state,true,prior);
++    observeShellCommit(views,'partial',state,true,prior);
++    const latest = {...state,revision:12,outcome};
++    assert.deepEqual(observeShellCommit(views,'missed',{...latest,previousRevision:9},true,next),[]);
++    assert.deepEqual(observeShellCommit(views,'partial',{...latest,previousRevision:6},true,next),next.slice(1));
++  }
+ });
+ 
+ test('an idle startup menu requires explicit takeover before opening the original terminal', async () => {
+diff --git a/src/components/session-rounds/roundObserver.ts b/src/components/session-rounds/roundObserver.ts
+index 1def5bc..666ae56 100644
+--- a/src/components/session-rounds/roundObserver.ts
++++ b/src/components/session-rounds/roundObserver.ts
+@@ -14,7 +14,9 @@ export type RoundState = {
+   sessionId: string;
+   clientId: string;
+   revision: number;
++  previousRevision?: number;
+   committedSide?: Side | null;
++  shellFeed?: Array<{id:string; kind:'user'|'assistant'|'tool'; text:string}>;
+   terminalOffer?: { id: string; isOwner: boolean };
+   roundId: string | null;
+   phase: Phase;
+@@ -97,6 +99,7 @@ export class RoundObserver {
+   private listeners = new Set<() => void>();
+   private epoch = 0;
+   private connected = false;
++  private follow = true;
+   private loadingRevision: number | null = null;
+   private appliedRevision: number | null = null;
+   private editorRevision: number | null = null;
+@@ -132,6 +135,15 @@ export class RoundObserver {
+   private observeFrame(type: string) {
+     return { type, sessionId: this.sessionId, clientId: this.clientId, side: this.side };
+   }
++  refreshShell() {
++    return requestAck(this.transport, { ...this.observeFrame('round.refreshShell'), requestId:newRequestId() });
++  }
++  setFollowing(follow: boolean) {
++    if (this.side !== 'shell' || this.follow === follow) return;
++    this.follow = follow;
++    if (this.connected && this.sessionId && this.transport.open())
++      this.transport.send({ ...this.observeFrame('round.observe'), follow });
++  }
+   private reset = () => {
+     ++this.epoch;
+     this.connected = false;
+@@ -160,7 +172,7 @@ export class RoundObserver {
+       this.update({ state, synced: this.appliedRevision === state.revision });
+       this.sync();
+     });
+-    this.transport.send(this.observeFrame('round.observe'));
++    this.transport.send({ ...this.observeFrame('round.observe'), follow: this.follow });
+   }
+   disconnect() {
+     this.unsubscribe?.();
+diff --git a/src/components/session-rounds/useSessionRound.ts b/src/components/session-rounds/useSessionRound.ts
+index fddfb4b..f525548 100644
+--- a/src/components/session-rounds/useSessionRound.ts
++++ b/src/components/session-rounds/useSessionRound.ts
+@@ -21,6 +21,33 @@ export function useSessionRound(sessionId: string | null, side: Side, refresh: (
+     round.connect();
+     return () => round.disconnect();
+   }, [round]);
++  useEffect(() => {
++    if (side !== 'shell' || !sessionId || !ws || ws.readyState !== WebSocket.OPEN) return;
++    let disposed = false;
++    let pending = false;
++    let timer: number | undefined;
++    const resume = (event: Event) => {
++      if (pending || (event.type === 'visibilitychange' && document.hidden)) return;
++      window.clearTimeout(timer);
++      timer = window.setTimeout(() => {
++        if (disposed || ws.readyState !== WebSocket.OPEN) return;
++        pending = true;
++        void round.refreshShell().catch(error => {
++          if (!disposed && error.message === 'ACK_TIMEOUT' && ws.readyState === WebSocket.OPEN) ws.close(4000,'Shell state stalled');
++        }).finally(() => { pending = false; });
++      },150);
++    };
++    window.addEventListener('online',resume);
++    window.addEventListener('igemini:resume',resume);
++    document.addEventListener('visibilitychange',resume);
++    return () => {
++      disposed = true;
++      window.clearTimeout(timer);
++      window.removeEventListener('online',resume);
++      window.removeEventListener('igemini:resume',resume);
++      document.removeEventListener('visibilitychange',resume);
++    };
++  },[round,sessionId,side,ws]);
+   const view = useSyncExternalStore(round.subscribe, round.snapshot);
+   return { round, view };
+ }
+diff --git a/src/components/shell/hooks/useShellConnection.ts b/src/components/shell/hooks/useShellConnection.ts
+index d86b503..8fb23d7 100644
+--- a/src/components/shell/hooks/useShellConnection.ts
++++ b/src/components/shell/hooks/useShellConnection.ts
+@@ -248,6 +248,12 @@ export function useShellConnection({
+           if (socket !== wsRef.current) return;
+           progress = Date.now();
+           const frame = parseShellMessage(rawPayload);
++          if (frame?.type === 'round_terminal_wait' && replay) {
++            window.clearInterval(guard);
++            initializedSocket.current = null;
++            setInputReady(false);
++            return;
++          }
+           if (frame?.type === 'output') replay?.(frame);
+           if (frame?.type.startsWith('round_')) {
+             replay?.(frame);
+diff --git a/src/components/shell/hooks/useShellTerminal.ts b/src/components/shell/hooks/useShellTerminal.ts
+index ee10fc4..b02c396 100644
+--- a/src/components/shell/hooks/useShellTerminal.ts
++++ b/src/components/shell/hooks/useShellTerminal.ts
+@@ -168,6 +168,7 @@ export function useShellTerminal({
+ 
+     nextTerminal.open(terminalContainer);
+     const fitInteractive = () => {
++      if (terminalContainer.inert || terminalContainer.getAttribute('aria-hidden') === 'true') return;
+       const socket = initializedSocket.current;
+       if (!socket || socket.readyState !== WebSocket.OPEN || viewing(nextTerminal) ||
+           terminalRef.current !== nextTerminal || fitAddonRef.current !== nextFitAddon) return;
+@@ -260,20 +261,24 @@ export function useShellTerminal({
+ 
+     const dataSubscription = nextTerminal.onData(sendInput);
+ 
+-    const resizeObserver = new ResizeObserver(() => {
++    const scheduleFit = () => {
+       if (resizeTimeoutRef.current !== null) {
+         window.clearTimeout(resizeTimeoutRef.current);
+       }
+ 
+       resizeTimeoutRef.current = window.setTimeout(fitInteractive, TERMINAL_RESIZE_DELAY_MS);
+-    });
++    };
+ 
++    const resizeObserver = new ResizeObserver(scheduleFit);
+     resizeObserver.observe(terminalContainer);
++    const visibilityObserver = new MutationObserver(scheduleFit);
++    visibilityObserver.observe(terminalContainer, { attributes: true, attributeFilter: ['inert', 'aria-hidden'] });
+ 
+     return () => {
+       window.clearTimeout(initialFitTimer);
+       terminalContainer.removeEventListener('copy', handleTerminalCopy);
+       resizeObserver.disconnect();
++      visibilityObserver.disconnect();
+       if (resizeTimeoutRef.current !== null) {
+         window.clearTimeout(resizeTimeoutRef.current);
+         resizeTimeoutRef.current = null;
+diff --git a/src/components/shell/view/Shell.tsx b/src/components/shell/view/Shell.tsx
+index ec52706..a337aab 100644
+--- a/src/components/shell/view/Shell.tsx
++++ b/src/components/shell/view/Shell.tsx
+@@ -15,7 +15,7 @@ import { useShellRuntime } from '../hooks/useShellRuntime';
+ import { viewing } from '../../session-rounds/terminalReplay';
+ import { useSessionRound } from '../../session-rounds/useSessionRound';
+ import RoundControls from '../../session-rounds/RoundControls';
+-import ShellHistory, { ShellPeerTurn } from '../../session-rounds/ShellHistory';
++import ShellHistory, { ShellFeedReader, ShellPeerTurn } from '../../session-rounds/ShellHistory';
+ import { useSessionStore } from '../../../stores/useSessionStore';
+ import { getSessionDisplayName } from '../utils/auth';
+ 
+@@ -61,7 +61,7 @@ export default function Shell({
+   const store = useSessionStore();
+   store.setActiveSession(sessionId);
+   const { round, view } = useSessionRound(sessionId, 'shell', store.refreshFromServer);
+-  const canInput = () => !sessionId || round.canTypeInTerminal();
++  const canInput = () => !sessionId || (!round.snapshot().state?.shellFeed && round.canTypeInTerminal());
+   const {
+     terminalContainerRef,
+     terminalRef,
+@@ -89,12 +89,18 @@ export default function Shell({
+     onOutputRef,
+   });
+ 
++  useEffect(() => { round.setFollowing(!manual); }, [round,manual]);
++  const feed = !manual && sessionId && view.state?.side === 'shell'
++    ? view.state.shellFeed : undefined;
++  const following = Array.isArray(feed);
+   const mirror = Boolean(terminalRef.current && viewing(terminalRef.current));
+-  const reading = mirror && inputReady && isConnected && !replayError;
+-  const terminalReadOnly = mirror || !inputReady || (!manual && !canInput());
++  const reading = following || (mirror && inputReady && isConnected && !replayError);
++  const terminalReadOnly = following || mirror || !inputReady || (!manual && !canInput());
+   useLayoutEffect(() => {
+     if (terminalRef.current) terminalRef.current.options.disableStdin = terminalReadOnly;
+-  }, [terminalRef, isInitialized, terminalReadOnly]);
++    if (terminalContainerRef.current) terminalContainerRef.current.inert = !inputReady || following;
++    if (following) terminalRef.current?.blur();
++  }, [terminalRef, terminalContainerRef, isInitialized, terminalReadOnly, inputReady, following]);
+ 
+   // Check xterm.js buffer for CLI prompt patterns (❯ N. label)
+   const checkBufferForPrompt = useCallback(() => {
+@@ -179,8 +185,8 @@ export default function Shell({
+   }, [isConnected]);
+ 
+   useLayoutEffect(() => {
+-    if (isActive && isInitialized && inputReady && !mirror) terminalRef.current?.focus();
+-  }, [isActive, inputReady, isInitialized, mirror, terminalRef]);
++    if (isActive && isInitialized && !terminalReadOnly) terminalRef.current?.focus();
++  }, [isActive, isInitialized, terminalReadOnly, terminalRef]);
+ 
+   const sessionDisplayName = useMemo(() => getSessionDisplayName(selectedSession, t('shell.status.newSession')), [selectedSession, t]);
+   const sessionDisplayNameShort = useMemo(
+@@ -301,8 +307,8 @@ export default function Shell({
+         disableRestart={isRestarting || !isInitialized || Boolean(sessionId && !round.canStart())}
+       />
+ 
+-      {replayTruncated && <p role="status" className="bg-gray-900 px-3 text-sm text-gray-200">{t('round.terminalRecent', { defaultValue: 'Only the most recent terminal output was restored.' })}</p>}
+-      {replayError && <p role="alert" className="bg-gray-900 px-3 text-sm text-gray-200">{t(replayError, { defaultValue: replayError })}</p>}
++      {!following && replayTruncated && <p role="status" className="bg-gray-900 px-3 text-sm text-gray-200">{t('round.terminalRecent', { defaultValue: 'Only the most recent terminal output was restored.' })}</p>}
++      {!following && replayError && <p role="alert" className="bg-gray-900 px-3 text-sm text-gray-200">{t(replayError, { defaultValue: replayError })}</p>}
+       {sessionId && !manual && <>
+         <RoundControls showStop={false} round={round} session={selectedSession} project={selectedProject} />
+         <ShellPeerTurn key={sessionId} round={round} messages={store.getSessionSlot(sessionId)?.serverMessages ?? []} />
+@@ -314,9 +320,11 @@ export default function Shell({
+           aria-hidden={reading || undefined}
+           style={{ outline: 'none', visibility: reading ? 'hidden' : undefined }}
+         />
+-        {reading && terminalRef.current && <TerminalReader terminal={terminalRef.current} />}
++        {following && sessionId
++          ? <ShellFeedReader key={view.state?.roundId} sessionId={sessionId} store={store} feed={feed} />
++          : reading && terminalRef.current && <TerminalReader terminal={terminalRef.current} />}
+ 
+-        {overlayMode && (
++        {!following && overlayMode && (
+           <ShellConnectionOverlay
+             mode={overlayMode}
+             description={overlayDescription}
+@@ -363,7 +371,7 @@ export default function Shell({
+         )}
+       </div>
+ 
+-      {!mirror && <TerminalShortcutsPanel
++      {!mirror && !following && <TerminalShortcutsPanel
+         sendInput={sendInput}
+         readOnly={terminalReadOnly}
+         terminalRef={terminalRef}
+diff --git a/src/i18n/locales/en/chat.json b/src/i18n/locales/en/chat.json
+index 6c9946c..2cd5785 100644
+--- a/src/i18n/locales/en/chat.json
++++ b/src/i18n/locales/en/chat.json
+@@ -39,6 +39,12 @@
+     "history": "Session history",
+     "tool": "Tool",
+     "peerTurn": "Latest Chat turn",
++    "peerShellTurn": "Latest Shell turn from another window",
++    "shellFeed": "Shell in another window · Read only",
++    "peerUser": "Sent from another window",
++    "awaitingFeed": "Waiting for this turn’s first message…",
++    "followLatest": "Jump to latest",
++    "retryOlder": "Couldn’t load older messages · Retry",
+     "toolResult": "Tool result",
+     "user": "You",
+     "historyError": "Error",
+diff --git a/src/i18n/locales/zh-CN/chat.json b/src/i18n/locales/zh-CN/chat.json
+index 3a9d0d3..84a01a5 100644
+--- a/src/i18n/locales/zh-CN/chat.json
++++ b/src/i18n/locales/zh-CN/chat.json
+@@ -39,6 +39,12 @@
+     "history": "会话记录",
+     "tool": "工具",
+     "peerTurn": "聊天的最新一轮",
++    "peerShellTurn": "另一端 Shell 的最新一轮",
++    "shellFeed": "另一端的 Shell · 只读",
++    "peerUser": "另一端发送",
++    "awaitingFeed": "正在等待本轮的首条消息…",
++    "followLatest": "回到最新",
++    "retryOlder": "未能加载更早的消息，点击重试",
+     "toolResult": "工具结果",
+     "user": "用户",
+     "historyError": "出错",
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index bdfa3dc..9dc06f6 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -676,6 +676,113 @@ test('an unversioned response never unlocks a published turn; a successful retry
+   await until(()=>editor.isEditable());
+ });
+ 
++for (const width of [390,1366]) {
++  test('Shell Markdown in live feed, committed turn and history at '+width, async context => {
++    const {page,requests,messages,body,publish} = await openApp(context);
++    await page.setViewportSize({width,height:844});
++    const question = '**literal prompt**';
++    const code = '0123456789'.repeat(30);
++    const answer = ['**结论**：`status`', '', '| 列 | 结果 |', '|---|---|', '| 测试 | 正常 |',
++      '', '```txt', code, '```'].join('\n');
++    const check = async region => {
++      await region.locator('strong:text-is("结论")').first().waitFor();
++      assert.equal(await region.locator('table td').last().textContent(),'正常');
++      assert.equal((await region.locator('pre code').last().textContent()).trim(),code);
++      assert.equal(await region.getByText(question,{exact:true}).count(),1);
++      assert(await region.evaluate(element=>element.scrollWidth<=element.clientWidth+1));
++    };
++    await page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first().click();
++    await until(()=>requests.some(({frame})=>frame.type==='init'));
++    publish({roundId:'other',phase:'running',side:'shell',ownerConnected:true,shellFeed:[
++      {id:'prompt',kind:'user',text:question},{id:'answer',kind:'assistant',text:answer}
++    ]});
++    await check(page.locator('[data-terminal-reader]'));
++    messages.push({...body(question),role:'user',id:'user'},{...body(answer),id:'answer'});
++    publish({revision:1,previousRevision:0,committedSide:'shell',outcome:'completed'});
++    await check(page.locator('[data-shell-peer-turn]'));
++    await page.getByRole('button',{name:'Session history',exact:true}).click();
++    await check(page.getByRole('dialog').getByRole('region'));
++    assert(!requests.some(({frame})=>['input','round.takeover','round.stop'].includes(frame.type)));
++  });
++}
++
++for (const width of [390,1366]) {
++  test('online Shell observer can stop only the displayed turn at '+width, async context=>{
++    const {page,requests,publish,send,sessionId}=await openApp(context);
++    await page.setViewportSize({width,height:844});
++    await page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first().click();
++    await until(()=>requests.some(({frame})=>frame.type==='init'));
++    const active={roundId:'remote',side:'shell',ownerConnected:true,shellFeed:[]};
++    publish({...active,phase:'running'});
++    const reader=page.locator('[data-terminal-reader]');
++    await reader.focus();
++    await page.keyboard.type('local');
++    await page.keyboard.press('Enter');
++    const stop=page.getByRole('button',{name:'Stop turn',exact:true});
++    await stop.click();
++    const {peer,frame}=await until(()=>requests.find(entry=>entry.frame.type==='round.stop'));
++    assert.equal(frame.roundId,active.roundId);
++    assert.equal(frame.sessionId,sessionId);
++    publish({...active,phase:'stopping'});
++    send(peer,{kind:'round_ack',sessionId,requestId:frame.requestId,accepted:true,roundId:active.roundId});
++    await stop.waitFor({state:'hidden'});
++    publish({...active,phase:'syncing'});
++    await page.keyboard.press('Enter');
++    assert.equal(requests.filter(({frame})=>frame.type==='round.stop').length,1);
++    assert(!requests.some(({frame})=>['input','round.takeover','round.stopAndSend'].includes(frame.type)));
++  });
++}
++
++for (const width of [390,1920]) {
++  test('submitted Shell feed follows across devices, pins reading position at '+width,async context=>{
++    const app = await openApp(context);
++    const {page,body,messages,publish,requests,reads} = app;
++    await page.setViewportSize({width,height:width===390 ? 844 : 1080});
++    for(let index=0;index<103;index++) messages.push(body('line-'+index));
++    await page.reload();
++    await page.getByText('line-102',{exact:true}).waitFor();
++    await page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first().click();
++    await until(()=>requests.some(({frame})=>frame.type==='init'));
++    const question={kind:'user',id:'prompt',text:'submitted'};
++    const current={roundId:'remote',phase:'running',side:'shell',ownerConnected:true,shellFeed:[question]};
++    publish(current);
++    const reader=page.locator('[data-terminal-reader]');
++    await reader.getByText('submitted',{exact:true}).waitFor();
++    const edge=requests.length;
++    const prior=reads.length;
++    const resume=app.holdReads();
++    try {
++      await reader.evaluate(node=>{node.scrollTop=24;});
++      await until(()=>reads.length>prior);
++      const before=await reader.evaluate(node=>{
++        const middle=node.getBoundingClientRect().top+node.clientHeight/2;
++        const anchor=Array.from(node.querySelectorAll('[data-message-kind]')).find(element=>element.getBoundingClientRect().bottom>middle);
++        return {text:anchor.lastElementChild.textContent,top:anchor.getBoundingClientRect().top};
++      });
++      publish({...current,shellFeed:[question,{kind:'assistant',id:'delta',text:'answer\n'.repeat(8)+'done'}]});
++      await reader.getByText(/done$/).waitFor();
++      resume();
++      await until(()=>reader.evaluate(node=>node.scrollTop>24));
++      const after=await reader.getByText(before.text,{exact:true}).evaluate(node=>node.closest('[data-message-kind]').getBoundingClientRect().top);
++      assert(Math.abs(after-before.top)<=2,'anchor drift '+(after-before.top));
++    } finally { resume(); }
++    for(let attempt=0;attempt<10 && !(await reader.getByText('line-0',{exact:true}).count());attempt++) {
++      const count=await reader.locator('[data-message-kind]').count();
++      await reader.evaluate(node=>{node.scrollTop=0;});
++      await until(async()=>await reader.locator('[data-message-kind]').count()>count);
++    }
++    const lines=await reader.locator('[data-message-kind] > div').allTextContents();
++    assert.deepEqual(lines.slice(0,103),messages.map(message=>message.content));
++    assert.equal(lines.length,105);
++    assert(!requests.slice(edge).some(({frame})=>['input','round.takeover','round.stop'].includes(frame.type)));
++    await reader.evaluate(node=>{node.scrollTop=node.scrollHeight;});
++    publish({...current,shellFeed:[question,{kind:'assistant',id:'delta',text:'new tail'}]});
++    await reader.getByText('new tail').waitFor();
++    await until(()=>reader.evaluate(node=>node.scrollHeight-node.clientHeight-node.scrollTop<=2));
++    assert(await reader.evaluate(node=>node.scrollWidth<=node.clientWidth));
++  });
++}
++
+ test('failed load all leaves the current page and offers a retry instead of reporting success',async context=>{
+   const app=await openApp(context);
+   const {page,messages,body}=app;
+diff --git a/tests/session-round-ui/live.mjs b/tests/session-round-ui/live.mjs
+index 8bb42a5..39d6edb 100644
+--- a/tests/session-round-ui/live.mjs
++++ b/tests/session-round-ui/live.mjs
+@@ -38,6 +38,7 @@ if (selectedCase==='long-shell') Object.assign(env,{
+ const results = [], gates = new Map(), reached = new Set(), failures = [];
+ const output = [];
+ const calls = new Map();
++const dualReplies = new Set();
+ let messageRequests = 0;
+ let server, serverClosed, origin, token, browser, latestShell, latestChat;
+ const model = http.createServer(async (req, res) => {
+@@ -65,13 +66,21 @@ const model = http.createServer(async (req, res) => {
+       }
+       reached.add(marker);
+       calls.set(marker,(calls.get(marker)||0)+1);
+-      if (gates.has(marker)) await gates.get(marker).wait;
++      const probeTool = process.argv.includes('--dual') && marker.startsWith('NATIVE-HOLD-') && calls.get(marker)===1;
++      if (probeTool) {
++        const prior = messages.slice(0,msgIndex).filter(message=>message.role==='assistant').flatMap(textOf);
++        assert.deepEqual(prior.filter(text=>dualReplies.has(text)),[...dualReplies],
++          'earlier answers missing, repeated or out of order after changing operator');
++      }
++      if (!probeTool && gates.has(marker)) await gates.get(marker).wait;
+       const toolId = 'toolu_'+marker.replaceAll('-','');
+       const toolResult = messages.slice(msgIndex+1).flatMap(m=>Array.isArray(m.content)?m.content:[])
+         .find(b=>b.type==='tool_result' && b.tool_use_id===toolId);
+       if (marker.startsWith('NATIVE-')) {
+         const action = marker.split('-')[1];
+-        if (['MENU','FORM'].includes(action) && !toolResult) {
++        if (probeTool) {
++          reply={type:'tool_use',id:toolId,name:'Read',input:{file_path:path.join(project,'CHAT-native.txt')}};
++        } else if (['MENU','FORM'].includes(action) && !toolResult) {
+           reply={type:'tool_use',id:toolId,name:'AskUserQuestion',input:{questions:[{
+             question:'Choose a fixture channel?',header:'Channel',multiSelect:action==='MENU',
+             options:[{label:'Blue aperture',description:'First fixture channel'},{label:'Amber aperture',description:'Second fixture channel'}],
+@@ -246,6 +255,227 @@ async function selectSession(page, sessionId) {
+   await link.click();
+   await page.waitForURL(url => url.pathname === '/session/' + sessionId);
+ }
++async function testDualShell(mobileOwner) {
++  const id = (await request('/api/providers/sessions',{provider:'claude',projectPath:project})).data.sessionId;
++  const owner = await windowFor(id,mobileOwner);
++  const observer = await windowFor(id,!mobileOwner);
++  const shellTab = page => page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first();
++  const state = view => view.received.findLast(frame => frame.kind==='round_state' && frame.sessionId===id);
++  const inits = view => view.frames.filter(frame => frame.type==='init').length;
++  const binding = () => {
++    const db = new DatabaseSync(env.DATABASE_PATH,{readOnly:true,timeout:3000});
++    try { return db.prepare('SELECT provider_session_id,jsonl_path FROM sessions WHERE session_id=?').get(id); }
++    finally { db.close(); }
++  };
++  const openShell = async view => {
++    await shellTab(view.page).click();
++    await nativeReady(view.page,until);
++  };
++  const syncing = view => view.page.locator('[data-round-controls]:visible').getByText('Syncing this turn…',{exact:true}).first();
++  const typeDraft = async (view,marker) => {
++    await syncing(view).waitFor({state:'hidden'});
++    const frameIndex = view.frames.length;
++    await tty(view.page).pressSequentially(marker);
++    await until(async () => (await screen(view.page)).replace(/\s/g,'').includes(marker),
++      'handoff native echo '+(view===owner?'owner':'observer'));
++    const typed = view.frames.slice(frameIndex).filter(frame=>frame.type==='input' && !frame.data.startsWith('\x1b'));
++    assert.equal(typed.map(frame=>frame.data).join(''),marker,'exact printable draft at the terminal input');
++  };
++  const reader = observer.page.locator('[data-terminal-reader]');
++  const draft = 'PRIVATE-'+randomUUID().slice(0,8);
++  const otherDraft = 'LOCAL-'+randomUUID().slice(0,8);
++  latestShell = owner.page;
++  try {
++    await openShell(owner);
++    await openShell(observer);
++    await tty(observer.page).pressSequentially(otherDraft);
++    await until(async () => (await screen(observer.page)).includes(otherDraft),'private peer draft');
++    for (const turn of [1,2,3]) {
++      const marker = 'NATIVE-HOLD-'+randomUUID();
++      const release = hold(marker);
++      const initCount = inits(observer);
++      await tty(owner.page).pressSequentially(marker);
++      await until(async () => (await screen(owner.page)).includes(marker.slice(0,18)),'owner input');
++      assert(!JSON.stringify(observer.received).includes(marker.slice(0,18)));
++      await tty(owner.page).press('Enter');
++      await until(() => calls.get(marker)===2,'native tool round trip',30000);
++      await until(() => state(observer)?.shellFeed?.some(entry=>entry.kind==='tool' && entry.text==='Read'),'live tool progress');
++      await until(async () => (await reader.allTextContents()).join('').includes(marker),'submitted prompt in peer');
++      assert.equal(state(observer).isOwner,false);
++      assert.equal(inits(observer),initCount);
++      const token = state(owner).roundId;
++      const pid = activePid(id,token);
++      assert(pid>0);
++      await tty(owner.page).pressSequentially(draft);
++      await until(async () => (await screen(owner.page)).includes(draft),'unsent while running');
++      const priorRequests = observer.frames.length;
++      const priorResponses = observer.received.length;
++      await observer.page.evaluate(() => window.dispatchEvent(new Event('igemini:resume')));
++      const probe = await until(() => observer.frames.slice(priorRequests).find(frame => frame.type==='round.refreshShell'),'resume probe');
++      await until(() => observer.received.slice(priorResponses).some(frame => frame.kind==='round_ack' &&
++        frame.requestId===probe.requestId && frame.accepted),'acknowledged resume');
++      assert(observer.received.slice(priorResponses).some(frame => frame.kind==='round_state' && frame.roundId===token &&
++        frame.shellFeed?.some(entry=>entry.text.includes(marker))));
++      if (turn===3) {
++        await observer.page.reload();
++        await shellTab(observer.page).waitFor();
++        if (inits(observer)===initCount) await shellTab(observer.page).click();
++        await until(async () => (await reader.allTextContents()).join('').includes(marker),'follow after refresh');
++      }
++      const edge = observer.frames.length;
++      await reader.focus();
++      await observer.page.keyboard.type('DO-NOT-SEND');
++      await observer.page.keyboard.press('Enter');
++      await delay(200);
++      assert(!observer.frames.slice(edge).some(frame => frame.type==='input'));
++      assert.equal(activePid(id,token),pid);
++      assert(!observer.received.some(frame => frame.type==='round_terminal_mode' && frame.mirror));
++      assert(!JSON.stringify(observer.received).includes(draft));
++      assert(!JSON.stringify(owner.received).includes(otherDraft));
++      for (const letter of draft) await tty(owner.page).press('Backspace');
++      release();
++      await until(() => state(owner)?.phase==='idle' && state(observer)?.phase==='idle','committed',30000);
++      const result = 'CONFIRMED '+marker;
++      const panel = observer.page.locator('[data-shell-peer-turn]');
++      await until(async () => (await panel.allTextContents()).join('').includes(result),'peer final answer');
++      assert.equal((await panel.textContent()).split(result).length,2);
++      assert.equal(calls.get(marker),2);
++      await until(async () => (await screen(observer.page)).includes(otherDraft),'peer draft restored');
++      assert(!JSON.stringify(observer.received).includes(draft));
++      dualReplies.add(result);
++      console.log('PASS',mobileOwner?'phone':'desktop','Shell turn',turn,'followed without raw input');
++    }
++    const interrupted = 'NATIVE-HOLD-'+randomUUID();
++    const original = binding();
++    assert(original.provider_session_id && original.jsonl_path);
++    const unblock = hold(interrupted);
++    await tty(owner.page).pressSequentially(interrupted);
++    await tty(owner.page).press('Enter');
++    await until(() => calls.get(interrupted)===2,'interruptible tool response',30000);
++    await until(async () => (await reader.allTextContents()).join('').includes(interrupted),'remote stop available');
++    const stoppedToken = state(observer).roundId;
++    assert(activePid(id,stoppedToken)>0);
++    await tty(owner.page).pressSequentially(draft);
++    await until(async () => (await screen(owner.page)).includes(draft),'native draft before peer stop');
++    await observer.page.getByRole('button',{name:'Stop turn',exact:true}).click();
++    await until(() => state(observer)?.phase==='idle' && state(owner)?.phase==='idle' &&
++      state(observer).outcome==='stopped' && state(observer).revision===state(owner).revision,'remote stop committed',20000);
++    unblock();
++    assert.deepEqual(binding(),original);
++    assert.equal(observer.frames.filter(frame=>frame.type==='round.stop' && frame.roundId===stoppedToken).length,1);
++    for (const view of [owner,observer])
++      await view.page.locator('[data-round-controls]').getByText('Turn stopped',{exact:true}).waitFor();
++    await until(async () => (await screen(owner.page)).includes(draft) &&
++      (await screen(observer.page)).includes(otherDraft),'private drafts after remote stop');
++    assert(!JSON.stringify(observer.received).includes(draft));
++    assert(!JSON.stringify(owner.received).includes(otherDraft));
++    console.log('PASS peer stop while operator online, both drafts retained');
++    for (const letter of otherDraft) await tty(observer.page).press('Backspace');
++    await until(async () => !(await screen(observer.page)).includes(otherDraft.slice(0,6)),'peer draft cleared');
++    const reverse = 'NATIVE-HOLD-'+randomUUID();
++    const resume = hold(reverse);
++    await typeDraft(observer,reverse);
++    assert(!JSON.stringify(owner.received).includes(reverse));
++    const edge = observer.frames.length;
++    await tty(observer.page).press('Enter');
++    await until(() => observer.frames.slice(edge).some(frame=>frame.type==='input' && frame.data==='\r'),'peer submitted');
++    await until(() => calls.get(reverse)===2,'reverse native tool round trip',30000);
++    const reverseReader = owner.page.locator('[data-terminal-reader]');
++    await until(async () => (await reverseReader.allTextContents()).join('').includes(reverse),'previous owner now observes');
++    assert.equal(state(owner).isOwner,false);
++    resume();
++    await until(() => state(owner)?.phase==='idle' && state(observer)?.phase==='idle','reverse commit',30000);
++    const final = owner.page.locator('[data-shell-peer-turn]');
++    await until(async () => (await final.allTextContents()).join('').includes('CONFIRMED '+reverse),'reverse answer');
++    assert.equal(calls.get(reverse),2);
++    assert(!JSON.stringify(owner.received).includes(otherDraft));
++    dualReplies.add('CONFIRMED '+reverse);
++    await until(async () => (await screen(owner.page)).includes(draft),'draft after role reversal');
++    for (const letter of draft) await tty(owner.page).press('Backspace');
++    const again = 'NATIVE-HOLD-'+randomUUID();
++    await typeDraft(owner,again);
++    const beforeResume = state(observer).revision;
++    await tty(owner.page).press('Enter');
++    await until(() => state(observer)?.phase==='idle' && state(owner)?.phase==='idle' &&
++      state(observer).revision>beforeResume && state(owner).revision===state(observer).revision,
++      'original operator continued after handoff',30000);
++    assert.equal(calls.get(again),2,'actual model request required for same-session continuation');
++    await until(async () => (await observer.page.locator('[data-shell-peer-turn]').allTextContents()).join('').includes('CONFIRMED '+again),'second handoff visible');
++    assert.equal(calls.get(again),2);
++    assert.deepEqual(binding(),original);
++    console.log('PASS roles reversed twice in same session with all previous answers');
++    dualReplies.add('CONFIRMED '+again);
++    for (let index=0; index<8; index+=1) {
++      const driver = index % 2 === 0 ? observer : owner;
++      const other = driver === owner ? observer : owner;
++      const marker = 'NATIVE-HOLD-'+randomUUID();
++      const revision = state(driver).revision;
++      await nativeReady(driver.page,until);
++      await typeDraft(driver,marker);
++      await tty(driver.page).press('Enter');
++      await until(() => state(other)?.phase==='idle' && state(driver)?.phase==='idle' &&
++        state(other).revision>revision && state(driver).revision===state(other).revision,'stress commit',30000);
++      assert.equal(calls.get(marker),2,'stress request missing');
++      await until(async () => (await other.page.locator('[data-shell-peer-turn]').allTextContents()).join('').includes('CONFIRMED '+marker),'stress echo');
++      dualReplies.add('CONFIRMED '+marker);
++    }
++    console.log('PASS eight more alternating turns with complete ordered history');
++    const contenders = [owner,observer].map(view => {
++      const marker = 'NATIVE-HOLD-'+randomUUID();
++      return {view,marker,release:hold(marker)};
++    });
++    try {
++      await Promise.all(contenders.map(async ({view,marker}) => {
++        await nativeReady(view.page,until);
++        await typeDraft(view,marker);
++      }));
++      await Promise.all(contenders.map(({view}) => tty(view.page).press('Enter')));
++      const winner = await until(() => contenders.find(({marker}) => calls.get(marker)===2),'single Shell winner',30000);
++      const other = contenders.find(candidate => candidate!==winner);
++      await until(() => state(other.view)?.phase==='running' && state(winner.view)?.isOwner,'single active operator');
++      assert.equal(state(other.view).isOwner,false);
++      assert(!reached.has(other.marker));
++      const historyGate = Promise.withResolvers();
++      await other.view.page.route('**/messages*',async route => { await historyGate.promise; await route.fallback(); });
++      try {
++        winner.release();
++        await until(() => state(owner)?.phase==='idle' && state(observer)?.phase==='idle','race committed',30000);
++        await syncing(other.view).waitFor();
++        const edge = other.view.frames.length;
++        await tty(other.view.page).pressSequentially('NOT-WRITABLE');
++        assert(!other.view.frames.slice(edge).some(frame => frame.type==='input' && /[A-Z]/.test(frame.data)));
++      } finally { historyGate.resolve(); }
++      await syncing(other.view).waitFor({state:'hidden'});
++      assert.equal(calls.get(winner.marker),2);
++      assert(!reached.has(other.marker));
++      assert.deepEqual(binding(),original);
++      dualReplies.add('CONFIRMED '+winner.marker);
++      await nativeReady(other.view.page,until);
++      if ((await screen(other.view.page)).replace(/\s/g,'').includes(other.marker.slice(0,18))) {
++        for (const letter of other.marker) await tty(other.view.page).press('Backspace');
++      }
++      const last = 'NATIVE-HOLD-'+randomUUID();
++      await typeDraft(other.view,last);
++      await tty(other.view.page).press('Enter');
++      await until(() => calls.get(last)===2 && state(owner)?.phase==='idle' &&
++        state(observer)?.phase==='idle','same history after competing submissions',30000);
++      assert(!reached.has(other.marker));
++      assert.equal(calls.get(winner.marker),2);
++      assert.deepEqual(binding(),original);
++      console.log('PASS simultaneous Shell submit, read-only until history sync, no delayed send, winner retained on next handoff');
++    } finally {
++      for (const candidate of contenders) candidate.release();
++    }
++  } catch (error) {
++    console.error('Dual state:',state(owner)?.phase,state(observer)?.phase,
++      'last revision:',state(owner)?.revision,state(observer)?.revision,
++      'operator terminal:',(await screen(owner.page)).slice(-600));
++    throw error;
++  } finally {
++    await observer.context.close();
++    await owner.context.close();
++  }
++}
+ async function testLongShell() {
+   const id = (await request('/api/providers/sessions',{provider:'claude',projectPath:project})).data.sessionId;
+   const native = randomUUID();
+@@ -290,7 +520,8 @@ async function testLongShell() {
+     const pid = activePid(id,token);
+     assert(pid>0);
+     const restored = async (view,edge,mirror) => {
+-      await until(()=>view.received.slice(edge).some(frame=>frame.type==='round_terminal_ready'),'replay ready',55000);
++      await until(()=>view.received.slice(edge).some(frame=>frame.type==='round_terminal_ready' ||
++        (mirror && frame.type==='round_terminal_wait')),'replay ready',55000);
+       if (mirror) {
+         const reader=view.page.locator('[data-terminal-reader]');
+         await reader.waitFor({timeout:55000});
+@@ -300,7 +531,7 @@ async function testLongShell() {
+         await until(()=>tty(view.page).evaluate(element=>!element.closest('[inert]')),'parsed terminal',55000);
+         await until(async()=>(await screen(view.page)).includes(task.slice(0,21)),'live task on screen');
+       }
+-      assert.equal(view.received.slice(edge).find(frame=>frame.type==='round_terminal_mode')?.mirror,mirror);
++      assert(!view.received.slice(edge).some(frame=>frame.type==='round_terminal_mode' && frame.mirror));
+       assert.equal(activePid(id,token),pid);
+       assert.equal(calls.get(task),1);
+     };
+@@ -329,7 +560,7 @@ async function testLongShell() {
+     const boundary = viewer.received.length;
+     release();
+     await until(()=>state(owner)?.phase==='idle' && state(owner).outcome==='completed','Shell committed');
+-    await until(()=>viewer.received.slice(boundary).some(frame=>frame.type==='round_terminal_mode' && frame.mirror===false),'mirror ended');
++    await until(()=>viewer.received.slice(boundary).some(frame=>frame.kind==='round_state' && frame.phase==='idle'),'follow ended');
+     await nativeReady(viewer.page,until);
+     await until(()=>viewer.page.locator('.xterm:visible').evaluate(element=>
+       element.querySelector('.xterm-screen').clientWidth<=element.parentElement.clientWidth),'local terminal width');
+@@ -590,7 +821,12 @@ try {
+     console.error('Entry view:',(await empty.page.locator('body').innerText()).slice(-1100));
+     throw error;
+   } finally { await empty.context.close(); }
+-  if (!entryOnly && selectedCase==='long-shell') {
++  if(process.argv.includes('--dual')){
++    await testDualShell(process.argv.includes('--phone-owner'));
++    assert.deepEqual(await sourceManifest(),originals);
++    assert.deepEqual(failures,[]);
++    console.log('PASS dual Shell probe done');
++  } else if (!entryOnly && selectedCase==='long-shell') {
+     await testLongShell();
+     assert.deepEqual(await sourceManifest(),originals);
+     assert.deepEqual(failures,[]);

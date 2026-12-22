@@ -1,0 +1,302 @@
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+index 228828c..41dff26 100644
+--- a/server/modules/websocket/services/round-shell.js
++++ b/server/modules/websocket/services/round-shell.js
+@@ -10,8 +10,8 @@ import pty from 'node-pty';
+ import { shellEnvironment } from './shell-environment.js';
+ import { resolveClaudeCodeExecutablePath } from '../../../shared/claude-cli-path.js';
+ import { answered, ask, closeStartupOffer, currentRound, finishRound, mayOperate, observe,
+-  offerStartupTerminal, roundEvents, startRound, validateClient, workerStarted } from './session-rounds.js';
+-import { runnable, bindNative, syncTranscript, hasNativeInterruption } from './round-transcript.js';
++  offerStartupTerminal, publishedRevision, roundEvents, startRound, validateClient, workerStarted } from './session-rounds.js';
++import { runnable, bindNative, syncTranscript, hasNativeInterruption, verifyResume } from './round-transcript.js';
+ import { send } from './round-protocol.js';
+ import { terminalDelivery } from './terminal-delivery.js';
+ import { ManualTerminalReplay, TurnTerminalReplay } from './round-terminal-replay.js';
+@@ -86,6 +86,8 @@ function nativeStatus(proc) {
+ }
+ 
+ function clearInterrupt(job) {
++  clearTimeout(job.stopTimer);
++  job.stopTimer = null;
+   clearInterval(job.interruptTimer);
+   job.interruptTimer = null;
+   job.interruptWatch?.close();
+@@ -99,7 +101,7 @@ function observeEscape(term,proc,job) {
+   const previous = nativeStatus(proc);
+   job.checkInterrupt = () => {
+     if (term.proc !== proc || term.job !== job || proc.killing || proc.exited || job.finishing ||
+-        job.run.stopped || currentRound(term.id) !== job.run) { clearInterrupt(job); return; }
++        currentRound(term.id) !== job.run) { clearInterrupt(job); return; }
+     const state = nativeStatus(proc);
+     if (state?.status !== 'idle' || state.statusUpdatedAt < pressed ||
+         (previous?.status === 'idle' && state.statusUpdatedAt <= previous.statusUpdatedAt)) return;
+@@ -122,11 +124,30 @@ function observeEscape(term,proc,job) {
+   } catch {}
+ }
+ 
++function stopTurn(job) {
++  const {term,run} = job;
++  const proc = term.proc;
++  if (!proc || proc.killing || proc.exited || job.finishing) return;
++  if (job.restarting || proc.restart || run.questions.length || job.backgroundTools.size ||
++      nativeStatus(proc)?.status !== 'busy') return stopProcess(proc);
++  try {
++    if (!job.interruptTimer) {
++      observeEscape(term,proc,job);
++      proc.pty.write('\x1b');
++    }
++    job.stopTimer = setTimeout(() => {
++      if (term.proc === proc && term.job === job && currentRound(term.id) === run && !job.finishing) stopProcess(proc);
++    },3000);
++    job.stopTimer.unref();
++  } catch { stopProcess(proc); }
++}
++
+ function beginJob(term,scope) {
++  const revision = publishedRevision(term.id);
+   const run = startRound(term.id,term.principal,term.client,'shell',randomUUID(),scope,
+     client => client === term.client && !term.disposed && !term.manual && term.proc && !term.proc.killing && !term.proc.exited && !term.proc.restart);
+   const job = {term,scope,run,answers:new Map(),backgroundTools:new Map(),promptIds:new Set(),outcome:'error',
+-    abort:() => stopProcess(term.proc)};
++    revision,abort:() => stopTurn(job)};
+   term.job = job;
+   attachments.set(run.token,term);
+   run.controller.signal.addEventListener('abort',job.abort,{once:true});
+@@ -165,17 +186,18 @@ async function finish(job) {
+   detachGuests(term,run.token);
+   run.controller.signal.removeEventListener('abort',job.abort);
+   for (const reply of job.answers.values()) reply({allow:false,message:'Turn ended'});
+-  const flushUntil = job.outcome === 'stopped' && !run.stopped ? Date.now()+2000 : 0;
++  const interrupted = job.outcome === 'stopped' && (!run.stopped || job.idleAfterEscape);
++  const flushUntil = interrupted ? Date.now()+2000 : 0;
+   job.finishing = finishRound(run,job.outcome,async () => {
+     if (job.nativePromptId && Date.now() < flushUntil && !job.interruptionRecorded) {
+       job.interruptionRecorded = await waitForInterruption(job.scope,job.nativePromptId,flushUntil,
+-        () => !run.stopped && currentRound(term.id) === run,job.idleAfterEscape);
++        () => currentRound(term.id) === run,job.idleAfterEscape);
+     }
+     return syncTranscript(job.scope,{
+       expectUser: Date.now() < flushUntil,
+       expectAssistant: job.outcome === 'completed' && !run.stopped && !!term.proc && !term.proc.exited,
+       lastAssistant:job.lastAssistant, afterPromptId:job.nativePromptId,
+-      stopAtInterruption:job.outcome === 'stopped' && !run.stopped, idleAfterEscape:job.idleAfterEscape
++      stopAtInterruption:interrupted, idleAfterEscape:job.idleAfterEscape
+     });
+   });
+   await job.finishing;
+@@ -183,6 +205,11 @@ async function finish(job) {
+   evictWhenUnused(term);
+ }
+ 
++function retirePrompt(proc,reply,job) {
++  proc.restart = {job,release:() => reply({decision:'block',reason:'Terminal closed'})};
++  stopProcess(proc);
++}
++
+ async function promptHook(term,proc,event,reply,connected) {
+   let job = term.job;
+   const available = () => connected() && !shuttingDown && !term.disposed && term.proc === proc && !proc.killing && !proc.exited;
+@@ -215,7 +242,8 @@ async function promptHook(term,proc,event,reply,connected) {
+     }
+     try {
+       const current = runnable(term.id);
+-      if (current.nativeId !== job.scope.nativeId || current.cwd !== job.scope.cwd) {
++      if (publishedRevision(term.id) !== job.revision || current.nativeId !== job.scope.nativeId ||
++          current.cwd !== job.scope.cwd || (job.scope.resume && (!current.resume || current.offset < job.scope.offset))) {
+         throw Error('SESSION_BINDING_CHANGED');
+       }
+     } catch (e) {
+@@ -242,10 +270,15 @@ async function promptHook(term,proc,event,reply,connected) {
+     reply({});
+     return;
+   }
+-  if (job || currentRound(term.id)) throw Error('RUN_IN_PROGRESS');
++  if (!job && currentRound(term.id)) return retirePrompt(proc,reply);
++  if (job) throw Error('RUN_IN_PROGRESS');
+   // Recheck ownership, archive, migration and the private transcript at the
+   // admission boundary. A pristine app row may still have no native mapping.
+   const scope = runnable(term.id);
++  if (proc.revision !== publishedRevision(term.id)) proc.stale = true;
++  if (proc.required && (!scope.resume || scope.nativeId !== proc.required.nativeId || scope.offset < proc.required.offset)) {
++    throw Error('SESSION_BINDING_CHANGED');
++  }
+   if (!scope.resume && !proc.scope.resume && !proc.stale) scope.nativeId = proc.scope.nativeId;
+   if (!proc.stale && (scope.nativeId !== proc.scope.nativeId || scope.cwd !== proc.scope.cwd)) {
+     throw Error('SESSION_BINDING_CHANGED');
+@@ -259,9 +292,7 @@ async function promptHook(term,proc,event,reply,connected) {
+     // Only this authenticated hook gives us the *submitted* text. Retire
+     // the old reader and resume the canonical transcript before inference.
+     job.prompt = event.prompt;
+-    proc.restart = {job};
+-    reply({decision:'block',reason:'Reloading the updated iGemini conversation.'},() => stopProcess(proc));
+-    return;
++    return retirePrompt(proc,reply,job);
+   }
+   reply({});
+ }
+@@ -385,7 +416,7 @@ function resetReplay(term,scope,manual,proc) {
+ function launch(term,scope,{manual=false,job}={}) {
+   if (term.disposed || shuttingDown) return;
+   const key = manual ? undefined : randomBytes(32).toString('hex');
+-  const proc = {scope,key,offset:scope.offset};
++  const proc = {scope,key,offset:scope.offset,revision:publishedRevision(term.id)};
+   let executable, args;
+   const env = shellEnvironment();
+   delete env.IG_ROUND_PIPE;
+@@ -458,9 +489,13 @@ async function afterExit(term,proc,manual,code) {
+     catch (e) { if (e.code === 'ESRCH') break; throw e; }
+     await delay(40);
+   }
++  proc.restart?.release?.();
+   if (!term.disposed && !shuttingDown && proc.restart?.job === job && job && !job.run.stopped) {
+-    launch(term,job.scope,{job});
+-    return;
++    await verifyResume(job.scope,proc.required);
++    if (!term.disposed && !shuttingDown && !job.run.stopped && currentRound(term.id) === job.run) {
++      launch(term,job.scope,{job});
++      return;
++    }
+   }
+   if (job) await finish(job);
+   if (term.disposed || shuttingDown || manual) { term.dispose(); return; }
+@@ -515,7 +550,10 @@ async function createConsole(key,id,principal,client,cols,rows) {
+         if (!term.job) launch(term,runnable(id));
+       } else if (term.job?.run === run && run) {
+         term.proc.offset = result.offset ?? 0;
++        term.proc.revision = publishedRevision(id);
+       } else if (result.offset !== undefined) {
++        if (run?.scope && result.offset > 0) term.proc.required = {nativeId:run.scope.nativeId,offset:result.offset,
++          anchor:run.scope.anchor ?? (term.proc.required?.nativeId === run.scope.nativeId ? term.proc.required.anchor : undefined)};
+         term.proc.stale = true;
+         // Even an untouched console can have a real startup/menu screen.
+         // Leave it live, with its cursor and draft intact. Observers see the
+@@ -597,6 +635,7 @@ export async function attachConsole(ws,principal,data) {
+     if (!proc || proc.killing || proc.exited) return;
+     if (peer.token && !attachments.has(peer.token)) return;
+     const run = currentRound(id);
++    if (peer.token && run && (run.token !== peer.token || run.questions[0]?.mode !== 'terminal')) return;
+     if (!term.manual && run && (!mayOperate(run,principal,client) || term.job?.run !== run ||
+         run.phase === 'stopping' || (run.phase === 'syncing' && peer.token))) return;
+     const owner = term.offer?.owner ?? term.client;
+diff --git a/server/modules/websocket/services/round-transcript.js b/server/modules/websocket/services/round-transcript.js
+index bb91f26..284dbab 100644
+--- a/server/modules/websocket/services/round-transcript.js
++++ b/server/modules/websocket/services/round-transcript.js
+@@ -98,6 +98,7 @@ function transcriptFile(scope) {
+   return scope.file ? checkPath(scope.file,scope.nativeId) : findFile(scope.nativeId);
+ }
+ 
++const lineStart = Symbol('transcript line start');
+ async function scanTranscript(file,scope,visit) {
+   const handle = await fs.promises.open(file,fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+   try {
+@@ -117,10 +118,13 @@ async function scanTranscript(file,scope,visit) {
+         const line = fragments.length ? Buffer.concat([...fragments,tail]) : tail;
+         fragments = [];
+         start = end+1;
++        const previous = offset;
+         offset = position+start;
+         let record;
+         try { record = JSON.parse(line.toString('utf8')); } catch { continue; }
+-        if (record?.sessionId === scope.nativeId && !record.isSidechain && visit(record)) return offset;
++        if (record?.sessionId !== scope.nativeId || record.isSidechain) continue;
++        record[lineStart] = previous;
++        if (visit(record)) return offset;
+       }
+       if (start < chunk.length) fragments.push(chunk.subarray(start));
+       position += chunk.length;
+@@ -129,6 +133,23 @@ async function scanTranscript(file,scope,visit) {
+   } finally { await handle.close(); }
+ }
+ 
++export async function verifyResume(scope,required) {
++  if (!required) return;
++  if (!scope.resume || scope.nativeId !== required.nativeId || scope.offset < required.offset)
++    throw Error('SESSION_BINDING_CHANGED');
++  const anchor = required.anchor;
++  if (!anchor) return;
++  const linked = new Set();
++  const end = await scanTranscript(transcriptFile(scope),{...scope,offset:anchor.offset},record => {
++    if (!record.uuid) return;
++    if (record[lineStart] === anchor.offset && record.uuid === anchor.uuid) linked.add(record.uuid);
++    else if (linked.has(record.parentUuid ?? record.logicalParentUuid)) linked.add(record.uuid);
++    else if (record[lineStart] >= required.offset && ['user','assistant','attachment','system'].includes(record.type))
++      throw Error('SESSION_BINDING_CHANGED');
++  });
++  if (!linked.has(anchor.uuid) || end < required.offset) throw Error('SESSION_BINDING_CHANGED');
++}
++
+ function startsPrompt(record) {
+   return record.promptId && record.type === 'user' && record.message && !record.interruptedMessageId &&
+     !(Array.isArray(record.message.content) && record.message.content.some(block => block?.type === 'tool_result'));
+@@ -241,7 +262,7 @@ export async function syncTranscript(scope, {expectAssistant=false,expectUser=fa
+   const messages = stopAtInterruption && typeof afterPromptId === 'string' && afterPromptId ? new Map() : null;
+   const early = messages && idleAfterEscape ? earlyInterruptReceipt(afterPromptId) : null;
+   let interrupted = false;
+-  let user = false, assistant = false, userRecorded = false, finalMessage;
++  let user = false, assistant = false, userRecorded = false, finalMessage, anchor;
+   const parts = [];
+   const offset = await scanPrompt(file,scope,afterPromptId,early,(record,leg,receipt) => {
+     interrupted = !!messages && (isNativeInterruption(record,leg.linked,messages) || !!receipt);
+@@ -251,6 +272,7 @@ export async function syncTranscript(scope, {expectAssistant=false,expectUser=fa
+     const text = terminalText(record);
+     if (text) parts.push(record.type+'> '+text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g,''));
+     if (!matches) return;
++    if (record.uuid) anchor = {uuid:record.uuid,offset:record[lineStart]};
+     if (record.type === 'user') {
+       if (!afterPromptId || (startsPrompt(record) && record.promptId === afterPromptId) || interrupted) user = true;
+       if (!record.isMeta && !record.interruptedMessageId && !interrupted &&
+@@ -278,5 +300,6 @@ export async function syncTranscript(scope, {expectAssistant=false,expectUser=fa
+   registerOwnedFile(scope.id,file);
+   getConnection().prepare('UPDATE sessions SET jsonl_path=?, updated_at=CURRENT_TIMESTAMP WHERE session_id=? AND provider_session_id=?')
+     .run(file,scope.id,scope.nativeId);
++  scope.anchor = anchor;
+   return {hasConversation:user && assistant, userRecorded, text:parts.join('\n'),offset};
+ }
+diff --git a/server/modules/websocket/tests/round-transcript-boundary.test.js b/server/modules/websocket/tests/round-transcript-boundary.test.js
+index 9ec60a7..4a5d882 100644
+--- a/server/modules/websocket/tests/round-transcript-boundary.test.js
++++ b/server/modules/websocket/tests/round-transcript-boundary.test.js
+@@ -23,8 +23,8 @@ const deps = new Set(['../../database/index.js','../../database/connection.js',
+ const hooks = registerHooks({resolve(name,context,next) {
+   return context.parentURL === subject.href && deps.has(name) ? {url:stub,shortCircuit:true} : next(name,context);
+ }});
+-let syncTranscript, hasNativeInterruption;
+-try { ({syncTranscript,hasNativeInterruption} = await import(subject.href)); }
++let syncTranscript, hasNativeInterruption, verifyResume;
++try { ({syncTranscript,hasNativeInterruption,verifyResume} = await import(subject.href)); }
+ finally { hooks.deregister(); }
+ const persistence = await import(stub);
+ 
+@@ -60,6 +60,30 @@ function menuTurn() {
+   ];
+ }
+ 
++test('handoff accepts new metadata but not a hook rejection on an older branch',async () => {
++  const {scope,append,file} = fixture();
++  append(user('start','A',null),answer('tip','start','最新回答'));
++  const {offset} = await syncTranscript(scope);
++  const required = {nativeId:scope.nativeId,offset,anchor:scope.anchor};
++  const check = () => verifyResume({...scope,offset:fs.statSync(file).size},required);
++  append({type:'system',subtype:'turn_duration',uuid:'duration',parentUuid:'tip'},{type:'last-prompt'});
++  await check();
++  append({type:'system',subtype:'informational',uuid:'stale',parentUuid:'start'});
++  const before = fs.readFileSync(file);
++  await assert.rejects(check(),/SESSION_BINDING_CHANGED/);
++  assert.deepEqual(fs.readFileSync(file),before);
++});
++
++test('handoff detects a different last answer even at the same file length and session ID',async () => {
++  const {scope,append,file} = fixture();
++  append(user('start','A',null),answer('tip','start','done'));
++  const {offset} = await syncTranscript(scope);
++  const required = {nativeId:scope.nativeId,offset,anchor:scope.anchor};
++  fs.writeFileSync(file,fs.readFileSync(file,'utf8').replace('"tip"','"old"'));
++  assert.equal(fs.statSync(file).size,offset);
++  await assert.rejects(verifyResume({...scope,offset},required),/SESSION_BINDING_CHANGED/);
++});
++
+ test('native prompt ownership follows the parent chain even when the CLI flushes children first',async () => {
+   for (const order of [[0,1,2,3,4,5],[2,0,1,3,4,5],[5,4,3,2,1,0],[0,2,5,3,1,4]]) {
+     const {scope,append,file} = fixture();

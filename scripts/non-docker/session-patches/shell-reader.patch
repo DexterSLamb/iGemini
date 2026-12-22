@@ -1,0 +1,1111 @@
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+index 228828c..c5330c7 100644
+--- a/server/modules/websocket/services/round-shell.js
++++ b/server/modules/websocket/services/round-shell.js
+@@ -592,4 +592,5 @@ export async function attachConsole(ws,principal,data) {
+   }
+   return msg => {
++    if (mirror && msg.type === 'round_terminal_history' && msg.sessionId === id) peer.history?.();
+     if (mirror || (peer.writable && !peer.writable())) return;
+     if (msg.type !== 'resize' && msg.type !== 'input') return;
+diff --git a/server/modules/websocket/services/terminal-checkpoint.js b/server/modules/websocket/services/terminal-checkpoint.js
+index 540f6c3..4365471 100644
+--- a/server/modules/websocket/services/terminal-checkpoint.js
++++ b/server/modules/websocket/services/terminal-checkpoint.js
+@@ -45,4 +45,13 @@ parentPort.on('message', async end => {
+   const data = safe ? serializer.serialize()+cursor : null;
+   const size = data == null ? Infinity : Buffer.byteLength(data);
+-  parentPort.postMessage(size < end && size <= 8*1024*1024 ? {end,cols:terminal.cols,rows:terminal.rows,data,size} : {end});
++  if (size >= end || size > 8*1024*1024) {
++    parentPort.postMessage({end});
++    return;
++  }
++  const snapshot = {end,cols:terminal.cols,rows:terminal.rows,data,size};
++  if (terminal.buffer.active.type === 'normal' && terminal.buffer.active.baseY > 128 && size > 64*1024) {
++    const preview = serializer.serialize({scrollback:72})+cursor;
++    if (Buffer.byteLength(preview) < size/2) snapshot.preview = preview;
++  }
++  parentPort.postMessage(snapshot);
+ });
+diff --git a/server/modules/websocket/services/terminal-delivery.js b/server/modules/websocket/services/terminal-delivery.js
+index 93dd6a5..e8e8077 100644
+--- a/server/modules/websocket/services/terminal-delivery.js
++++ b/server/modules/websocket/services/terminal-delivery.js
+@@ -24,4 +24,8 @@ export function terminalDelivery(term,peer,ws,request) {
+   let busy = false;
+   let ready = false;
++  const reader = peer.mirror && request.reader === 1;
++  let compact = false;
++  let expand = false;
++  let historyEnd = null;
+   function mark(checkpoint = true) {
+     clearTimeout(timer);
+@@ -29,5 +33,5 @@ export function terminalDelivery(term,peer,ws,request) {
+     if (!current() || sent === marked) return;
+     marked = sent;
+-    send(ws,{type:'round_terminal_mark',sessionId,stream,offset:checkpoint ? cursor : null,credit:sent});
++    send(ws,{type:'round_terminal_mark',sessionId,stream,offset:checkpoint && !compact ? cursor : null,credit:sent});
+   }
+   credits.set(ws, data => {
+@@ -76,18 +80,23 @@ export function terminalDelivery(term,peer,ws,request) {
+         if (blocked() && !(await drain())) return;
+         const snapshot = replay.snapshot;
+-        if (snapshot && ((!retained && !cursor) || newerScreen())) {
++        if (snapshot && (expand || (!retained && !cursor) || newerScreen())) {
+           clearTimeout(timer);
+           timer = null;
+-          send(ws,{type:'round_terminal_snapshot',sessionId,cols:snapshot.cols,rows:snapshot.rows});
++          if (expand) historyEnd = replay.bytes;
++          compact = Boolean(reader && !expand && (!ready || compact) && snapshot.preview);
++          const screen = compact ? snapshot.preview : snapshot.data;
++          send(ws,{type:'round_terminal_snapshot',sessionId,cols:snapshot.cols,rows:snapshot.rows,
++            ...(compact && {compact:true}),...(expand && {expanding:true})});
++          expand = false;
+           sent++;
+-          for (let index=0;index<snapshot.data.length;) {
++          for (let index=0;index<screen.length;) {
+             if (blocked() && !(await drain(false))) return;
+-            let end = Math.min(snapshot.data.length,index+16384);
+-            if (end < snapshot.data.length && /[\uD800-\uDBFF]/.test(snapshot.data[end-1])) end--;
+-            const data = snapshot.data.slice(index,end);
++            let end = Math.min(screen.length,index+16384);
++            if (end < screen.length && /[\uD800-\uDBFF]/.test(screen[end-1])) end--;
++            const data = screen.slice(index,end);
+             index = end;
+             send(ws,{type:'output',data});
+             sent += Buffer.byteLength(data);
+-            if (index < snapshot.data.length && sent-marked >= 64*1024) mark(false);
++            if (index < screen.length && sent-marked >= 64*1024) mark(false);
+           }
+           cursor = snapshot.end;
+@@ -99,4 +108,9 @@ export function terminalDelivery(term,peer,ws,request) {
+           send(ws,{type:'round_terminal_ready',sessionId,roundId:peer.token,truncated:false});
+         }
++        if (historyEnd !== null && cursor >= historyEnd) {
++          mark();
++          historyEnd = null;
++          send(ws,{type:'round_terminal_history_ready',sessionId});
++        }
+         if (cursor === replay.bytes) { mark(); return; }
+         await replay.replay(ws,deliver,cursor,ready ? replay.bytes : initialEnd,() =>
+@@ -111,4 +125,9 @@ export function terminalDelivery(term,peer,ws,request) {
+   }
+   send(ws,{type:'round_terminal_mode',sessionId,mode:'claude',retained,mirror:peer.mirror});
++  if (reader) peer.history = () => {
++    if (!current() || !ready || !compact || expand) return;
++    expand = true;
++    void pump();
++  };
+   if (peer.token) send(ws,{type:'round_attached',sessionId,roundId:peer.token});
+   peer.push = frame => {
+diff --git a/server/modules/websocket/tests/round-terminal-replay.test.js b/server/modules/websocket/tests/round-terminal-replay.test.js
+index 6572270..dda74f7 100644
+--- a/server/modules/websocket/tests/round-terminal-replay.test.js
++++ b/server/modules/websocket/tests/round-terminal-replay.test.js
+@@ -73,5 +73,5 @@ async function waitFor(condition) {
+ }
+ 
+-function subscribe(replay,{resume,auto=true,mirror=false}={}) {
++function subscribe(replay,{resume,auto=true,mirror=false,reader}={}) {
+   const frames=[];
+   const peer={token:null,mirror};
+@@ -82,9 +82,52 @@ function subscribe(replay,{resume,auto=true,mirror=false}={}) {
+   },close(){connection.readyState=3;}};
+   const term={id:'fixture',replay,peers:new Map([[connection,peer]])};
+-  const writable=terminalDelivery(term,peer,connection,{resume});
++  const writable=terminalDelivery(term,peer,connection,{resume,reader});
+   return {connection,frames,peer,writable,ready:()=>frames.some(frame=>frame.type==='round_terminal_ready'),
+     output:()=>frames.filter(frame=>frame.type==='output').map(frame=>frame.data).join('')};
+ }
+ 
++for (const cols of [44,140]) test('opt-in read-only preview, bounded delivery and full restore at '+cols+' columns',async context=>{
++  const replay=await fixture(context);
++  replay.append({type:'round_terminal_size',cols,rows:36,sessionId:'fixture'});
++  for (let group=0;group<90;group++) {
++    const data=Array.from({length:100},(_,index)=>String(group*100+index)+': '+'x'.repeat(cols-8)+'\r\n').join('');
++    replay.append({type:'output',data});
++  }
++  await waitFor(()=>replay.snapshot?.end===replay.bytes);
++  const viewer=subscribe(replay,{mirror:true,reader:1});
++  const owner=subscribe(replay,{reader:1});
++  const legacy=subscribe(replay,{mirror:true});
++  await waitFor(()=>viewer.ready() && owner.ready() && legacy.ready());
++  assert.equal(owner.output(),legacy.output());
++  assert.equal(owner.peer.history,undefined);
++  assert.equal(legacy.peer.history,undefined);
++  assert.equal(owner.writable(),true);
++  assert.equal(viewer.writable(),false);
++  assert.ok(viewer.output().includes('8999: '));
++  assert.ok(!viewer.output().includes('1000: '));
++  const previewBytes=Buffer.byteLength(viewer.output());
++  assert.ok(previewBytes<replay.snapshot.size/10);
++  assert.ok(viewer.frames.filter(frame=>frame.type==='round_terminal_mark').every(frame=>frame.offset===null));
++  const partial=viewer.frames.filter(frame=>frame.type==='round_terminal_mark').at(-1);
++  const reconnect=subscribe(replay,{reader:1,resume:partial});
++  await waitFor(reconnect.ready);
++  assert.equal(reconnect.frames[0].retained,false);
++  assert.equal(reconnect.output(),owner.output());
++  assert.ok(reconnect.writable());
++  const added={type:'output',data:'after-checkpoint'};
++  replay.append(added);
++  viewer.peer.push(added);
++  const prior=viewer.frames.length;
++  viewer.peer.history();
++  viewer.peer.history();
++  await waitFor(()=>viewer.frames.some(frame=>frame.type==='round_terminal_history_ready'));
++  assert.equal(viewer.frames.slice(prior).filter(frame=>frame.type==='output').map(frame=>frame.data).join(''),owner.output()+added.data);
++  assert.equal(viewer.frames.filter(frame=>frame.type==='round_terminal_ready').length,1);
++  assert.equal(viewer.frames.filter(frame=>frame.type==='round_terminal_history_ready').length,1);
++  assert.equal(viewer.frames.filter(frame=>frame.type==='round_terminal_mark').at(-1).offset,replay.bytes);
++  assert.equal(viewer.writable(),false);
++  console.log('mirror delivery',{cols,full:replay.snapshot.size,previewBytes});
++});
++
+ test('only advancing credit on the live stream can cover a pong queued behind replay', context => {
+   context.mock.timers.enable({apis:['setInterval']});
+@@ -125,5 +168,6 @@ test('live checkpoint preserves a native menu; a reconnect with the same screen
+   await waitFor(()=>replay.snapshot);
+   const screen=replay.snapshot;
+-  const viewer=subscribe(replay,{mirror:true});
++  const viewer=subscribe(replay,{mirror:true,reader:1});
++  assert.equal(screen.preview,undefined);
+   await waitFor(viewer.ready);
+   assert.equal(viewer.writable(),false);
+diff --git a/src/components/session-rounds/terminalReplay.ts b/src/components/session-rounds/terminalReplay.ts
+index c1f19c5..a33e326 100644
+--- a/src/components/session-rounds/terminalReplay.ts
++++ b/src/components/session-rounds/terminalReplay.ts
+@@ -8,4 +8,14 @@ type Terminal = {
+ const cursors = new WeakMap<Terminal, {sessionId: string; stream: string; offset: number}>();
+ const viewers = new WeakSet<Terminal>();
++type ReaderHistory = { request?: () => void; loading: boolean; onRestore?: () => void };
++const histories = new WeakMap<Terminal, ReaderHistory>();
++export function readerHistory(terminal: Terminal): ReaderHistory {
++  let state = histories.get(terminal);
++  if (!state) {
++    state = { loading: false };
++    histories.set(terminal, state);
++  }
++  return state;
++}
+ export function terminalCursor(terminal: Terminal, id?: string) {
+   const saved = cursors.get(terminal);
+@@ -19,5 +29,5 @@ export const forgetCursor = (terminal: Terminal) => cursors.delete(terminal);
+ export function terminalReplay(sessionId: string, roundId: string | null, terminal: Terminal,
+   current: () => boolean, mode: (manual: boolean) => void, ready: (truncated: boolean, rebuilt: boolean) => void,
+-  acknowledge?: (stream: string, credit: number) => void) {
++  acknowledge?: (stream: string, credit: number) => void, requestHistory?: () => void) {
+   let generation = 0;
+   const invalidate = () => { generation++; forgetCursor(terminal); };
+@@ -43,4 +53,5 @@ export function terminalReplay(sessionId: string, roundId: string | null, termin
+     }
+     if (frame.type === 'round_terminal_mode') {
++      if (!started) histories.delete(terminal);
+       if (frame.mirror === true) viewers.add(terminal);
+       else viewers.delete(terminal);
+@@ -55,5 +66,12 @@ export function terminalReplay(sessionId: string, roundId: string | null, termin
+     } else if (frame.type === 'round_terminal_size' || frame.type === 'round_terminal_snapshot') {
+       invalidate();
+-      if (frame.type === 'round_terminal_snapshot') afterOutput(reset);
++      if (frame.type === 'round_terminal_snapshot') {
++        if (viewing(terminal)) {
++          const history = readerHistory(terminal);
++          history.request = frame.compact === true ? requestHistory : undefined;
++          if (frame.expanding === true) history.loading = true;
++        }
++        afterOutput(reset);
++      }
+       const { cols, rows } = frame;
+       if (typeof cols === 'number' && Number.isInteger(cols) && cols > 0 && cols <= 1000 &&
+@@ -61,4 +79,10 @@ export function terminalReplay(sessionId: string, roundId: string | null, termin
+         afterOutput(() => terminal.resize(cols, rows));
+       }
++    } else if (frame.type === 'round_terminal_history_ready' && viewing(terminal)) {
++      afterOutput(() => {
++        const history = readerHistory(terminal);
++        history.loading = false;
++        history.onRestore?.();
++      });
+     } else if (frame.type === 'round_terminal_ready' && frame.roundId === roundId && (!roundId || attached)) {
+       afterOutput(() => {
+diff --git a/src/components/shell/hooks/useShellConnection.ts b/src/components/shell/hooks/useShellConnection.ts
+index 24cd772..d86b503 100644
+--- a/src/components/shell/hooks/useShellConnection.ts
++++ b/src/components/shell/hooks/useShellConnection.ts
+@@ -216,4 +216,7 @@ export function useShellConnection({
+                   if (socket.readyState === WebSocket.OPEN)
+                     socket.send(JSON.stringify({type: 'round_terminal_ack', stream, credit}));
++                }, () => {
++                  if (isCurrentReplay() && viewing(currentTerminal))
++                    socket.send(JSON.stringify({type:'round_terminal_history', sessionId:id}));
+                 });
+             }
+@@ -230,5 +233,5 @@ export function useShellConnection({
+               forceRestart: attachRoundId ? false : forceRestart,
+               clientId,
+-              ...(replay ? {delivery: 1, resume} : {}),
++              ...(replay ? {delivery: 1, reader: 1, resume} : {}),
+               ...(attachRoundId ? { attach: true, roundId: attachRoundId } : {}),
+             });
+@@ -264,4 +267,5 @@ export function useShellConnection({
+           window.clearInterval(guard);
+           if (socket !== wsRef.current) return;
++          initializedSocket.current = null;
+           if (event.code !== 1000) failures.current = Math.min(failures.current + 1, 6);
+           wsRef.current = null;
+diff --git a/src/components/shell/hooks/useShellRuntime.ts b/src/components/shell/hooks/useShellRuntime.ts
+index 6148df2..9f54927 100644
+--- a/src/components/shell/hooks/useShellRuntime.ts
++++ b/src/components/shell/hooks/useShellRuntime.ts
+@@ -68,4 +68,5 @@ export function useShellRuntime({
+ 
+     wsRef.current = null;
++    initializedSocket.current = null;
+   }, []);
+ 
+@@ -74,5 +75,5 @@ export function useShellRuntime({
+     terminalRef,
+     fitAddonRef,
+-    wsRef,
++    initializedSocket,
+     selectedProject,
+     minimal,
+diff --git a/src/components/shell/hooks/useShellTerminal.ts b/src/components/shell/hooks/useShellTerminal.ts
+index 8366f29..ee10fc4 100644
+--- a/src/components/shell/hooks/useShellTerminal.ts
++++ b/src/components/shell/hooks/useShellTerminal.ts
+@@ -1,3 +1,2 @@
+-import { forgetCursor, viewing } from '../../session-rounds/terminalReplay';
+ import { useCallback, useEffect, useRef, useState } from 'react';
+ import type { MutableRefObject, RefObject } from 'react';
+@@ -10,4 +9,5 @@ import { Terminal } from '@xterm/xterm';
+ import type { Project } from '../../../types/app';
+ import { copyTextToClipboard } from '../../../utils/clipboard';
++import { forgetCursor, viewing } from '../../session-rounds/terminalReplay';
+ import {
+   TERMINAL_INIT_DELAY_MS,
+@@ -80,5 +80,5 @@ type UseShellTerminalOptions = {
+   terminalRef: MutableRefObject<Terminal | null>;
+   fitAddonRef: MutableRefObject<FitAddon | null>;
+-  wsRef: MutableRefObject<WebSocket | null>;
++  initializedSocket: MutableRefObject<WebSocket | null>;
+   selectedProject: Project | null | undefined;
+   minimal: boolean;
+@@ -98,5 +98,5 @@ export function useShellTerminal({
+   terminalRef,
+   fitAddonRef,
+-  wsRef,
++  initializedSocket,
+   selectedProject,
+   minimal,
+@@ -168,4 +168,11 @@ export function useShellTerminal({
+ 
+     nextTerminal.open(terminalContainer);
++    const fitInteractive = () => {
++      const socket = initializedSocket.current;
++      if (!socket || socket.readyState !== WebSocket.OPEN || viewing(nextTerminal) ||
++          terminalRef.current !== nextTerminal || fitAddonRef.current !== nextFitAddon) return;
++      nextFitAddon.fit();
++      sendSocketMessage(socket, { type: 'resize', cols: nextTerminal.cols, rows: nextTerminal.rows });
++    };
+     mobileSelectionRef.current = installMobileTerminalSelection(
+       nextTerminal,
+@@ -175,15 +182,5 @@ export function useShellTerminal({
+           nextTerminal.options.fontSize = fontSize;
+ 
+-          const currentFitAddon = fitAddonRef.current;
+-          if (currentFitAddon && !viewing(nextTerminal)) {
+-            currentFitAddon.fit();
+-            sendSocketMessage(wsRef.current, {
+-              type: 'resize',
+-              cols: nextTerminal.cols,
+-              rows: nextTerminal.rows,
+-            });
+-          } else {
+-            nextTerminal.refresh(0, nextTerminal.rows - 1);
+-          }
++          fitInteractive();
+         },
+       },
+@@ -258,16 +255,5 @@ export function useShellTerminal({
+     });
+ 
+-    const initialFitTimer = window.setTimeout(() => {
+-      if (terminalRef.current !== nextTerminal || fitAddonRef.current !== nextFitAddon) {
+-        return;
+-      }
+-
+-      nextFitAddon.fit();
+-      sendSocketMessage(wsRef.current, {
+-        type: 'resize',
+-        cols: nextTerminal.cols,
+-        rows: nextTerminal.rows,
+-      });
+-    }, TERMINAL_INIT_DELAY_MS);
++    const initialFitTimer = window.setTimeout(fitInteractive, TERMINAL_INIT_DELAY_MS);
+ 
+     setIsInitialized(true);
+@@ -280,18 +266,5 @@ export function useShellTerminal({
+       }
+ 
+-      resizeTimeoutRef.current = window.setTimeout(() => {
+-        const currentFitAddon = fitAddonRef.current;
+-        const currentTerminal = terminalRef.current;
+-        if (!currentFitAddon || !currentTerminal || viewing(currentTerminal)) {
+-          return;
+-        }
+-
+-        currentFitAddon.fit();
+-        sendSocketMessage(wsRef.current, {
+-          type: 'resize',
+-          cols: currentTerminal.cols,
+-          rows: currentTerminal.rows,
+-        });
+-      }, TERMINAL_RESIZE_DELAY_MS);
++      resizeTimeoutRef.current = window.setTimeout(fitInteractive, TERMINAL_RESIZE_DELAY_MS);
+     });
+ 
+@@ -321,5 +294,5 @@ export function useShellTerminal({
+     terminalContainerRef,
+     terminalRef,
+-    wsRef,
++    initializedSocket,
+   ]);
+ 
+diff --git a/src/components/shell/view/Shell.tsx b/src/components/shell/view/Shell.tsx
+index a773b5f..ec52706 100644
+--- a/src/components/shell/view/Shell.tsx
++++ b/src/components/shell/view/Shell.tsx
+@@ -24,4 +24,5 @@ import ShellEmptyState from './subcomponents/ShellEmptyState';
+ import ShellHeader from './subcomponents/ShellHeader';
+ import ShellMinimalView from './subcomponents/ShellMinimalView';
++import TerminalReader from './subcomponents/TerminalReader';
+ import TerminalShortcutsPanel from './subcomponents/TerminalShortcutsPanel';
+ 
+@@ -90,4 +91,5 @@ export default function Shell({
+ 
+   const mirror = Boolean(terminalRef.current && viewing(terminalRef.current));
++  const reading = mirror && inputReady && isConnected && !replayError;
+   const terminalReadOnly = mirror || !inputReady || (!manual && !canInput());
+   useLayoutEffect(() => {
+@@ -310,6 +312,8 @@ export default function Shell({
+           ref={terminalContainerRef}
+           className="h-full w-full focus:outline-none"
+-          style={{ outline: 'none', overflow: mirror ? 'auto' : undefined }}
++          aria-hidden={reading || undefined}
++          style={{ outline: 'none', visibility: reading ? 'hidden' : undefined }}
+         />
++        {reading && terminalRef.current && <TerminalReader terminal={terminalRef.current} />}
+ 
+         {overlayMode && (
+@@ -360,10 +364,10 @@ export default function Shell({
+       </div>
+ 
+-      <TerminalShortcutsPanel
++      {!mirror && <TerminalShortcutsPanel
+         sendInput={sendInput}
+         readOnly={terminalReadOnly}
+         terminalRef={terminalRef}
+         isConnected={isConnected}
+-      />
++      />}
+ 
+     </div>
+diff --git a/src/components/shell/view/subcomponents/TerminalReader.tsx b/src/components/shell/view/subcomponents/TerminalReader.tsx
+new file mode 100644
+index 0000000..029bed9
+--- /dev/null
++++ b/src/components/shell/view/subcomponents/TerminalReader.tsx
+@@ -0,0 +1,322 @@
++import type { IBufferCell, IBufferLine, IMarker, Terminal } from '@xterm/xterm';
++import { useLayoutEffect, useRef } from 'react';
++
++import { TERMINAL_OPTIONS } from '../../constants/constants';
++import { readerHistory } from '../../../session-rounds/terminalReplay';
++
++const theme = TERMINAL_OPTIONS.theme!;
++const palette = [
++  theme.black, theme.red, theme.green, theme.yellow, theme.blue, theme.magenta, theme.cyan, theme.white,
++  theme.brightBlack, theme.brightRed, theme.brightGreen, theme.brightYellow,
++  theme.brightBlue, theme.brightMagenta, theme.brightCyan, theme.brightWhite,
++];
++const levels = [0, 95, 135, 175, 215, 255];
++
++function color(value: number, rgb: boolean) {
++  if (rgb) return '#' + value.toString(16).padStart(6, '0');
++  if (value < 16) return palette[value];
++  if (value >= 232) {
++    const grey = 8 + (value - 232) * 10;
++    return `rgb(${grey},${grey},${grey})`;
++  }
++  const cube = value - 16;
++  return `rgb(${levels[Math.floor(cube / 36)]},${levels[Math.floor(cube / 6) % 6]},${levels[cube % 6]})`;
++}
++
++function style(cell: IBufferCell) {
++  if (cell.isAttributeDefault()) return '';
++  const foreground = cell.isFgDefault() ? theme.foreground : color(cell.getFgColor(), cell.isFgRGB());
++  const background = cell.isBgDefault() ? theme.background : color(cell.getBgColor(), cell.isBgRGB());
++  return [
++    'color:' + (cell.isInverse() ? background : foreground),
++    'background-color:' + (cell.isInverse() ? foreground : background),
++    cell.isBold() && 'font-weight:bold',
++    cell.isItalic() && 'font-style:italic',
++    cell.isDim() && 'opacity:0.6',
++    cell.isUnderline() && 'text-decoration:underline',
++    cell.isStrikethrough() && 'text-decoration:line-through',
++  ].filter(Boolean).join(';');
++}
++
++function renderRow(line: IBufferLine, cell: IBufferCell, columns: number, continued: boolean, skipIndent: boolean) {
++  const row = document.createElement('span');
++  let end = Math.min(columns, line.length);
++  while (end && line.getCell(end - 1, cell) && !cell.getChars() && cell.getWidth()) end--;
++  let text = '';
++  let css = '';
++  const flush = () => {
++    if (!text) return;
++    if (!css) row.append(text);
++    else {
++      const span = document.createElement('span');
++      span.style.cssText = css;
++      span.textContent = text;
++      row.append(span);
++    }
++    text = '';
++  };
++  for (let column = skipIndent ? 2 : 0; column < end; column++) {
++    if (!line.getCell(column, cell) || !cell.getWidth()) continue;
++    const next = style(cell);
++    if (next !== css) {
++      flush();
++      css = next;
++    }
++    text += cell.isInvisible() ? ' '.repeat(cell.getWidth()) : cell.getChars() || ' ';
++  }
++  if (!continued) text = text.trimEnd();
++  flush();
++  return row;
++}
++
++const tableTop = /^┌─+(?:┬─+)+┐$/;
++const tableEdge = /^[├└]─+(?:[┼┴]─+)+[┤┘]$/;
++const tableLine = /^│.*│$/;
++const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}，。？！、：；]/u;
++
++function continuation(previous: IBufferLine | undefined, line: IBufferLine | undefined, cols: number) {
++  if (!previous || !line || line.isWrapped || previous.isWrapped) return false;
++  const text = previous.translateToString(true);
++  const next = line.translateToString(true);
++  if (!/^(?:  |[●⏺] )[\p{L}“「]/u.test(text) || !/^  [\p{L}“「]/u.test(next)) return false;
++  if (/^(?:  )(?:const|let|var|function|return|class|def|import|export|if|for|while)\b/.test(text) ||
++      /[{};=|]| {3}|[。！？.!?:：]$/u.test(text) || /[{};=|]| {3}/.test(next)) return false;
++  const tail = previous.translateToString(true, Math.max(0, cols - 5));
++  if (!tail || (!cjk.test(text) && !text.trim().includes(' '))) return false;
++  return true;
++}
++
++function formatTables(rows: HTMLElement[]) {
++  let start = -1;
++  let columns = 0;
++  let records: string[][] = [];
++  let values: string[] = [];
++  for (let index = 0; index < rows.length; index++) {
++    const text = rows[index].textContent?.trim() || '';
++    if (tableTop.test(text)) {
++      start = index;
++      columns = text.split('┬').length;
++      records = [];
++      values = [];
++    } else if (start >= 0 && tableLine.test(text)) {
++      const parts = text.slice(1, -1).split('│').map(part => part.trim());
++      if (parts.length !== columns) { start = -1; continue; }
++      values = parts.map((part, column) => {
++        const before = values[column] || '';
++        if (!before || !part) return before || part;
++        return before + (cjk.test(before.slice(-1)) || cjk.test(part[0]) ? '' : ' ') + part;
++      });
++    } else if (start >= 0 && values.length && tableEdge.test(text)) {
++      records.push(values);
++      values = [];
++      if (!text.startsWith('└')) continue;
++      const table = document.createElement('table');
++      table.style.cssText = 'width:100%;border-collapse:collapse;white-space:pre-wrap;overflow-wrap:anywhere';
++      table.style.minWidth = columns * 8 + 'ch';
++      for (const record of records) {
++        const row = table.insertRow();
++        for (const value of record) {
++          const cell = row.insertCell();
++          cell.style.cssText = 'padding:0.3em 0.45em;vertical-align:top;border:1px solid ' + theme.brightBlack;
++          cell.textContent = value;
++        }
++      }
++      rows[start].style.cssText = 'display:block;max-width:100%;overflow-x:auto';
++      rows[start].replaceChildren(table);
++      for (let part = start + 1; part <= index; part++) rows[part].replaceChildren();
++      start = -1;
++    } else start = -1;
++  }
++}
++
++function observeScreen(terminal: Terminal, reader: HTMLElement) {
++  const page = 128;
++  const history = readerHistory(terminal);
++  let marker: IMarker | undefined;
++  let historyRows = 0;
++  let timer: number | undefined;
++  let fillFrame: number | undefined;
++  let following = true;
++  let reset = true;
++  let revealOnRestore = false;
++  const canScroll = () => reader.scrollHeight > reader.clientHeight + 2;
++
++  function paint(older = false, restored = false) {
++    if (history.loading) return;
++    const reveal = restored ? revealOnRestore : older && !canScroll();
++    if (restored) revealOnRestore = false;
++    const buffer = terminal.buffer.active;
++    const normal = buffer.type === 'normal';
++    const anchor = reader.scrollTop - reader.scrollHeight;
++    const displayed = reader.childElementCount;
++    if (reset || (normal && (!marker || marker.isDisposed))) {
++      reader.replaceChildren();
++      historyRows = 0;
++      if (!restored) following = true;
++      reset = false;
++    }
++    let start = normal && marker && !marker.isDisposed ? marker.line - historyRows : 0;
++    if (!reader.childElementCount) start = Math.max(0, buffer.baseY - page - (restored ? displayed : 0));
++    const trimTail = following && !older && !restored && fillFrame === undefined;
++    const trim = trimTail && buffer.baseY - start > page * 3 && canScroll()
++      ? buffer.baseY - page * 2 - start : Math.max(0, -start);
++    for (let count = 0; count < trim && reader.firstChild; count++) reader.firstChild.remove();
++    start += trim;
++    const cell = buffer.getNullCell();
++    let end = buffer.length;
++    while (end > buffer.baseY + 1 && !buffer.getLine(end - 1)?.translateToString(true)) end--;
++    const rowAt = (index: number) => {
++      const line = buffer.getLine(index)!;
++      const next = index + 1 < end ? buffer.getLine(index + 1) : undefined;
++      const join = normal && continuation(line, next, terminal.cols);
++      const skip = normal && index > start && continuation(buffer.getLine(index - 1), line, terminal.cols);
++      const row = renderRow(line, cell, terminal.cols, Boolean(next?.isWrapped), skip);
++      if (/^\s*[─━═]{8,}\s*$/u.test(row.textContent || '')) {
++        row.style.cssText = 'display:block;overflow:hidden;white-space:pre;max-width:100%';
++      } else if (next && !next.isWrapped) {
++        if (!join) row.append('\n');
++        else if (!cjk.test(row.textContent?.slice(-1) || '') && !cjk.test(next.translateToString(true,2,3))) row.append(' ');
++      }
++      return row;
++    };
++
++    if (older && start > 0) {
++      const first = Math.max(0, start - page);
++      const extra = start - first;
++      start = first;
++      reader.prepend(...Array.from({length:extra}, () => document.createElement('span')));
++    }
++
++    const stable = normal && marker && !marker.isDisposed ? Math.min(marker.line, buffer.baseY) : start;
++    let changed = trim ? start : Math.max(start, Math.min(stable - 1, start + reader.childElementCount));
++    while (changed > start) {
++      const text = buffer.getLine(changed)?.translateToString(true).trim() || '';
++      if (!tableEdge.test(text) && !tableLine.test(text)) break;
++      changed--;
++    }
++    const renderRange = (first: number, last: number) => {
++      const rows = Array.from({length:last - first}, (_, offset) => rowAt(first + offset));
++      if (normal) formatTables(rows);
++      for (let index = first; index < last; index++) {
++        const row = rows[index - first];
++        const previous = reader.children.item(index - start);
++        if (!previous) reader.append(row);
++        else if (!previous.isEqualNode(row)) previous.replaceWith(row);
++      }
++    };
++    if (older && changed > start) {
++      let boundary = Math.min(changed, start + page + 1);
++      while (boundary < changed) {
++        const text = buffer.getLine(boundary)?.translateToString(true).trim() || '';
++        if (!tableEdge.test(text) && !tableLine.test(text)) break;
++        boundary++;
++      }
++      renderRange(start, boundary);
++    }
++    const prependedTop = older && !reveal ? reader.scrollHeight + anchor : undefined;
++    renderRange(changed, end);
++    while (reader.lastChild && reader.childElementCount > end - start) reader.lastChild.remove();
++    historyRows = buffer.baseY - start;
++    marker?.dispose();
++    marker = normal ? terminal.registerMarker(-buffer.cursorY) : undefined;
++    if (reveal && canScroll()) {
++      following = false;
++      reader.scrollTop = Math.max(0, reader.scrollHeight - reader.clientHeight * 1.5);
++    } else if (following) reader.scrollTop = reader.scrollHeight;
++    else if (prependedTop !== undefined) reader.scrollTop = prependedTop;
++    else if (restored) reader.scrollTop = reader.scrollHeight + anchor;
++    if (older || restored) backfill();
++  }
++
++  function schedule() {
++    if (timer !== undefined) return;
++    timer = window.setTimeout(() => {
++      timer = undefined;
++      paint();
++    }, 80);
++  }
++  function rebuild() {
++    reset = true;
++    schedule();
++  }
++  function scroll() {
++    following = reader.scrollHeight - reader.clientHeight - reader.scrollTop <= 2;
++    if (!following) backfill();
++  }
++  function hasLocalHistory() {
++    return marker !== undefined && !marker.isDisposed && marker.line > historyRows;
++  }
++  function needsHistory() {
++    if (reset || history.loading || terminal.buffer.active.type !== 'normal') return false;
++    if (!history.request && !hasLocalHistory()) return false;
++    return reader.clientHeight > 0 && reader.scrollTop < reader.clientHeight / 2 && (!following || !canScroll());
++  }
++  function backfill() {
++    if (fillFrame !== undefined || !needsHistory()) return;
++    fillFrame = window.requestAnimationFrame(() => {
++      fillFrame = undefined;
++      if (!needsHistory()) return;
++      if (hasLocalHistory()) {
++        paint(true);
++      } else if (history.request) {
++        const request = history.request;
++        history.request = undefined;
++        revealOnRestore = !canScroll();
++        request();
++      }
++    });
++  }
++  const gestures = new AbortController();
++  const passive = { passive: true, signal: gestures.signal };
++  reader.addEventListener('wheel', event => {
++    if (!event.ctrlKey && !event.metaKey && !event.shiftKey && -event.deltaY > Math.abs(event.deltaX)) backfill();
++  }, passive);
++  reader.addEventListener('keydown', event => {
++    if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey &&
++        ['PageUp', 'ArrowUp', 'Home'].includes(event.key)) backfill();
++  }, passive);
++  let touch: Touch | undefined;
++  reader.addEventListener('touchstart', event => {
++    touch = event.touches.length === 1 ? event.touches[0] : undefined;
++  }, passive);
++  reader.addEventListener('touchmove', event => {
++    const point = event.touches[0];
++    if (!touch || event.touches.length !== 1 || point.identifier !== touch.identifier) return;
++    if (point.clientY - touch.clientY > Math.max(12, Math.abs(point.clientX - touch.clientX))) {
++      touch = undefined;
++      backfill();
++    }
++  }, passive);
++  const listeners = [terminal.onWriteParsed(schedule), terminal.onResize(rebuild), terminal.buffer.onBufferChange(rebuild)];
++  history.onRestore = () => {
++    reset = true;
++    paint(false, true);
++  };
++  const observer = new ResizeObserver(() => {
++    if (following) reader.scrollTop = reader.scrollHeight;
++  });
++  observer.observe(reader);
++  reader.addEventListener('scroll', scroll);
++  paint();
++  return () => {
++    history.onRestore = undefined;
++    gestures.abort();
++    reader.removeEventListener('scroll', scroll);
++    observer.disconnect();
++    window.clearTimeout(timer);
++    if (fillFrame !== undefined) window.cancelAnimationFrame(fillFrame);
++    marker?.dispose();
++    listeners.forEach(listener => listener.dispose());
++  };
++}
++
++export default function TerminalReader({ terminal }: { terminal: Terminal }) {
++  const readerRef = useRef<HTMLDivElement>(null);
++  useLayoutEffect(() => {
++    if (readerRef.current) return observeScreen(terminal, readerRef.current);
++  }, [terminal]);
++  return <div ref={readerRef} data-terminal-reader="" tabIndex={0}
++    className="absolute inset-2 select-text overflow-y-auto overscroll-x-contain overscroll-y-none whitespace-pre-wrap [overflow-wrap:anywhere] focus:outline-none"
++    style={{ color: theme.foreground, backgroundColor: theme.background, fontFamily: terminal.options.fontFamily,
++      fontSize: terminal.options.fontSize, lineHeight: 1.3, overflowAnchor: 'none' }} />;
++}
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index 44df141..bdfa3dc 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -204,4 +204,23 @@ test('Android Back: leaving Shell during a turn preserves read-only, history, dr
+ });
+ 
++test('Android Back leaves a mirror without sending terminal controls or losing a draft', async context => {
++  const {page,back,composer,requests,tab,publish,send,sessionId} = await openAndroid(context,{mirrorFirst:true,holdTerminal:true});
++  await composer.fill('unchanged draft');
++  await tab('Shell');
++  const {peer}=await until(()=>requests.find(({frame})=>frame.type==='init'));
++  publish({phase:'running',side:'shell',roundId:'elsewhere',ownerConnected:true,isOwner:false});
++  send(peer,{type:'round_terminal_snapshot',sessionId,cols:140,rows:36,compact:true});
++  send(peer,{type:'output',data:'remote task'});
++  send(peer,{type:'round_terminal_ready',sessionId,roundId:null,truncated:false});
++  await page.locator('[data-terminal-reader]').getByText('remote task').waitFor();
++  assert.equal(await page.locator('.xterm:visible').count(),0);
++  assert.equal(await page.getByRole('button',{name:'Esc',exact:true}).count(),0);
++  await back();
++  await composer.waitFor();
++  assert.equal(await composer.inputValue(),'unchanged draft');
++  assert.equal(await composer.isEditable(),false);
++  assert(!requests.some(({frame})=>['input','resize','chat.send','round.stop','round.takeover'].includes(frame.type)));
++});
++
+ test('Android Back: file editor checks unsaved content before leaving Files', async context => {
+   const {page,back,tab,composer} = await openAndroid(context);
+@@ -399,5 +418,8 @@ test('a phone leaving a desktop mirror restores its own viewport before acceptin
+   send(first.peer,ready);
+   await until(()=>requests.some(({frame})=>frame.type==='round_terminal_ack'));
+-  await until(async()=>await screenWidth()>900);
++  const reader = page.locator('[data-terminal-reader]');
++  await reader.getByText('active task').waitFor();
++  assert(await page.locator('.xterm-screen').evaluate(element=>element.clientWidth>900));
++  assert(await reader.evaluate(el=>el.scrollWidth<=el.clientWidth && el.clientWidth<390));
+   const boundary = requests.length;
+   await page.setViewportSize({width:430,height:780});
+@@ -411,4 +433,5 @@ test('a phone leaving a desktop mirror restores its own viewport before acceptin
+   send(next.peer,ready);
+   await until(()=>requests.some(({frame,peer})=>peer===next.peer && frame.type==='resize' && frame.cols===next.frame.cols));
++  await reader.waitFor({state:'detached'});
+   await until(async()=>await screenWidth()<=430);
+   await page.locator('.xterm:visible textarea').press('q');
+@@ -416,4 +439,218 @@ test('a phone leaving a desktop mirror restores its own viewport before acceptin
+ });
+ 
++test('read-only mirror wraps long desktop rows and joins phone soft wraps without sending input', async context => {
++  for (const phone of [true,false]) {
++    const {page,requests,sessionId,send}=await openApp(context,{holdTerminal:true,mirrorFirst:true});
++    const width=phone?390:1366;
++    await page.setViewportSize({width,height:844});
++    await page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first().click();
++    const first=await until(()=>requests.find(({frame})=>frame.type==='init'));
++    const start=requests.length;
++    const emit=data=>send(first.peer,{type:'output',data});
++    const reader=page.locator('[data-terminal-reader]');
++    const text='中文'.repeat(14)+'ABC  '+ 'abc'.repeat(50)+'end';
++    send(first.peer,{type:'round_terminal_snapshot',sessionId,cols:phone?140:44,rows:phone?54:33});
++    emit('\x1b[32m'+text+'\x1b[0m\r\nactual newline\r\nprocessing 1234\r\x1b[Kcomplete');
++    send(first.peer,{type:'round_terminal_ready',sessionId,roundId:null,truncated:false});
++    await reader.waitFor();
++    const content=()=>reader.textContent();
++    await until(async()=>(await content())?.endsWith('complete'));
++    assert.equal(await content(),text+'\nactual newline\ncomplete');
++    assert(await reader.locator('[style*="color"]').count());
++    assert(await reader.evaluate(el=>el.scrollWidth<=el.clientWidth));
++    assert(await reader.evaluate(el=>el.getBoundingClientRect().width)> (phone?350:800));
++    assert.equal(await page.locator('.xterm:visible').count(),0);
++    await reader.focus();
++    await page.keyboard.type('do not send');
++    await page.keyboard.press('Enter');
++    await page.setViewportSize({width:phone?428:1100,height:712});
++    send(first.peer,{type:'round_terminal_size',sessionId,cols:phone?158:48,rows:37});
++    emit('\x1b[2J\x1b[Hafter-resize\r\n'+Array.from({length:640},(_,index)=>'item-'+index).join('\r\n'));
++    await until(async()=>(await content())?.endsWith('item-639'));
++    assert(await reader.evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight<=2 && el.scrollWidth<=el.clientWidth));
++    await reader.evaluate(el=>{el.scrollTop=0;});
++    await until(async()=>(await reader.evaluate(el=>el.scrollTop))>0);
++    await delay(150);
++    const anchored=await reader.evaluate(el=>el.scrollTop);
++    emit('\r\nlast visible');
++    await until(async()=>(await content())?.endsWith('last visible'));
++    assert.equal(await reader.evaluate(el=>el.scrollTop),anchored);
++    await reader.evaluate(el=>{el.scrollTop=el.scrollHeight;});
++    await delay(120);
++    emit('\r\n\x1b[31m<svg onload=alert(1)>\x1b[0m');
++    await until(async()=>(await content())?.includes('<svg onload=alert(1)>'));
++    assert.equal(await reader.locator('svg').count(),0);
++    assert(await reader.evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight<=2));
++    emit('\x1b[?1049h\x1b[2J\x1b[Halt');
++    await until(async()=>(await content())==='alt');
++    emit('\x1b[?1049l');
++    await until(async()=>(await content())?.includes('last visible'));
++    assert(!requests.slice(start).some(({frame})=>['input','resize','round.stop','round.takeover'].includes(frame.type)));
++  }
++});
++
++for (const phone of [true,false]) test('reader restores history once without flashing or resizing, viewer phone='+phone,async context=>{
++  const {page,requests,sessionId,send}=await openApp(context,{holdTerminal:true,mirrorFirst:true});
++  await page.setViewportSize({width:phone?390:1366,height:844});
++  await page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first().click();
++  const {peer,frame}=await until(()=>requests.find(({frame})=>frame.type==='init'));
++  assert.equal(frame.reader,1);
++  const snapshot={type:'round_terminal_snapshot',sessionId,cols:phone?140:44,rows:36};
++  const emit=data=>send(peer,{type:'output',data});
++  const reader=page.locator('[data-terminal-reader]');
++  const recent=Array.from({length:90},(_,index)=>'recent-'+index+'\r\n').join('');
++  const answer=[
++    '  这段测试用于核对终端换行和表格的布局。每个'+(phone?'窗口':'\r\n  窗口')+'都按本地宽度阅读。',
++    '  const message = "keep";','  return message;',
++    '  ┌────────┬─────────┬─────────────────┐','  │ Sample │ done    │ output of the   │',
++    '  │        │         │ first phase     │','  └────────┴─────────┴─────────────────┘',
++    '─'.repeat(snapshot.cols-1),'last prompt'
++  ].join('\r\n');
++  send(peer,{...snapshot,compact:true});
++  emit(recent+answer);
++  send(peer,{type:'round_terminal_ready',sessionId,roundId:null,truncated:false});
++  await reader.waitFor();
++  assert.match(await reader.textContent(),/每个窗口/);
++  assert.match(await reader.textContent(),/keep";\n  return message;/);
++  assert.deepEqual(await reader.locator('td').allTextContents(),['Sample','done','output of the first phase']);
++  assert(await reader.evaluate(el=>el.scrollWidth<=el.clientWidth));
++  const history=()=>requests.filter(({frame})=>frame.type==='round_terminal_history');
++  assert.equal(history().length,0);
++  await reader.evaluate(el=>{el.scrollTop=0;});
++  await until(()=>history().length===1);
++  const before=await reader.textContent();
++  send(peer,{...snapshot,expanding:true});
++  emit(Array.from({length:160},(_,index)=>'previous-'+index+'\r\n').join(''));
++  await delay(150);
++  assert.equal(await reader.textContent(),before);
++  emit(recent+answer);
++  send(peer,{type:'round_terminal_history_ready',sessionId});
++  await until(async()=>(await reader.textContent()).includes('previous-159'));
++  assert.equal((await reader.textContent()).split('recent-89').length,2);
++  assert(await reader.evaluate(el=>el.scrollTop>0));
++  assert.equal(history().length,1);
++  assert(!requests.some(({frame})=>['input','resize','round.stop','round.takeover'].includes(frame.type)));
++});
++
++for (const gesture of ['wheel','PageUp','touch']) test('short mirror requests history only on upward intent: '+gesture,async context=>{
++  const {page,requests,sessionId,send}=await openApp(context,{holdTerminal:true,mirrorFirst:true});
++  await page.setViewportSize({width:1920,height:1080});
++  await page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first().click();
++  const {peer}=await until(()=>requests.find(({frame})=>frame.type==='init'));
++  const snapshot={type:'round_terminal_snapshot',sessionId,cols:44,rows:36};
++  const recent=('a long line of terminal output. '.repeat(10)+'\r\n').repeat(13)+'LAST';
++  const history=()=>requests.filter(({frame})=>frame.type==='round_terminal_history');
++  send(peer,{...snapshot,compact:true});
++  send(peer,{type:'output',data:recent});
++  send(peer,{type:'round_terminal_ready',sessionId,roundId:null,truncated:false});
++  const reader=page.locator('[data-terminal-reader]');
++  await reader.waitFor();
++  await until(async()=>(await reader.textContent()).endsWith('LAST'));
++  assert(await reader.evaluate(el=>el.scrollHeight===el.clientHeight));
++  await reader.focus();
++  await reader.hover();
++  await page.mouse.wheel(0,300);
++  await page.keyboard.press('PageDown');
++  await reader.dispatchEvent('wheel',{deltaY:-100,ctrlKey:true});
++  await delay(100);
++  assert.equal(history().length,0);
++  if (gesture==='wheel') await page.mouse.wheel(0,-300);
++  else if (gesture==='PageUp') await page.keyboard.press(gesture);
++  else await reader.evaluate(el=>{
++    for (const [type,clientY] of [['touchstart',100],['touchmove',145]]) {
++      const point=new Touch({identifier:1,target:el,clientX:40,clientY});
++      el.dispatchEvent(new TouchEvent(type,{touches:[point]}));
++    }
++  });
++  await until(()=>history().length===1);
++  await page.keyboard.press('PageUp');
++  send(peer,{...snapshot,expanding:true});
++  const older=Array.from({length:160},(_,index)=>'previous-'+index+'\r\n').join('');
++  send(peer,{type:'output',data:older+recent});
++  send(peer,{type:'round_terminal_history_ready',sessionId});
++  await until(async()=>reader.evaluate(el=>el.scrollTop>0 && el.scrollTop+el.clientHeight<el.scrollHeight));
++  assert.equal((await reader.textContent()).split('previous-159').length,2);
++  assert.equal((await reader.textContent()).split('LAST').length,2);
++  assert.equal(history().length,1);
++  assert(!requests.some(({frame})=>['input','resize','round.stop','round.takeover'].includes(frame.type)));
++});
++
++for (const [width,height,cols] of [[1920,1080,44],[1366,768,44],[390,844,140],[3840,2160,24]]) {
++  test('continuous mirror history keeps the reading position at '+width,async context=>{
++    const {default:Headless}=await import('@xterm/headless');
++    const {default:Serialize}=await import('@xterm/addon-serialize');
++    const terminal=new Headless.Terminal({allowProposedApi:true,cols,rows:36,scrollback:10000,convertEol:true});
++    context.after(()=>terminal.dispose());
++    const serializer=new Serialize.SerializeAddon();
++    terminal.loadAddon(serializer);
++    const lines=Array.from({length:400},(_,index)=>'Record '+index+' - '+'a long line of terminal output. '.repeat(10).trimEnd());
++    lines.push('LAST');
++    await new Promise(done=>terminal.write(lines.join('\r\n'),done));
++    const preview=serializer.serialize({scrollback:72});
++    const full=serializer.serialize();
++    assert(full.length>65536 && preview.length<full.length/2);
++    const {page,requests,sessionId,send}=await openApp(context,{holdTerminal:true,mirrorFirst:true});
++    await page.setViewportSize({width,height});
++    await page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first().click();
++    const {peer}=await until(()=>requests.find(({frame})=>frame.type==='init'));
++    const history=()=>requests.filter(({frame})=>frame.type==='round_terminal_history').length;
++    const snapshot={type:'round_terminal_snapshot',sessionId,cols,rows:36};
++    const emit=data=>send(peer,{type:'output',data});
++    send(peer,{...snapshot,compact:true});
++    emit(preview);
++    send(peer,{type:'round_terminal_ready',sessionId,roundId:null,truncated:false});
++    const reader=page.locator('[data-terminal-reader]');
++    await until(async()=>(await reader.textContent()).endsWith('LAST'));
++    await reader.hover();
++    assert.equal(history(),0);
++    if (width===1920) assert(await reader.evaluate(el=>el.scrollHeight===el.clientHeight));
++    await page.mouse.wheel(0,-40000);
++    await until(()=>history()===1);
++    send(peer,{...snapshot,expanding:true});
++    for (let offset=0;offset<full.length;offset+=16384) emit(full.slice(offset,offset+16384));
++    send(peer,{type:'round_terminal_history_ready',sessionId});
++    const streaming=width===3840 ? setInterval(()=>emit('\r\x1b[2KLAST'),25) : undefined;
++    try {
++      await until(()=>reader.evaluate(el=>el.childElementCount>200 && el.scrollTop>=el.clientHeight/2-1));
++    } finally {
++      clearInterval(streaming);
++    }
++    const movement=await reader.evaluate(async el=>{
++      const waitForPage=async count=>{
++        for (let frame=0;frame<30;frame++) {
++          await new Promise(done=>requestAnimationFrame(done));
++          if (el.childElementCount>count) return;
++        }
++        throw Error('No earlier rows at scrollTop='+el.scrollTop+', rendered='+count);
++      };
++      const count=el.childElementCount;
++      el.scrollTop=Math.floor(el.clientHeight/3);
++      const middle=el.getBoundingClientRect().top+el.clientHeight/2;
++      const anchor=Array.from(el.children).find(row=>row.getBoundingClientRect().bottom>middle);
++      const before=anchor.getBoundingClientRect().top;
++      await waitForPage(count);
++      const drift=Math.abs(anchor.getBoundingClientRect().top-before);
++      while (!el.textContent.startsWith('Record 0 -')) {
++        const previous=el.childElementCount;
++        if (previous>10036) throw Error('Rendered beyond terminal scrollback');
++        el.scrollTop=0;
++        await waitForPage(previous);
++      }
++      el.scrollTop=0;
++      return drift;
++    });
++    assert(movement<=2,'reading position moved '+movement+'px');
++    await reader.focus();
++    await page.keyboard.press('PageUp');
++    await page.mouse.wheel(0,-500);
++    await delay(100);
++    const contents=await reader.textContent();
++    assert.equal(contents.length,lines.join('\n').length);
++    assert(contents===lines.join('\n'),'terminal lines lost, duplicated or reordered');
++    assert.equal(history(),1);
++    assert(!requests.some(({frame})=>['input','resize','round.stop','round.takeover'].includes(frame.type)));
++  });
++}
++
+ test('an unversioned response never unlocks a published turn; a successful retry does',async context=>{
+   const app=await openApp(context);
+diff --git a/tests/session-round-ui/live.mjs b/tests/session-round-ui/live.mjs
+index 8b9e5c0..8bb42a5 100644
+--- a/tests/session-round-ui/live.mjs
++++ b/tests/session-round-ui/live.mjs
+@@ -193,5 +193,5 @@ const readTurn = (kind,stage='CHAT') => [
+   ['tool_result',[stage+'-TOOL-'+kind]], ['text',[stage+'-REPLY-'+kind]],
+ ];
+-async function windowFor(id,mobile=false) {
++async function windowFor(id,mobile=false,watching=false) {
+   const viewport = mobile ? {width:390,height:840} : {width:1500,height:970};
+   const context = await browser.newContext({viewport,isMobile:mobile,hasTouch:mobile,serviceWorkers:'block'});
+@@ -232,5 +232,5 @@ async function windowFor(id,mobile=false) {
+   });
+   await page.goto(id ? origin + '/session/' + id : origin);
+-  if (id && !mobile) {
++  if (id && !mobile && !watching) {
+     const observe=await until(()=>frames.find(f=>f.type==='round.observe' && f.sessionId===id && f.side==='chat'),
+       'chat observed the requested app session');
+@@ -272,11 +272,12 @@ async function testLongShell() {
+   const task = 'NATIVE-HOLD-'+randomUUID();
+   const release = hold(task);
+-  const owner = await windowFor(id);
++  const mobileOwner = process.argv.includes('--phone-owner');
++  const owner = await windowFor(id,mobileOwner);
+   const page = owner.page;
+   latestShell = page;
+   const state = view => view.received.findLast(frame=>frame.kind==='round_state' && frame.sessionId===id);
+   const shellTab = target => target.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first();
+-  const chatTab = page.getByRole('button',{name:'Chat',exact:true});
+-  let phone;
++  const chatTab = page.getByRole('button').filter({hasText:/^Chat$/,visible:true}).first();
++  let viewer;
+   try {
+     await shellTab(page).click();
+@@ -291,6 +292,13 @@ async function testLongShell() {
+     const restored = async (view,edge,mirror) => {
+       await until(()=>view.received.slice(edge).some(frame=>frame.type==='round_terminal_ready'),'replay ready',55000);
+-      await until(()=>tty(view.page).evaluate(element=>!element.closest('[inert]')),'parsed terminal',55000);
+-      await until(async()=>(await screen(view.page)).includes(task.slice(0,21)),'live task on screen');
++      if (mirror) {
++        const reader=view.page.locator('[data-terminal-reader]');
++        await reader.waitFor({timeout:55000});
++        await until(async()=>(await reader.textContent()).includes(task.slice(0,21)),'live task on mirror');
++        assert(await reader.evaluate(el=>el.scrollWidth<=el.clientWidth));
++      } else {
++        await until(()=>tty(view.page).evaluate(element=>!element.closest('[inert]')),'parsed terminal',55000);
++        await until(async()=>(await screen(view.page)).includes(task.slice(0,21)),'live task on screen');
++      }
+       assert.equal(view.received.slice(edge).find(frame=>frame.type==='round_terminal_mode')?.mirror,mirror);
+       assert.equal(activePid(id,token),pid);
+@@ -306,26 +314,27 @@ async function testLongShell() {
+     await restored(owner,dropped,false);
+ 
+-    phone = await windowFor(id,true);
+-    await shellTab(phone.page).tap();
+-    await restored(phone,0,true);
+-    assert.equal(phone.frames.filter(frame=>frame.type==='init').length,1);
+-    assert.equal(state(phone).isOwner,false);
+-    const before = phone.frames.length;
+-    await tty(phone.page).focus();
+-    await phone.page.keyboard.type('NOT-WRITABLE');
+-    await phone.page.keyboard.press('Enter');
+-    await phone.page.setViewportSize({width:430,height:780});
++    viewer = await windowFor(id,!mobileOwner,true);
++    if (mobileOwner) await shellTab(viewer.page).click();
++    else await shellTab(viewer.page).tap();
++    await restored(viewer,0,true);
++    assert.equal(viewer.frames.filter(frame=>frame.type==='init').length,1);
++    assert.equal(state(viewer).isOwner,false);
++    const before = viewer.frames.length;
++    await viewer.page.locator('[data-terminal-reader]').focus();
++    await viewer.page.keyboard.type('NOT-WRITABLE');
++    await viewer.page.keyboard.press('Enter');
++    await viewer.page.setViewportSize(mobileOwner ? {width:1230,height:870} : {width:430,height:780});
+     await delay(350);
+-    assert(!phone.frames.slice(before).some(frame=>frame.type==='input' || frame.type==='resize'));
+-    const boundary = phone.received.length;
++    assert(!viewer.frames.slice(before).some(frame=>frame.type==='input' || frame.type==='resize'));
++    const boundary = viewer.received.length;
+     release();
+     await until(()=>state(owner)?.phase==='idle' && state(owner).outcome==='completed','Shell committed');
+-    await until(()=>phone.received.slice(boundary).some(frame=>frame.type==='round_terminal_mode' && frame.mirror===false),'mirror ended');
+-    await nativeReady(phone.page,until);
+-    await until(()=>phone.page.locator('.xterm:visible').evaluate(element=>
++    await until(()=>viewer.received.slice(boundary).some(frame=>frame.type==='round_terminal_mode' && frame.mirror===false),'mirror ended');
++    await nativeReady(viewer.page,until);
++    await until(()=>viewer.page.locator('.xterm:visible').evaluate(element=>
+       element.querySelector('.xterm-screen').clientWidth<=element.parentElement.clientWidth),'local terminal width');
+-    await tty(phone.page).press('q');
+-    await until(()=>phone.frames.slice(before).some(frame=>frame.type==='input' && frame.data==='q'),'local first key');
+-    await tty(phone.page).press('Backspace');
++    await tty(viewer.page).press('q');
++    await until(()=>viewer.frames.slice(before).some(frame=>frame.type==='input' && frame.data==='q'),'local first key');
++    await tty(viewer.page).press('Backspace');
+     await chatTab.click();
+     await page.getByText('CONFIRMED '+task,{exact:true}).first().waitFor();
+@@ -339,8 +348,8 @@ async function testLongShell() {
+     assert.equal(calls.get(task),1);
+     assert.equal(calls.get(follow),1);
+-    results.push({longShell:'450 turns, reconnect, mobile mirror, first key and bidirectional continuation'});
++    results.push({mobileOwner,longShell:'450 turns, reconnect, read-only mirror, first key and bidirectional continuation'});
+   } finally {
+     release();
+-    await phone?.context.close();
++    await viewer?.context.close();
+     await owner.context.close();
+   }

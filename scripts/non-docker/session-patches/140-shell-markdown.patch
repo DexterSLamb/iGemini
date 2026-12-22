@@ -1,0 +1,96 @@
+diff --git a/src/components/session-rounds/ShellAnswer.tsx b/src/components/session-rounds/ShellAnswer.tsx
+new file mode 100644
+index 0000000..eab8051
+--- /dev/null
++++ b/src/components/session-rounds/ShellAnswer.tsx
+@@ -0,0 +1,24 @@
++import { memo } from 'react';
++import ReactMarkdown, { type Components } from 'react-markdown';
++import remarkGfm from 'remark-gfm';
++import remarkMath from 'remark-math';
++import rehypeKatex from 'rehype-katex';
++import { normalizeInlineCodeFences } from '../chat/utils/chatFormatting';
++
++const components: Components = {
++  a: ({ href, children }) => href && /^(https?:\/\/|mailto:)/i.test(href)
++    ? <a href={href} target="_blank" rel="noopener noreferrer" className="text-blue-600 dark:text-blue-400">{children}</a>
++    : <>{children}</>,
++  img: ({ alt }) => <>{alt}</>,
++  table: ({ children }) => <div className="max-w-full overflow-x-auto"><table className="my-1">{children}</table></div>,
++  pre: ({ children }) => <pre className="my-1 max-w-full overflow-x-auto whitespace-pre p-2">{children}</pre>,
++};
++
++export const ShellAnswer = memo(function ShellAnswer({ text }: { text?: string }) {
++  return <div dir="auto" className="prose prose-sm prose-gray min-w-0 max-w-none dark:prose-invert [overflow-wrap:anywhere] [&_.katex-display]:overflow-x-auto"
++    style={{ fontSize: 'inherit', lineHeight: 'inherit' }}>
++    <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={components}>
++      {normalizeInlineCodeFences(text ?? '')}
++    </ReactMarkdown>
++  </div>;
++});
+diff --git a/src/components/session-rounds/ShellHistory.tsx b/src/components/session-rounds/ShellHistory.tsx
+index c96da51..63611cc 100644
+--- a/src/components/session-rounds/ShellHistory.tsx
++++ b/src/components/session-rounds/ShellHistory.tsx
+@@ -6,9 +6,14 @@ import type { NormalizedMessage } from '../../stores/useSessionStore';
+ import type { RoundObserver, RoundState } from './roundObserver';
+ import { Button } from '../../shared/view/ui/Button';
+ import { Dialog, DialogContent, DialogTrigger } from '../../shared/view/ui/Dialog';
++import { ShellAnswer } from './ShellAnswer';
+ 
+ const visibleKinds = new Set(['text', 'tool_use', 'tool_result', 'error']);
+ 
++function isAnswer(message: NormalizedMessage) {
++  return message.kind === 'text' && message.role === 'assistant' && !message.isLocalCommand && !message.isLocalCommandStdout;
++}
++
+ function row(message: NormalizedMessage, t: TFunction) {
+   if (message.kind === 'tool_use') return [message.toolName || t('round.tool'), JSON.stringify(message.toolInput, null, 2)];
+   if (message.kind === 'tool_result') return [t('round.toolResult'), message.toolResult?.content ?? message.content];
+@@ -40,7 +45,8 @@ export function ShellTranscript({ messages, compact = false }: { messages: Norma
+       return entry && <div key={message.id} data-message-kind={message.kind}
+         className={compact ? "grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-2" : undefined}>
+         <strong>{entry[0]}</strong>
+-        <pre className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{entry[1]}</pre>
++        {isAnswer(message) ? <ShellAnswer text={entry[1]} />
++          : <pre className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{entry[1]}</pre>}
+       </div>;
+     })}
+   </div>;
+diff --git a/src/components/session-rounds/roundObserver.test.tsx b/src/components/session-rounds/roundObserver.test.tsx
+index ba63331..135954e 100644
+--- a/src/components/session-rounds/roundObserver.test.tsx
++++ b/src/components/session-rounds/roundObserver.test.tsx
+@@ -292,6 +292,32 @@ test('the Shell transcript renders persisted user, tool, and assistant records a
+   assert.ok(html.indexOf('recorded result') < html.indexOf('&lt;answer&gt;'));
+ });
+ 
++test('Shell history and peer turns render assistant Markdown but preserve literal input and output', () => {
++  const messages = [
++    {id:'user', kind:'text', role:'user', content:'**literal user**'},
++    {id:'tool', kind:'tool_result', content:'**literal tool**'},
++    {id:'local', kind:'text', role:'assistant', isLocalCommandStdout:true, content:'**literal stdout**'},
++    {id:'error', kind:'error', content:'**literal error**'},
++    {id:'answer', kind:'text', role:'assistant', content:[
++      '**结论**：用 `--help`', '', '- first', '- second', '',
++      '| 状态 |', '| --- |', '| 通过 |', '',
++      '```txt', '**literal code**', '```', '',
++      '[说明](https://example.org/) ![图例](https://example.org/diagram.png) <button>raw</button>',
++    ].join('\n')},
++  ] as NormalizedMessage[];
++  for (const compact of [false,true]) {
++    const html = localized(<ShellTranscript compact={compact} messages={messages} />);
++    assert.match(html, /<strong>结论<\/strong>/);
++    assert.match(html, /<code[^>]*>--help<\/code>/);
++    assert.match(html, /<li>first<\/li>/);
++    assert.match(html, /<table/);
++    assert.match(html, /href="https:\/\/example\.org\//);
++    assert.match(html, /图例/);
++    assert.doesNotMatch(html, /<img|<button/);
++    for (const name of ['user','tool','stdout','error','code']) assert.ok(html.includes('**literal '+name+'**'));
++  }
++});
++
+ test('the remote turn contains only the new prompt, tool use, tool result, and answer across reconnects', () => {
+   const messages = [
+     { id: 'a', kind: 'text', role: 'user', content: 'old question' },

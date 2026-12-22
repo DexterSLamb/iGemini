@@ -1,0 +1,1334 @@
+diff --git a/server/modules/websocket/services/native-queue.js b/server/modules/websocket/services/native-queue.js
+index ee1e433..723cd73 100644
+--- a/server/modules/websocket/services/native-queue.js
++++ b/server/modules/websocket/services/native-queue.js
+@@ -32,7 +32,7 @@ function receipt(record) {
+   return 'prompt:'+record.promptId;
+ }
+ 
+-export async function queuedNative(scope) {
++export async function queuedNative(scope, strict = false) {
+   const {nativeId,offset} = scope;
+   if (!nativeId || !Number.isSafeInteger(offset) || offset < 0) throw Error('Invalid native queue scope');
+   const file = await transcript(scope);
+@@ -52,7 +52,7 @@ export async function queuedNative(scope) {
+       tail = lines.pop();
+       for (const line of lines) {
+         let record;
+-        try { record = JSON.parse(line); } catch { continue; }
++        try { record = JSON.parse(line); } catch { if (strict) return true; continue; }
+         if (record?.sessionId !== nativeId || record.isSidechain) continue;
+         if (record.type === 'queue-operation') {
+           switch (record.operation) {
+@@ -63,6 +63,7 @@ export async function queuedNative(scope) {
+               break;
+             case 'remove': if (waiting) waiting--; break;
+             case 'clear': waiting = 0; break;
++            default: if (strict) return true;
+           }
+           continue;
+         }
+@@ -72,6 +73,12 @@ export async function queuedNative(scope) {
+         if (dispatched) dispatched--;
+       }
+     }
++    if (strict) {
++      const latest = await handle.stat();
++      const current = await fs.promises.lstat(file);
++      if (tail || stat.size !== latest.size || stat.mtimeMs !== latest.mtimeMs ||
++          current.dev !== stat.dev || current.ino !== stat.ino || current.nlink !== 1) return true;
++    }
+     return waiting + dispatched > 0;
+   } finally {
+     await handle.close();
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+index 0e00281..27c7b53 100644
+--- a/server/modules/websocket/services/round-shell.js
++++ b/server/modules/websocket/services/round-shell.js
+@@ -11,11 +11,11 @@ import pty from 'node-pty';
+ import { shellEnvironment } from './shell-environment.js';
+ import { resolveClaudeCodeExecutablePath } from '../../../shared/claude-cli-path.js';
+ import { answered, ask, claimShell, shellControl, closeStartupOffer, currentRound, finishRound, mayContinueShell, mayOperate, observe,
+-  offerStartupTerminal, publishedRevision, reserveShellSubmit, roundEvents, startRound, validateClient, workerStarted } from './session-rounds.js';
++  offerStartupTerminal, publishedRevision, releaseShell, canRetireShell, reserveShellSubmit, roundEvents, startRound, validateClient, workerStarted } from './session-rounds.js';
+ import { runnable, bindNative, syncTranscript, hasNativeInterruption, verifyResume } from './round-transcript.js';
+ import { send } from './round-protocol.js';
+ import { terminalDelivery } from './terminal-delivery.js';
+-import { ManualTerminalReplay, TurnTerminalReplay } from './round-terminal-replay.js';
++import { TurnTerminalReplay } from './round-terminal-replay.js';
+ import { claudeArgs, mainSessionEvent, shellToolHook } from './round-shell-hooks.js';
+ import { privateConfigRoot } from '../../session-copies/ownership.js';
+ import { consumeBackgroundWake } from './round-shell-input.js';
+@@ -23,6 +23,7 @@ import { followShell } from './shell-follow.js';
+ import { sharedShell } from './shared-control.js';
+ import { createShellRelay } from './shell-relay.js';
+ import { queuedNative } from './native-queue.js';
++import { noteInput, confirmInput, safeToRetire, shellIdleMs } from './shell-idle.js';
+ 
+ const consoles = new Map();
+ const attachments = new Map();
+@@ -169,7 +170,7 @@ function stopTurn(job) {
+ function beginJob(term,scope,ticket) {
+   const revision = publishedRevision(term.id);
+   const run = startRound(term.id,term.principal,term.client,'shell',randomUUID(),scope,
+-    client => client === term.client && !term.disposed && !term.manual && term.proc && !term.proc.killing && !term.proc.exited && !term.proc.restart,
++    client => client === term.client && !term.disposed && term.proc && !term.proc.killing && !term.proc.exited && !term.proc.restart,
+     undefined,ticket);
+   const job = {term,scope,run,answers:new Map(),backgroundTools:new Map(),promptIds:new Set(),outcome:'error',
+     revision,abort:() => stopTurn(job)};
+@@ -368,13 +369,18 @@ function handleHook(term,proc,event,reply,connected) {
+     return;
+   }
+   if (name === 'SessionStart') {
++    proc.started = true;
+     clearOffer(term);
+   }
+   if (name === 'UserPromptSubmit') {
+     const previous = term.job;
+     const ticket = term.shared && previous && !previous.restarting && event.prompt_id && !previous.promptIds.has(event.prompt_id)
+       ? reserveShellSubmit(previous.run) : null;
+-    void promptHook(term,proc,event,reply,connected,ticket)
++    const respond = (response,after) => {
++      if (response.decision !== 'block' && connected()) confirmInput(proc,event);
++      reply(response,after);
++    };
++    void promptHook(term,proc,event,respond,connected,ticket)
+       .catch(error => reply({decision:'block',reason:error.message}))
+       .finally(() => ticket?.release());
+     return;
+@@ -431,6 +437,7 @@ function controlPipe(term,socket) {
+       if (data.role === 'native-child' && process.platform === 'win32' && proc.inputFile &&
+           !proc.nativePid && Number.isSafeInteger(data.pid) && data.pid > 0) {
+         proc.nativePid = data.pid;
++        proc.nativeLink = socket;
+         if (term.job) workerStarted(term.job.run,data.pid);
+         socket.write('{"ready":true}\n');
+         return;
+@@ -459,21 +466,21 @@ function retireReplay(term) {
+     closed.then(() => term.retiring.delete(closed));
+   }
+ }
+-function resetReplay(term,scope,manual,proc) {
++function resetReplay(term,scope,proc) {
+   const initial = !term.replay;
+   for (const [ws,peer] of term.peers) {
+     if (peer.mirror && !term.shared) ws.close(1000,'Terminal changed');
+     if (peer.push) { peer.release(); peer.push = null; peer.writable = null; peer.pending = null; }
+   }
+   retireReplay(term);
+-  term.replay = manual ? new ManualTerminalReplay() : new TurnTerminalReplay(term.directory,randomUUID(),paused => {
++  term.replay = new TurnTerminalReplay(term.directory,randomUUID(),paused => {
+     if (term.proc !== proc || term.disposed || proc.exited) return;
+     if (paused) proc.pty.pause();
+     else proc.pty.resume();
+   });
+   term.replayFailed = false;
+   for (const [ws,peer] of term.peers) {
+-    if (!manual && peer.delivery && (term.shared || !peer.mirror) && ws.readyState === 1)
++    if (peer.delivery && (term.shared || !peer.mirror) && ws.readyState === 1)
+       peer.writable = terminalDelivery(term,peer,ws,{});
+   }
+   // Drop old alternate screens, including the previous process's mouse and
+@@ -485,25 +492,17 @@ function resetReplay(term,scope,manual,proc) {
+   record(term,{type:'round_terminal_size',sessionId:term.id,cols:term.cols,rows:term.rows});
+   updateControl(term);
+ }
+-function launch(term,scope,{manual=false,job}={}) {
++function launch(term,scope,{job}={}) {
+   if (term.disposed || shuttingDown) return;
+-  const key = manual ? undefined : randomBytes(32).toString('hex');
+-  const proc = {scope,key,offset:scope.offset,revision:publishedRevision(term.id)};
+-  let executable, args;
+-  const env = term.shared && !manual ? {...term.env} : shellEnvironment();
+-  delete env.IG_ROUND_PIPE;
+-  delete env.IG_ROUND_HOOK;
+-  if (manual) {
+-    executable = process.platform === 'win32' ? 'powershell.exe' : '/bin/bash';
+-    args = process.platform === 'win32' ? ['-NoLogo'] : ['-i'];
+-  } else {
+-    env.IG_ROUND_PIPE = term.address;
+-    env.IG_ROUND_HOOK = key;
+-    executable = resolveClaudeCodeExecutablePath();
+-    args = claudeArgs(scope);
+-    if (/\.(?:c?js|mjs)$/i.test(executable)) { args.unshift(executable); executable = process.execPath; }
+-  }
+-  resetReplay(term,scope,manual,proc);
++  const key = randomBytes(32).toString('hex');
++  const proc = {scope,key,offset:scope.offset,revision:publishedRevision(term.id),launchedAt:Date.now()};
++  const env = term.shared ? {...term.env} : shellEnvironment();
++  env.IG_ROUND_PIPE = term.address;
++  env.IG_ROUND_HOOK = key;
++  let executable = resolveClaudeCodeExecutablePath();
++  let args = claudeArgs(scope);
++  if (/\.(?:c?js|mjs)$/i.test(executable)) { args.unshift(executable); executable = process.execPath; }
++  resetReplay(term,scope,proc);
+   if (job) {
+     // Claude's interactive entry point reads an initial prompt from stdin
+     // and reopens its controlling terminal for the native editor. argv only
+@@ -523,7 +522,6 @@ function launch(term,scope,{manual=false,job}={}) {
+     }
+   }
+   proc.pty = pty.spawn(executable,args,{cwd:scope.cwd,cols:term.cols,rows:term.rows,name:env.TERM,env});
+-  term.manual = manual;
+   term.proc = proc;
+   if (job) {
+     job.restarting = proc;
+@@ -531,11 +529,11 @@ function launch(term,scope,{manual=false,job}={}) {
+     ask(job.run,{id:'startup-'+job.run.token,mode:'terminal',toolName:'Claude',
+       input:{message:'Claude 正在恢复会话，可在原终端完成启动交互。'}});
+   }
+-  if (!manual && !job && !term.shared) {
++  if (!job && !term.shared) {
+     term.offer = offerStartupTerminal(term.id,term.principal,term.client);
+     attachments.set(term.offer.token,term);
+   }
+-  broadcast(term,{type:'round_terminal_mode',sessionId:term.id,mode:manual ? 'manual' : 'claude'});
++  broadcast(term,{type:'round_terminal_mode',sessionId:term.id,mode:'claude'});
+   proc.pty.onData(data => {
+     if (proc !== term.proc || term.disposed) return;
+     record(term,{type:'output',data});
+@@ -552,7 +550,7 @@ function launch(term,scope,{manual=false,job}={}) {
+     clearTimeout(proc.killTimer);
+     if (term.proc === proc) term.proc = null;
+     clearOffer(term);
+-    term.settled = afterExit(term,proc,manual,exitCode).catch(e => failTerminal(term,e));
++    term.settled = afterExit(term,proc,exitCode).catch(e => failTerminal(term,e));
+   });
+ }
+ 
+@@ -561,7 +559,7 @@ function failTerminal(term,e) {
+   term.dispose();
+   if (!term.proc && term.job) void finish(term.job);
+ }
+-async function afterExit(term,proc,manual,code) {
++async function afterExit(term,proc,code) {
+   const job = term.job;
+   // Windows receives the ConPTY wrapper exit and closes the console tree.
+   // Keep the lease until the reported native child has also disappeared.
+@@ -579,36 +577,31 @@ async function afterExit(term,proc,manual,code) {
+     }
+   }
+   if (job) await finish(job);
+-  if (term.disposed || shuttingDown || manual) { term.dispose(); return; }
++  if (term.disposed || shuttingDown) { term.dispose(); return; }
+   if (proc.restart || job?.run.stopped) {
+     if (!currentRound(term.id)) launch(term,runnable(term.id));
+     return;
+   }
+   if (code !== 0) { failTerminal(term,Error('Claude exited ('+code+')')); return; }
+-  if (term.shared) {
+-    const {owner} = shellControl(term.id,term.principal);
+-    for (const [socket,peer] of term.peers) {
+-      if (owner === peer.client && socket.readyState === 1) continue;
+-      peer.release?.();
+-      term.peers.delete(socket);
+-      socket.close(1000,'Claude exited');
+-    }
+-    if (!term.peers.size) return term.dispose();
+-    consoles.delete(term.key);
+-    term.key = JSON.stringify([term.principal,term.id,'manual',randomUUID()]);
+-    consoles.set(term.key,Promise.resolve(term));
+-    term.shared = false;
+-    term.sharedOnce = false;
+-    void term.relay.close();
+-    term.env = null;
+-  }
+-  launch(term,proc.scope,{manual:true});
++  term.dispose(true);
+ }
+ function evictWhenUnused(term) {
+   clearTimeout(term.timer);
+-  if (term.peers.size || term.job || term.disposed || term.sharedOnce) return;
+-  term.timer = setTimeout(term.dispose,30*60*1000);
+-  term.timer.unref();
++  term.timer = null;
++  if (term.peers.size || term.job || term.disposed || shuttingDown) return;
++  const timer = setTimeout(async () => {
++    try {
++      if (await safeToRetire(term,timer,nativeStatus,canRetireShell,queuedNative)) {
++        if (term.timer === timer && !term.peers.size && !term.job && !shuttingDown) term.dispose();
++      }
++    } catch {
++      return;
++    } finally {
++      if (term.timer === timer && !term.disposed) evictWhenUnused(term);
++    }
++  },shellIdleMs);
++  term.timer = timer;
++  timer.unref();
+ }
+ 
+ async function createConsole(key,id,principal,client,cols,rows) {
+@@ -619,6 +612,7 @@ async function createConsole(key,id,principal,client,cols,rows) {
+     if (session === id && account === principal) updateControl(term);
+   }
+   const sockets = new Set();
++  term.hooks = sockets;
+   const listener = net.createServer(socket => {
+     sockets.add(socket);
+     socket.once('close',() => sockets.delete(socket));
+@@ -631,7 +625,7 @@ async function createConsole(key,id,principal,client,cols,rows) {
+   cleaned.then(() => cleanupTasks.delete(cleaned),e => {
+     cleanupTasks.delete(cleaned); console.warn('[Rounds] Terminal cleanup:',e.message);
+   });
+-  term.dispose = () => {
++  term.dispose = (exited = false) => {
+     if (term.disposed) return;
+     term.disposed = true;
+     clearTimeout(term.timer);
+@@ -640,14 +634,19 @@ async function createConsole(key,id,principal,client,cols,rows) {
+     void term.relay?.close();
+     roundEvents.off('commit',onCommit);
+     clearOffer(term);
+-    for (const ws of term.peers.keys()) ws.close();
++    for (const ws of term.peers.keys()) {
++      if (exited) ws.close(1000,'Claude exited');
++      else ws.close();
++    }
+     for (const socket of sockets) socket.destroy();
+     retireReplay(term);
+     listener.close();
+     stopProcess(term.proc);
++    if (exited) releaseShell(id,principal,term.client);
+   };
+   function onCommit(session,result,status,run) {
+-    if (session !== id || term.disposed || term.manual || shuttingDown) return;
++    if (session !== id || term.disposed || shuttingDown) return;
++    if (!term.peers.size) evictWhenUnused(term);
+     try {
+       if (!term.proc) {
+         if (!term.job) launch(term,runnable(id));
+@@ -711,10 +710,8 @@ export async function attachConsole(ws,principal,data) {
+   }
+   if (ws.readyState !== 1) { evictWhenUnused(term); return; }
+   if (term.replayFailed || term.replay?.error) throw Error('Original terminal replay unavailable');
+-  if (term.disposed || (sharedShell && !term.shared)) throw Error('Terminal is closing');
++  if (term.disposed) throw Error('Terminal is closing');
+   if (term.shared) {
+-    if (term.firstClient && term.firstClient !== client) term.sharedOnce = true;
+-    term.firstClient ??= client;
+     for (const [prior,attached] of term.peers) {
+       if (attached.client !== client) continue;
+       prior.close(1000,'Connection replaced');
+@@ -724,6 +721,7 @@ export async function attachConsole(ws,principal,data) {
+   const mirror = term.shared && claimShell(id,principal,client,Boolean(data.instanceId)).owner !== client;
+   const peer = {client,mirror,delivery:data.delivery === 1,token:data.attach ? data.roundId : null,pending:[],bytes:0};
+   clearTimeout(term.timer);
++  term.timer = null;
+   term.peers.set(ws,peer);
+   const release = () => { peer.release?.(); term.peers.delete(ws); detach(); evictWhenUnused(term); };
+   ws.once('close',release);
+@@ -732,7 +730,7 @@ export async function attachConsole(ws,principal,data) {
+   } else if (peer.delivery && term.replay instanceof TurnTerminalReplay) {
+     peer.writable = terminalDelivery(term,peer,ws,data);
+   } else {
+-    send(ws,{type:'round_terminal_mode',sessionId:id,mode:term.manual ? 'manual' : 'claude'});
++    send(ws,{type:'round_terminal_mode',sessionId:id,mode:'claude'});
+     if (data.attach) send(ws,{type:'round_attached',sessionId:id,roundId:data.roundId});
+     try {
+       await term.replay?.replay(ws,send);
+@@ -755,7 +753,6 @@ export async function attachConsole(ws,principal,data) {
+     if (msg.type !== 'resize' && msg.type !== 'input') return;
+     const proc = term.proc;
+     if (!proc || proc.killing || proc.exited) return;
+-    if (term.manual && msg.controlEpoch != null) return;
+     if (peer.token && !attachments.has(peer.token)) return;
+     const run = currentRound(id);
+     if (term.shared) {
+@@ -766,16 +763,17 @@ export async function attachConsole(ws,principal,data) {
+           msg.roundId !== (run?.token ?? null)) return;
+     }
+     if (peer.token && run && (run.token !== peer.token || run.questions[0]?.mode !== 'terminal')) return;
+-    if (!term.manual && run && (!mayOperate(run,principal,client) || term.job?.run !== run ||
++    if (run && (!mayOperate(run,principal,client) || term.job?.run !== run ||
+         run.phase === 'stopping' || (run.phase === 'syncing' && peer.token))) return;
+     const owner = term.offer?.owner ?? term.client;
+-    if ((!run || term.manual) && owner !== client) return;
++    if (!run && owner !== client) return;
+     if (msg.type === 'resize') {
+       term.cols = size(msg.cols,80); term.rows = size(msg.rows,24);
+       proc.pty.resize(term.cols,term.rows);
+       record(term,{type:'round_terminal_size',sessionId:id,cols:term.cols,rows:term.rows});
+     } else if (typeof msg.data === 'string') {
+-      if (!term.manual && run && (msg.data === '\x1b' || msg.data === '\x03')) observeEscape(term,proc,term.job);
++      noteInput(proc,msg.data);
++      if (run && (msg.data === '\x1b' || msg.data === '\x03')) observeEscape(term,proc,term.job);
+       proc.pty.write(msg.data);
+     }
+   };
+diff --git a/server/modules/websocket/services/round-terminal-replay.js b/server/modules/websocket/services/round-terminal-replay.js
+index a9aa4a9..627fca3 100644
+--- a/server/modules/websocket/services/round-terminal-replay.js
++++ b/server/modules/websocket/services/round-terminal-replay.js
+@@ -264,30 +264,3 @@ export class TurnTerminalReplay {
+     this.onClose();
+   }
+ }
+-
+-// Manual Bash/PowerShell has no transferable questions or canonical history.
+-// Bound its reconnect buffer independently of the exact native-menu replay.
+-export class ManualTerminalReplay {
+-  frames = [];
+-  bytes = 0;
+-  limit = 1024 * 1024;
+-  truncated = false;
+-
+-  append(frame) {
+-    let bytes = Buffer.byteLength(frame.data || '')+64;
+-    if (bytes > this.limit) {
+-      frame = {...frame,data:Buffer.from(frame.data).subarray(64-this.limit).toString('utf8')};
+-      bytes = this.limit;
+-      this.truncated = true;
+-    }
+-    while (this.frames.length && this.bytes+bytes > this.limit) {
+-      this.bytes -= this.frames.shift().bytes;
+-      this.truncated = true;
+-    }
+-    this.frames.push({frame,bytes});
+-    this.bytes += bytes;
+-  }
+-
+-  replay(ws,send) { for (const {frame} of this.frames) send(ws,frame); }
+-  finish() { this.frames.length = 0; this.bytes = 0; }
+-}
+diff --git a/server/modules/websocket/services/session-rounds.js b/server/modules/websocket/services/session-rounds.js
+index 40bdd26..089c8f2 100644
+--- a/server/modules/websocket/services/session-rounds.js
++++ b/server/modules/websocket/services/session-rounds.js
+@@ -142,6 +142,21 @@ export function claimShell(id, principal, client, reconnect = false) {
+   return shellControl(id, principal);
+ }
+ 
++export function releaseShell(id, principal, client) {
++  if (!sharedShell || live.has(id)) return;
++  const state = sessionControl(id, principal);
++  if (state.owner !== client) return;
++  transfer(state, null);
++  publish(id, principal);
++}
++
++export function canRetireShell(id) {
++  if (live.has(id) || recovering.has(id)) return false;
++  return !journal().prepare(`SELECT 1 FROM ig_session_rounds WHERE session=? AND outcome IS NULL
++    UNION ALL SELECT 1 FROM ig_chat_queue WHERE session=?
++    UNION ALL SELECT 1 FROM ig_chat_handoffs WHERE session=? LIMIT 1`).get(id,id,id);
++}
++
+ export function presenceChanged(state) {
+   publish(state.id, state.principal);
+ }
+diff --git a/server/modules/websocket/services/shell-idle.js b/server/modules/websocket/services/shell-idle.js
+new file mode 100644
+index 0000000..d3fb9d4
+--- /dev/null
++++ b/server/modules/websocket/services/shell-idle.js
+@@ -0,0 +1,31 @@
++export const shellIdleMs = 30 * 60 * 1000;
++
++export function noteInput(proc, data) {
++  if (!data || /^\x1b\[(?:I|O|\?1;2c)$/.test(data)) return;
++  proc.unsent = true;
++  proc.lastWasSubmit = data === '\r';
++  if (proc.lastWasSubmit) proc.submissions = (proc.submissions ?? 0) + 1;
++}
++
++export function confirmInput(proc, event) {
++  if (!proc.submissions || !event.prompt_id || typeof event.prompt !== 'string' ||
++      event.prompt.startsWith('<task-notification>')) return;
++  proc.submissions--;
++  if (!proc.submissions && proc.lastWasSubmit) proc.unsent = false;
++}
++
++export async function safeToRetire(term, timer, status, idle, queued) {
++  const proc = term.proc;
++  if (!proc) return false;
++  const unchanged = () => term.timer === timer && !term.disposed && !term.peers.size && !term.job &&
++    !term.offer && ![...term.hooks].some(socket => socket !== proc.nativeLink) &&
++    term.proc === proc && proc.started && !proc.killing && !proc.exited && !proc.restart &&
++    !proc.unsent && !proc.submissions && idle(term.id);
++  if (!unchanged()) return false;
++  const {status:phase,statusUpdatedAt} = status(proc) ?? {};
++  if (phase !== 'idle' || !Number.isFinite(statusUpdatedAt) || statusUpdatedAt < proc.launchedAt ||
++      Date.now() - statusUpdatedAt < shellIdleMs) return false;
++  if (await queued(proc.scope,true) || !unchanged()) return false;
++  const after = status(proc);
++  return after?.status === 'idle' && after.statusUpdatedAt === statusUpdatedAt;
++}
+diff --git a/server/modules/websocket/tests/native-queue.test.js b/server/modules/websocket/tests/native-queue.test.js
+index acf2d3f..9741e93 100644
+--- a/server/modules/websocket/tests/native-queue.test.js
++++ b/server/modules/websocket/tests/native-queue.test.js
+@@ -98,6 +98,16 @@ test('scan respects byte boundary, complete records and current session only',as
+   assert.equal(await queuedNative(scope),false);
+ });
+ 
++test('idle checks retain a terminal when native queue evidence is ambiguous',async () => {
++  for (const tail of ['{','broken\n',null]) {
++    const {scope,file,append}=fixture();
++    if (tail === null) append({type:'queue-operation',operation:'unknown'});
++    else fs.appendFileSync(file,tail);
++    assert.equal(await queuedNative(scope,true),true);
++    assert.equal(await queuedNative(scope),false);
++  }
++});
++
+ test('first turn locates the private file without guessing the project or session',async () => {
+   const {scope,append} = fixture();
+   const first = {...scope,file:null,resume:false};
+diff --git a/server/modules/websocket/tests/round-native.test.js b/server/modules/websocket/tests/round-native.test.js
+index bf21443..f0d13c8 100644
+--- a/server/modules/websocket/tests/round-native.test.js
++++ b/server/modules/websocket/tests/round-native.test.js
+@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
+ import {execFileSync} from 'node:child_process';
+ import {randomUUID} from 'node:crypto';
+ import {EventEmitter} from 'node:events';
++import Headless from '@xterm/headless';
+ import fs from 'node:fs';
+ import http from 'node:http';
+ import os from 'node:os';
+@@ -166,11 +167,22 @@ test('pinned interactive CLI preserves its native editor across a competing comm
+         await until(()=>calls.some(messages=>JSON.stringify(messages).includes(second)),'second native turn');
+         await until(()=>!currentRound(id),'second commit');
+         assert.equal(ws.frames.filter(f=>f.type==='output' && f.data==='\x1bc').length,before,'ordinary consecutive turns share the PTY');
+-        type('/exit'); await delay(200); type('\r');
+-        await until(()=>ws.frames.some(f=>f.mode==='manual'),'native exit to shell');
+-        type('echo manual-fixture-only\r');
+-        await until(()=>ws.output().includes('manual-fixture-only'),'manual shell');
+-        assert(!fs.readFileSync(file,'utf8').includes('manual-fixture-only'));
++        const display = new Headless.Terminal({cols:100,rows:32,allowProposedApi:true});
++        try {
++          let offset = 0;
++          type('/exit');
++          await until(()=>{
++            const output = ws.output();
++            if (offset < output.length) display.write(output.slice(offset));
++            offset = output.length;
++            const buffer = display.buffer.active;
++            const visible = Array.from({length:32},(_,row)=>buffer.getLine(buffer.baseY+row)?.translateToString()).join('\n');
++            return /❯\s*\/exit\s/.test(visible) && /^ *\/exit\s{2,}\S/m.test(visible);
++          },'native exit completion');
++          type('\r');
++          await until(()=>ws.readyState===3,'native exit closes terminal');
++          assert(!ws.frames.some(frame=>frame.mode==='manual'));
++        } finally { display.dispose(); }
+       } catch (e) {
+         throw Error(e.message+'\nTerminal tail: '+ws.output().slice(-2400)+'\nLast state: '+JSON.stringify(states.at(-1)),{cause:e});
+       } finally { ws.close(); chatSocket.close(); detach(); }
+diff --git a/server/modules/websocket/tests/session-rounds.test.js b/server/modules/websocket/tests/session-rounds.test.js
+index 7b0ce78..c4a0b3c 100644
+--- a/server/modules/websocket/tests/session-rounds.test.js
++++ b/server/modules/websocket/tests/session-rounds.test.js
+@@ -350,11 +350,9 @@ test('two-way continuation in the same terminal, committed tool records, atomic
+   assert.ok(db.prepare('SELECT 1 FROM ig_owned_files WHERE session_id=? AND path=?').get(id,native.jsonl_path));
+   assert.equal(isSessionRunning(id),false);
+   tty.sendFrame({type:'input',data:'/exit\r'});
+-  await until(()=>tty.frames.some(f=>f.mode==='manual'),'native CLI exit');
+-  tty.sendFrame({type:'input',data:'echo manual-only\r'});
+-  await until(()=>tty.output().includes('manual-only'),'ordinary shell output');
++  await until(()=>tty.readyState===3,'managed terminal closed after native exit');
++  assert(!tty.frames.some(frame=>frame.mode==='manual'));
+   assert.equal(fs.readFileSync(native.jsonl_path,'utf8'),body);
+-  tty.sendFrame({type:'input',data:'exit\r'});
+ });
+ 
+ test('slow observers keep the lease state and only stop the current turn, never the next one',async () => {
+diff --git a/server/modules/websocket/tests/shared-control.test.js b/server/modules/websocket/tests/shared-control.test.js
+index f226690..a88a0d2 100644
+--- a/server/modules/websocket/tests/shared-control.test.js
++++ b/server/modules/websocket/tests/shared-control.test.js
+@@ -11,7 +11,7 @@ fs.closeSync(fs.openSync(database, 'wx'));
+ process.env.DATABASE_PATH = database;
+ process.env.IGEMINI_SHARED_SHELL = '1';
+ const { getConnection } = await import('../../database/connection.js');
+-const { claimShell, committedBoundary, control, currentRound, enqueueChat, finishRound, isSessionRunning,
++const { canRetireShell, claimShell, committedBoundary, control, currentRound, enqueueChat, finishRound, isSessionRunning, releaseShell,
+   mayContinueShell, mayOperate, observe, receipt, reserveShellSubmit, roundEvents, shellControl, startRound } =
+   await import('../services/session-rounds.js');
+ const connection = getConnection();
+@@ -37,6 +37,28 @@ function fixture() {
+   return {id, state, start, command};
+ }
+ 
++test('only the idle owner releases control; a held chat message prevents retirement',async()=>{
++  const {id,state,start,command}=fixture();
++  claimShell(id,account,desk);
++  releaseShell(id,account,phone);
++  assert.equal(state().owner,desk);
++  const old=state().controlEpoch;
++  releaseShell(id,account,desk);
++  assert.equal(state().owner,null);
++  assert(state().controlEpoch>old);
++  assert(canRetireShell(id));
++  const run=start('chat');
++  releaseShell(id,account,desk);
++  assert.equal(state().owner,desk);
++  assert(!canRetireShell(id));
++  const queued={...command('chat.queue',desk,'chat',run.token),content:'pending'};
++  enqueueChat(queued,account,desk,[]);
++  await finishRound(run,'stopped',sync);
++  assert(!canRetireShell(id));
++  control({...command('round.removeQueued',desk,'chat',null),queuedId:queued.requestId},account);
++  assert(canRetireShell(id));
++});
++
+ test('native successor holds the lease through commit, refresh and delayed admission', async () => {
+   const {id,start,command} = fixture();
+   claimShell(id,account,desk);
+diff --git a/server/modules/websocket/tests/shell-idle.test.js b/server/modules/websocket/tests/shell-idle.test.js
+new file mode 100644
+index 0000000..a684caf
+--- /dev/null
++++ b/server/modules/websocket/tests/shell-idle.test.js
+@@ -0,0 +1,70 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { noteInput, confirmInput, safeToRetire, shellIdleMs } from '../services/shell-idle.js';
++
++function candidate() {
++  const timer = {};
++  const proc = {scope:{}, started:true, launchedAt:Date.now()-shellIdleMs-10000};
++  const term = {timer,proc,peers:new Map(),hooks:new Set()};
++  const state = {status:'idle',statusUpdatedAt:proc.launchedAt+1000};
++  const eligible = (changes={}) => safeToRetire(term,timer,
++    changes.status ?? (()=>state),changes.idle ?? (()=>true),changes.queued ?? (async()=>false));
++  return {term,proc,state,eligible};
++}
++
++test('retire only confirmed idle terminals; native child registration is not a pending hook',async()=>{
++  const {term,proc,state,eligible} = candidate();
++  assert.equal(shellIdleMs,1800000);
++  assert(await eligible());
++  assert(!await eligible({status:()=>null}));
++  assert(!await eligible({idle:()=>false}));
++  assert(!await eligible({queued:async (scope,strict)=>{ assert.equal(scope,proc.scope); assert(strict); return true; }}));
++  proc.nativeLink={};
++  term.hooks.add(proc.nativeLink);
++  assert(await eligible());
++  term.hooks.add({});
++  assert(!await eligible());
++  term.hooks.clear();
++  state.status='waiting';
++  assert(!await eligible());
++  state.status='idle';
++  state.statusUpdatedAt=Date.now();
++  assert(!await eligible());
++  state.statusUpdatedAt=proc.launchedAt-10;
++  assert(!await eligible());
++});
++
++test('new peers, tasks, queues, status changes or replaced processes cancel in-flight retirement',async()=>{
++  for (const change of [
++    ({term})=>term.peers.set('phone',{}), ({term})=>term.job={},
++    ({term})=>term.timer=null, ({term})=>term.proc={...term.proc},
++    ({term})=>term.disposed=true, ({term})=>term.hooks.add({}),
++    ({proc})=>proc.restart={}, ({proc})=>proc.exited=true,
++    ({proc})=>noteInput(proc,'draft'), ({state})=>state.statusUpdatedAt++,
++    ({term})=>term.offer={}, ({proc})=>proc.started=false,
++  ]) {
++    const current=candidate();
++    assert(!await current.eligible({queued:async()=>{change(current);return false;}}),String(change));
++  }
++  let free=true;
++  assert(!await candidate().eligible({idle:()=>free,queued:async()=>{free=false;return false;}}));
++});
++
++test('editor state is protected until a matching submission; never retain typed bytes',async()=>{
++  const {proc,eligible}=candidate();
++  noteInput(proc,'\x1b[?1;2c');
++  assert(await eligible());
++  noteInput(proc,'fixture text');
++  noteInput(proc,'\r');
++  confirmInput(proc,{prompt_id:'wake',prompt:'<task-notification>test</task-notification>'});
++  assert(!await eligible());
++  noteInput(proc,'still typing');
++  confirmInput(proc,{prompt_id:'first',prompt:'fixture text'});
++  assert(!await eligible());
++  assert(!JSON.stringify(proc).includes('still typing'));
++  noteInput(proc,'\r');
++  confirmInput(proc,{prompt_id:'second',prompt:'still typing'});
++  assert(await eligible());
++  noteInput(proc,'\x1b[A');
++  assert(!await eligible());
++});
+diff --git a/src/components/session-rounds/roundObserver.test.tsx b/src/components/session-rounds/roundObserver.test.tsx
+index 8dc8265..a90e874 100644
+--- a/src/components/session-rounds/roundObserver.test.tsx
++++ b/src/components/session-rounds/roundObserver.test.tsx
+@@ -126,7 +126,7 @@ test('shared chat can claim an unowned session and queue only on its own turn',
+   chat.disconnect();
+ });
+ 
+-test('shared control waits for parsed output and ready; manual mode discards queued shared authority', async () => {
++test('shared control waits for parsed output and ready; a legacy manual frame ends the managed terminal', async () => {
+   const { terminalReplay, viewing, terminalStamp } = await import('./terminalReplay');
+   const callbacks: Array<() => void> = [];
+   const seen: unknown[] = [];
+@@ -135,7 +135,7 @@ test('shared control waits for parsed output and ready; manual mode discards que
+     reset: () => {}, resize: () => {},
+   };
+   const drain = () => callbacks.splice(0).forEach(callback => callback());
+-  const receive = terminalReplay('copy', null, terminal, () => true, manual => seen.push(manual),
++  const receive = terminalReplay('copy', null, terminal, () => true, () => seen.push('ended'),
+     () => seen.push('ready'), undefined, undefined, control => seen.push(terminalStamp(control)));
+   const frame = { type: 'round_terminal_control', sessionId: 'copy', mirror: true, controlEpoch: 3, roundId: 'job', questionId: null };
+   receive(frame);
+@@ -155,7 +155,7 @@ test('shared control waits for parsed output and ready; manual mode discards que
+   receive({ type: 'round_terminal_mode', sessionId: 'copy', mode: 'manual' });
+   drain();
+   assert.equal(viewing(terminal), false);
+-  assert.equal(last(seen), true);
++  assert.equal(last(seen), 'ended');
+   assert.equal(seen.length, 5);
+   assert.deepEqual(terminalStamp(null), {});
+ });
+@@ -547,8 +547,8 @@ test('terminal replay preserves VT geometry order and waits for xterm to parse t
+   };
+   let live = true;
+   const frame = terminalReplay('copy', 'original', terminal, () => live,
+-    manual => assert.equal(manual, false), () => observed.push('ready'));
+-  frame({ type: 'round_terminal_mode', sessionId: 'copy', mode: 'manual' });
++    () => assert.fail('unexpected exit'), () => observed.push('ready'));
++  frame({ type: 'round_terminal_mode', sessionId: 'copy', mode: 'claude' });
+   frame({ type: 'round_terminal_ready', sessionId: 'copy', roundId: 'original' });
+   frame({ type: 'round_attached', sessionId: 'copy', roundId: 'original' });
+   terminal.write('screen prefix');
+diff --git a/src/components/session-rounds/terminalReplay.ts b/src/components/session-rounds/terminalReplay.ts
+index 48d2a36..844f133 100644
+--- a/src/components/session-rounds/terminalReplay.ts
++++ b/src/components/session-rounds/terminalReplay.ts
+@@ -44,7 +44,7 @@ export const forgetCursor = (terminal: Terminal) => cursors.delete(terminal);
+ // Each connection gets its own replay consumer. xterm's write callback is
+ // a parser barrier: resize, reset, and unlock must follow any earlier bytes.
+ export function terminalReplay(sessionId: string, roundId: string | null, terminal: Terminal,
+-  current: () => boolean, mode: (manual: boolean) => void, ready: (truncated: boolean, rebuilt: boolean) => void,
++  current: () => boolean, onEnd: () => void, ready: (truncated: boolean, rebuilt: boolean) => void,
+   acknowledge?: (stream: string, credit: number) => void, requestHistory?: () => void,
+   onControl?: (control: TerminalControl) => void) {
+   let generation = 0;
+@@ -54,9 +54,9 @@ export function terminalReplay(sessionId: string, roundId: string | null, termin
+   let rebuilt = false;
+   let pendingControl: TerminalControl | undefined;
+   let replayReady = false;
+-  let manual = false;
++  let ended = false;
+   const applyControl = () => {
+-    if (!replayReady || !pendingControl || manual) return;
++    if (!replayReady || !pendingControl || ended) return;
+     if (pendingControl.mirror) viewers.add(terminal);
+     else viewers.delete(terminal);
+     onControl?.(pendingControl);
+@@ -65,7 +65,7 @@ export function terminalReplay(sessionId: string, roundId: string | null, termin
+   const reset = () => { terminal.reset(); rebuilt = true; };
+   const afterOutput = (action: () => void) => terminal.write('', () => { if (current()) action(); });
+   return (frame: Frame) => {
+-    if (!current()) return;
++    if (ended || !current()) return;
+     if (frame.type === 'output') { invalidate(); return; }
+     if (frame.sessionId !== sessionId) return;
+     if (frame.type === 'round_terminal_control' && onControl) {
+@@ -93,13 +93,13 @@ export function terminalReplay(sessionId: string, roundId: string | null, termin
+       return;
+     }
+     if (frame.type === 'round_terminal_mode') {
+-      if (onControl && frame.mode === 'manual') {
+-        manual = true;
++      if (frame.mode === 'manual') {
++        ended = true;
+         pendingControl = undefined;
+         invalidate();
+         viewers.delete(terminal);
+         histories.delete(terminal);
+-        afterOutput(() => mode(true));
++        onEnd();
+         return;
+       }
+       if (!started) histories.delete(terminal);
+@@ -110,7 +110,6 @@ export function terminalReplay(sessionId: string, roundId: string | null, termin
+         afterOutput(reset);
+       }
+       started = true;
+-      mode(!roundId && frame.mode === 'manual');
+     } else if (frame.type === 'round_attached') {
+       attached = Boolean(roundId && frame.roundId === roundId);
+     } else if (frame.type === 'round_terminal_size' || frame.type === 'round_terminal_snapshot') {
+diff --git a/src/components/shell/hooks/useShellConnection.ts b/src/components/shell/hooks/useShellConnection.ts
+index a39c24d..b032b01 100644
+--- a/src/components/shell/hooks/useShellConnection.ts
++++ b/src/components/shell/hooks/useShellConnection.ts
+@@ -15,7 +15,6 @@ const PROCESS_EXIT_REGEX = /Process exited with code (\d+)/;
+ type UseShellConnectionOptions = {
+   wsRef: MutableRefObject<WebSocket | null>;
+   initializedSocket: MutableRefObject<WebSocket | null>;
+-  manualSocket: MutableRefObject<WebSocket | null>;
+   shared: boolean;
+   controlRef: MutableRefObject<TerminalControl | null>;
+   clientId?: string;
+@@ -39,7 +38,6 @@ type UseShellConnectionResult = {
+   inputReady: boolean;
+   isConnected: boolean;
+   attached: boolean;
+-  manual: boolean;
+   replayTruncated: boolean;
+   replayError: string;
+   isConnecting: boolean;
+@@ -50,7 +48,7 @@ type UseShellConnectionResult = {
+ 
+ export function useShellConnection({
+   wsRef,
+-  initializedSocket, manualSocket, clientId, attachRoundId,
++  initializedSocket, clientId, attachRoundId,
+   shared, controlRef,
+   terminalRef,
+   fitAddonRef,
+@@ -68,7 +66,6 @@ export function useShellConnection({
+   const [control, setControl] = useState<TerminalControl | null>(null);
+   const [replayTruncated, setReplayTruncated] = useState(false);
+   const [replayError, setReplayError] = useState('');
+-  const [manual, setManual] = useState(false);
+   const [attached, setAttached] = useState(false);
+   const [isConnected, setIsConnected] = useState(false);
+   const [inputReady, setInputReady] = useState(false);
+@@ -147,8 +144,6 @@ export function useShellConnection({
+         initializedSocket.current = null;
+         setInputReady(false);
+         setAttached(false);
+-        setManual(false);
+-        manualSocket.current = null;
+ 
+         setReplayTruncated(false);
+         setReplayError('');
+@@ -192,16 +187,11 @@ export function useShellConnection({
+               const isCurrentReplay = () => Boolean(replay) && socket === wsRef.current && socket.readyState === WebSocket.OPEN &&
+                 terminalRef.current === currentTerminal && selectedSessionRef.current?.id === id;
+               replay = terminalReplay(id, attachRoundId || null, currentTerminal, isCurrentReplay,
+-                manual => {
+-                  manualSocket.current = manual ? socket : null;
+-                  setManual(manual);
+-                  if (shared && manual) {
+-                    ready();
+-                    controlRef.current = null;
+-                    setControl(null);
+-                    initializedSocket.current = socket;
+-                    setInputReady(true);
+-                  }
++                () => {
++                  suppressAutoConnectRef.current = true;
++                  initializedSocket.current = null;
++                  setInputReady(false);
++                  socket.close(1000, 'Claude exited');
+                 },
+                 (truncated, rebuilt) => {
+                   ready();
+@@ -285,12 +275,6 @@ export function useShellConnection({
+               typeof frame.instanceId === 'string' && frame.instanceId) {
+             instance.current = { sessionId: frame.sessionId, instanceId: frame.instanceId };
+           }
+-          if (shared && frame?.type === 'round_terminal_mode' && frame.sessionId === selectedSessionRef.current?.id &&
+-              frame.mode === 'manual') {
+-            suppressAutoConnectRef.current = true;
+-            initializedSocket.current = null;
+-            setInputReady(false);
+-          }
+           if (shared && !replay) return;
+           if (frame?.type === 'round_terminal_wait' && replay) {
+             window.clearInterval(guard);
+@@ -316,7 +300,7 @@ export function useShellConnection({
+         socket.onclose = event => {
+           window.clearInterval(guard);
+           if (socket !== wsRef.current) return;
+-          if (shared && (event.code === 1000 || manualSocket.current === socket)) {
++          if (event.code === 1000 && (shared || event.reason === 'Claude exited')) {
+             suppressAutoConnectRef.current = true;
+             clearTerminalScreen();
+           }
+@@ -346,7 +330,7 @@ export function useShellConnection({
+     },
+     [
+       clearTerminalScreen,
+-      initializedSocket, manualSocket, clientId, attachRoundId,
++      initializedSocket, clientId, attachRoundId,
+       shared, controlRef,
+       fitAddonRef,
+       handleSocketMessage,
+@@ -410,7 +394,6 @@ export function useShellConnection({
+     control,
+     inputReady,
+     attached,
+-    manual,
+     replayTruncated,
+     replayError,
+     isConnected,
+diff --git a/src/components/shell/hooks/useShellRuntime.ts b/src/components/shell/hooks/useShellRuntime.ts
+index 607967a..60b2dc3 100644
+--- a/src/components/shell/hooks/useShellRuntime.ts
++++ b/src/components/shell/hooks/useShellRuntime.ts
+@@ -32,13 +32,12 @@ export function useShellRuntime({
+   const inputGate = useRef(canInput);
+   inputGate.current = canInput;
+   const initializedSocket = useRef<WebSocket | null>(null);
+-  const manualSocket = useRef<WebSocket | null>(null);
+   const controlRef = useRef<TerminalControl | null>(null);
+   const sendInput = useCallback((data: string) => {
+     const socket = wsRef.current;
+     const control = controlRef.current;
+     if (!socket || initializedSocket.current !== socket) return;
+-    if (manualSocket.current !== socket && ((shared && (!control || control.mirror)) || inputGate.current?.(control) === false)) return;
++    if ((shared && (!control || control.mirror)) || inputGate.current?.(control) === false) return;
+     sendSocketMessage(socket, { type: 'input', data, ...terminalStamp(control) });
+   }, [shared]);
+ 
+@@ -46,14 +45,13 @@ export function useShellRuntime({
+     const socket = initializedSocket.current;
+     const terminal = terminalRef.current;
+     const control = controlRef.current;
+-    const manual = socket && manualSocket.current === socket;
+     if (!terminal || !navigator.clipboard?.readText) return;
+-    if (shared && !manual && (!socket || !control || control.mirror || !inputGate.current?.(control))) return;
++    if (shared && (!socket || !control || control.mirror || !inputGate.current?.(control))) return;
+     try {
+       const text = await navigator.clipboard.readText();
+       if (!text || terminalRef.current !== terminal) return;
+       if (shared && (socket !== initializedSocket.current || control !== controlRef.current)) return;
+-      if (!shared || manual) sendInput(text);
++      if (!shared) sendInput(text);
+       else if (inputGate.current?.(control)) terminal.paste(text);
+     } catch {
+       return;
+@@ -107,7 +105,7 @@ export function useShellRuntime({
+     closeSocket,
+   });
+ 
+-  const { isConnected, inputReady, isConnecting, attached, manual, replayTruncated, replayError, connectToShell, disconnectFromShell, control } = useShellConnection({
++  const { isConnected, inputReady, isConnecting, attached, replayTruncated, replayError, connectToShell, disconnectFromShell, control } = useShellConnection({
+     wsRef,
+     terminalRef,
+     fitAddonRef,
+@@ -122,7 +120,6 @@ export function useShellRuntime({
+     clearTerminalScreen,
+     onOutputRef,
+     initializedSocket,
+-    manualSocket,
+     shared,
+     controlRef,
+     clientId,
+@@ -166,7 +163,6 @@ export function useShellRuntime({
+     inputReady,
+     sendInput,
+     attached,
+-    manual,
+     replayTruncated,
+     replayError,
+     terminalContainerRef,
+diff --git a/src/components/shell/types/types.ts b/src/components/shell/types/types.ts
+index deecf00..c0b717c 100644
+--- a/src/components/shell/types/types.ts
++++ b/src/components/shell/types/types.ts
+@@ -79,7 +79,6 @@ export type UseShellRuntimeResult = {
+   inputReady: boolean;
+   sendInput: (data: string) => void;
+   attached: boolean;
+-  manual: boolean;
+   replayTruncated: boolean;
+   replayError: string;
+   terminalContainerRef: RefObject<HTMLDivElement>;
+diff --git a/src/components/shell/view/Shell.tsx b/src/components/shell/view/Shell.tsx
+index dab32e4..11a3ac7 100644
+--- a/src/components/shell/view/Shell.tsx
++++ b/src/components/shell/view/Shell.tsx
+@@ -76,7 +76,6 @@ export default function Shell({
+     sendInput,
+     pasteClipboard,
+     control,
+-    manual,
+     replayTruncated,
+     replayError,
+     inputReady,
+@@ -100,13 +99,13 @@ export default function Shell({
+     onOutputRef,
+   });
+ 
+-  useEffect(() => { if (!shared) round.setFollowing(!manual); }, [round, manual, shared]);
+-  const feed = !shared && !manual && sessionId && view.state?.side === 'shell'
++  useEffect(() => { if (!shared) round.setFollowing(true); }, [round, shared]);
++  const feed = !shared && sessionId && view.state?.side === 'shell'
+     ? view.state.shellFeed : undefined;
+   const following = Array.isArray(feed);
+   const mirror = shared ? Boolean(control?.mirror) : Boolean(terminalRef.current && viewing(terminalRef.current));
+   const reading = following || (mirror && inputReady && isConnected && !replayError);
+-  const terminalReadOnly = following || mirror || !inputReady || (!manual && !canInput(control));
++  const terminalReadOnly = following || mirror || !inputReady || !canInput(control);
+   const [painted, setPainted] = useState<TerminalControl | null>(null);
+   useLayoutEffect(() => {
+     if (!control || !inputReady || !terminalRef.current) return;
+@@ -134,8 +133,8 @@ export default function Shell({
+   const stop = usePressAction(() => {
+     if (shown && state?.roundId) void round.control('round.stop', { roundId: state.roundId, controlEpoch: state.controlEpoch });
+   }, shared);
+-  const stopping = Boolean(sessionId && !manual && state?.roundId && (state.phase === 'running' || state.phase === 'waiting'));
+-  const takeover = shared && !manual && round.canTakeOver();
++  const stopping = Boolean(sessionId && state?.roundId && (state.phase === 'running' || state.phase === 'waiting'));
++  const takeover = shared && round.canTakeOver();
+   useLayoutEffect(() => {
+     if (terminalRef.current) terminalRef.current.options.disableStdin = terminalReadOnly;
+     if (terminalContainerRef.current) terminalContainerRef.current.inert = !inputReady || reading;
+@@ -343,7 +342,7 @@ export default function Shell({
+             {t(takeover ? 'round.stopShort' : 'round.stop')}
+           </button>}
+         </> : undefined}
+-        history={sessionId && !manual ? <ShellHistory messages={store.getMessages(sessionId)} older={store.getSessionSlot(sessionId)?.hasMore ? () => store.fetchMore(sessionId) : undefined} /> : undefined}
++        history={sessionId ? <ShellHistory messages={store.getMessages(sessionId)} older={store.getSessionSlot(sessionId)?.hasMore ? () => store.fetchMore(sessionId) : undefined} /> : undefined}
+         isConnected={isConnected}
+         isInitialized={isInitialized}
+         isRestarting={isRestarting}
+@@ -363,7 +362,7 @@ export default function Shell({
+ 
+       {!following && replayTruncated && <p role="status" className="bg-gray-900 px-3 text-sm text-gray-200">{t('round.terminalRecent', { defaultValue: 'Only the most recent terminal output was restored.' })}</p>}
+       {!following && replayError && <p role="alert" className="bg-gray-900 px-3 text-sm text-gray-200">{t(replayError, { defaultValue: replayError })}</p>}
+-      {sessionId && !manual && <>
++      {sessionId && <>
+         <RoundControls showStop={false} round={round} session={selectedSession} project={selectedProject} />
+         {!shared && <ShellPeerTurn key={sessionId} round={round} messages={store.getSessionSlot(sessionId)?.serverMessages ?? []} />}
+       </>}
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index 9dc06f6..9e1fc5f 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -203,6 +203,23 @@ test('Android Back: leaving Shell during a turn preserves read-only, history, dr
+     ['chat.send','round.stop','round.stopAndSend','round.pauseQueued','round.removeQueued','round.answer','round.takeover'].includes(frame.type)));
+ });
+ 
++async function checkMirror(page) {
++  const terminal = page.locator('.xterm');
++  assert.equal(await terminal.count(),1);
++  assert(await terminal.evaluate(node=>{
++    const parent = node.closest('[inert][aria-hidden="true"]');
++    return parent && getComputedStyle(parent).opacity==='0' && !node.contains(document.activeElement);
++  }),'the retained terminal must be hidden, inert and unfocused');
++}
++
++async function readerOutput(reader) {
++  return reader.evaluate(node=>{
++    const cursor = node.lastElementChild?.lastElementChild;
++    const pad = cursor?.style.boxShadow && cursor.textContent===' ' && cursor===node.lastChild?.lastChild;
++    return pad ? node.textContent.slice(0,-1) : node.textContent;
++  });
++}
++
+ test('Android Back leaves a mirror without sending terminal controls or losing a draft', async context => {
+   const {page,back,composer,requests,tab,publish,send,sessionId} = await openAndroid(context,{mirrorFirst:true,holdTerminal:true});
+   await composer.fill('unchanged draft');
+@@ -213,7 +230,7 @@ test('Android Back leaves a mirror without sending terminal controls or losing a
+   send(peer,{type:'output',data:'remote task'});
+   send(peer,{type:'round_terminal_ready',sessionId,roundId:null,truncated:false});
+   await page.locator('[data-terminal-reader]').getByText('remote task').waitFor();
+-  assert.equal(await page.locator('.xterm:visible').count(),0);
++  await checkMirror(page);
+   assert.equal(await page.getByRole('button',{name:'Esc',exact:true}).count(),0);
+   await back();
+   await composer.waitFor();
+@@ -453,13 +470,13 @@ test('read-only mirror wraps long desktop rows and joins phone soft wraps withou
+     emit('\x1b[32m'+text+'\x1b[0m\r\nactual newline\r\nprocessing 1234\r\x1b[Kcomplete');
+     send(first.peer,{type:'round_terminal_ready',sessionId,roundId:null,truncated:false});
+     await reader.waitFor();
+-    const content=()=>reader.textContent();
++    const content=()=>readerOutput(reader);
+     await until(async()=>(await content())?.endsWith('complete'));
+     assert.equal(await content(),text+'\nactual newline\ncomplete');
+     assert(await reader.locator('[style*="color"]').count());
+     assert(await reader.evaluate(el=>el.scrollWidth<=el.clientWidth));
+     assert(await reader.evaluate(el=>el.getBoundingClientRect().width)> (phone?350:800));
+-    assert.equal(await page.locator('.xterm:visible').count(),0);
++    await checkMirror(page);
+     await reader.focus();
+     await page.keyboard.type('do not send');
+     await page.keyboard.press('Enter');
+@@ -545,7 +562,8 @@ for (const gesture of ['wheel','PageUp','touch']) test('short mirror requests hi
+   send(peer,{type:'round_terminal_ready',sessionId,roundId:null,truncated:false});
+   const reader=page.locator('[data-terminal-reader]');
+   await reader.waitFor();
+-  await until(async()=>(await reader.textContent()).endsWith('LAST'));
++  await until(async()=>(await readerOutput(reader)).endsWith('LAST'));
++  assert.equal(await reader.textContent(),recent.replaceAll(' \r\n','\n')+' ');
+   assert(await reader.evaluate(el=>el.scrollHeight===el.clientHeight));
+   await reader.focus();
+   await reader.hover();
+@@ -600,7 +618,7 @@ for (const [width,height,cols] of [[1920,1080,44],[1366,768,44],[390,844,140],[3
+     emit(preview);
+     send(peer,{type:'round_terminal_ready',sessionId,roundId:null,truncated:false});
+     const reader=page.locator('[data-terminal-reader]');
+-    await until(async()=>(await reader.textContent()).endsWith('LAST'));
++    await until(async()=>(await readerOutput(reader)).endsWith('LAST'));
+     await reader.hover();
+     assert.equal(history(),0);
+     if (width===1920) assert(await reader.evaluate(el=>el.scrollHeight===el.clientHeight));
+@@ -644,7 +662,7 @@ for (const [width,height,cols] of [[1920,1080,44],[1366,768,44],[390,844,140],[3
+     await page.keyboard.press('PageUp');
+     await page.mouse.wheel(0,-500);
+     await delay(100);
+-    const contents=await reader.textContent();
++    const contents=await readerOutput(reader);
+     assert.equal(contents.length,lines.join('\n').length);
+     assert(contents===lines.join('\n'),'terminal lines lost, duplicated or reordered');
+     assert.equal(history(),1);
+diff --git a/tests/session-round-ui/handoff.mjs b/tests/session-round-ui/handoff.mjs
+index 63b3606..5b41e8b 100644
+--- a/tests/session-round-ui/handoff.mjs
++++ b/tests/session-round-ui/handoff.mjs
+@@ -3,7 +3,7 @@
+ import assert from 'node:assert/strict';
+ import {randomUUID} from 'node:crypto';
+ import {setTimeout as delay} from 'node:timers/promises';
+-import {nativeReady,screen,tty,composer} from './native-terminal.mjs';
++import {exitClaude,nativeReady,screen,tty,composer} from './native-terminal.mjs';
+ 
+ const button=(page,name)=>page.getByRole('button',{name,exact:true}).filter({visible:true}).first();
+ const state=(view,id)=>view.received.findLast(f=>f.kind==='round_state' && f.sessionId===id);
+@@ -14,7 +14,7 @@ async function typeLine(page,text) {
+   await page.keyboard.press('Enter');
+ }
+ 
+-export async function verifyHandoff({request,project,windowFor,until,hold,reached,calls,origin,selectedCase,activePid,transcriptHash}) {
++export async function verifyHandoff({request,project,windowFor,until,hold,reached,calls,origin,selectedCase,activePid}) {
+   const create=async()=>(await request('/api/providers/sessions',{provider:'claude',projectPath:project})).data.sessionId;
+   const messages=async id=>(await request('/api/providers/sessions/'+id+'/messages')).data.messages;
+   const enabled=key=>!selectedCase || selectedCase===key;
+@@ -104,22 +104,16 @@ export async function verifyHandoff({request,project,windowFor,until,hold,reache
+         verified.push('stop');console.log('PASS remote stop after disconnect');
+         await reconnect(); await nativeReady(owner.page,until);
+       }
+-      if (enabled('manual')) {
+-        const marker='MANUAL-'+randomUUID(), edge=owner.received.length;
+-        await typeLine(owner.page,'/exit');
+-        await until(()=>owner.received.slice(edge).some(f=>f.type==='round_terminal_mode' && f.mode==='manual'),'native Claude exited to manual shell');
+-        // Claude can persist its own /exit command. Take the baseline once
+-        // Bash/PowerShell has taken over, immediately before manual input.
+-        const before=await messages(id), revision=state(peer,id).revision;
+-        const nativeBefore=await transcriptHash(id);
+-        const command=process.platform==='win32' ? "Write-Output ('MANUAL-' + '"+marker.slice(7)+"')" :
+-          "printf '%s%s\\n' 'MANUAL-' '"+marker.slice(7)+"'";
+-        await typeLine(owner.page,command);
+-        await until(async()=>(await screen(owner.page)).includes(marker),'actual manual interpreter output');
+-        assert.deepEqual(await messages(id),before,'manual shell changed Claude transcript');
++      if (enabled('exit')) {
++        const edge=owner.received.length;
++        const revision=state(peer,id).revision;
++        await exitClaude(owner.page,until);
++        assert(!owner.received.slice(edge).some(frame=>frame.mode==='manual'));
+         assert.equal(state(peer,id).revision,revision);
+-        assert.equal(await transcriptHash(id),nativeBefore,'manual bytes reached native JSONL');
+-        verified.push('manual');console.log('PASS manual interpreter and transcript isolation');
++        await button(owner.page,'Continue in Shell').click();
++        await nativeReady(owner.page,until);
++        assert.equal(await editor.inputValue(),draft);
++        verified.push('exit');console.log('PASS native exit, no interpreter, explicit reopen');
+       }
+     } catch (error) {
+       console.error('Owner screen:',(await screen(owner.page)).slice(-1600),'Peer screen:',(await screen(peer.page)).slice(-1600),
+diff --git a/tests/session-round-ui/live.mjs b/tests/session-round-ui/live.mjs
+index 6f226dd..1397512 100644
+--- a/tests/session-round-ui/live.mjs
++++ b/tests/session-round-ui/live.mjs
+@@ -12,11 +12,11 @@ import os from 'node:os';
+ import path from 'node:path';
+ import { setTimeout as delay } from 'node:timers/promises';
+ import { verifyHandoff } from './handoff.mjs';
+-import { screen, menuAppearance, nativeReady, assertSlashMenu, composer, tty } from './native-terminal.mjs';
++import { screen, menuAppearance, exitClaude, nativeReady, assertSlashMenu, composer, tty } from './native-terminal.mjs';
+ 
+ const { chromium } = await import(process.env.IGEMINI_TEST_PLAYWRIGHT || 'playwright');
+ const selectedCase = process.argv.find(arg => arg.startsWith('--case='))?.slice(7);
+-const controlCases = ['menu','form','stop','manual','race'];
++const controlCases = ['menu','form','stop','exit','race'];
+ assert(!selectedCase || [...controlCases,'native','claude','codex','menu-sync','queue','long-shell'].includes(selectedCase),'Unknown --case');
+ const entryOnly = process.argv.includes('--entry-only');
+ const shared = process.argv.includes('--shared');
+@@ -40,6 +40,7 @@ if (selectedCase==='long-shell') Object.assign(env,{
+ const results = [], gates = new Map(), reached = new Set(), failures = [];
+ const output = [];
+ const calls = new Map();
++const resumeChecks = new Map();
+ const dualReplies = new Set();
+ let messageRequests = 0;
+ let server, serverClosed, origin, token, browser, latestShell, latestChat;
+@@ -69,6 +70,13 @@ const model = http.createServer(async (req, res) => {
+         assert.equal(data.model,'deepseek-v4-pro');
+         assert(raw.includes('EARLY-BOUNDARY 0') && raw.includes('LATE-BOUNDARY 899'),'native context lost seed messages');
+       }
++      if (resumeChecks.has(marker)) {
++        const expected = resumeChecks.get(marker);
++        const prior = messages.slice(0,msgIndex).filter(message=>message.role==='assistant').flatMap(textOf).join('\n');
++        for (const previous of expected)
++          assert.equal(prior.split('CONFIRMED '+previous).length,2,'reopened Shell lost or repeated a prior answer');
++        resumeChecks.delete(marker);
++      }
+       reached.add(marker);
+       calls.set(marker,(calls.get(marker)||0)+1);
+       const probeTool = process.argv.includes('--dual') && marker.startsWith('NATIVE-HOLD-') && calls.get(marker)===1;
+@@ -188,17 +196,6 @@ function activePid(id, roundId) {
+     return db.prepare('SELECT pid FROM ig_session_rounds WHERE session=? AND token=? AND outcome IS NULL').get(id,roundId)?.pid;
+   } finally { db.close(); }
+ }
+-async function transcriptHash(id) {
+-  const db = new DatabaseSync(env.DATABASE_PATH,{readOnly:true,timeout:3000});
+-  let filename;
+-  try { filename=db.prepare('SELECT jsonl_path FROM sessions WHERE session_id=?').get(id)?.jsonl_path; }
+-  finally { db.close(); }
+-  if (!filename) return null;
+-  const file=await fs.realpath(filename);
+-  const relative=path.relative(config,file);
+-  assert(relative && relative!=='..' && !relative.startsWith('..'+path.sep) && !path.isAbsolute(relative));
+-  return createHash('sha256').update(await fs.readFile(file)).digest('hex');
+-}
+ async function peerTurn(page, expected) {
+   const panel = page.locator('[data-shell-peer-turn]:visible');
+   if (!await panel.count()) return false;
+@@ -281,6 +278,15 @@ async function testSharedShell(mobileOwner) {
+   const state = view => view.received.findLast(frame => frame.kind==='round_state' && frame.sessionId===id);
+   const open = view => view.page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first().click();
+   const button = (view,name) => view.page.getByRole('button',{name,exact:true}).filter({visible:true}).first();
++  const writable = view => until(async () => {
++    const round = state(view);
++    const control = view.received.findLast(frame=>frame.type==='round_terminal_control' && frame.sessionId===id);
++    if (!round?.isOwner || !control || control.mirror || control.controlEpoch!==round.controlEpoch ||
++        control.roundId!==round.roundId || control.questionId!==(round.question?.id ?? null)) return false;
++    if (await view.page.locator('[data-terminal-reader]:visible').count()) return false;
++    const input = tty(view.page);
++    return await input.count()===1 && input.evaluate(element=>!element.closest('[inert],[aria-hidden="true"]') && !element.disabled && !element.readOnly);
++  },'matching ownership and writable terminal');
+   const visible = async (view,value) => {
+     const selector = state(view)?.isOwner ? '.xterm:visible .xterm-rows' : '[data-terminal-reader]:visible';
+     const text = await view.page.locator(selector).allTextContents();
+@@ -308,6 +314,7 @@ async function testSharedShell(mobileOwner) {
+     await button(second,'Take over').click();
+     await until(()=>state(second)?.isOwner && !state(first)?.isOwner,'new writer');
+     await until(()=>visible(second,prompt.slice(0,-2)),'preserved editor');
++    await writable(second);
+     await tty(second.page).pressSequentially(prompt.slice(-2));
+     await tty(second.page).press('Enter');
+     await until(()=>reached.has(prompt),'shared native submit');
+@@ -318,6 +325,7 @@ async function testSharedShell(mobileOwner) {
+     assert(pid>0);
+     await button(first,'Take over').click();
+     await until(()=>state(first)?.isOwner && !state(second)?.isOwner,'reverse live takeover');
++    await writable(first);
+     await until(()=>button(first,'Stop turn').isEnabled({timeout:300}).catch(()=>false),'live writer screen');
+     assert.equal(activePid(id,token),pid);
+     await tty(first.page).pressSequentially(next);
+@@ -358,6 +366,7 @@ async function testSharedShell(mobileOwner) {
+       (await first.page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).count()),'restore tab');
+     if (!await first.page.locator('[data-terminal-reader]:visible').count()) await open(first);
+     await until(()=>visible(first,'CONFIRMED'+next),'reconnect to same screen');
++    await writable(second);
+     await tty(second.page).pressSequentially(final);
+     await tty(second.page).press('Enter');
+     await until(async()=>await visible(first,'CONFIRMED'+final) && await visible(second,'CONFIRMED'+final),'both screens render before model EOF');
+@@ -374,6 +383,7 @@ async function testSharedShell(mobileOwner) {
+     }
+     if (process.argv.includes('--shared-menu')) {
+       const ask = 'NATIVE-MENU-'+randomUUID().slice(0,8);
++      await writable(second);
+       await tty(second.page).pressSequentially(ask);
+       await tty(second.page).press('Enter');
+       await until(()=>state(second)?.question && visible(first,'Amberaperture'),'peer sees native menu');
+@@ -386,6 +396,7 @@ async function testSharedShell(mobileOwner) {
+       await button(first,'Take over').click();
+       await until(async()=>state(first)?.isOwner && state(first).question?.id===menuId &&
+         /❯\s*2\.\s*\[.\] Amber aperture/.test(await screen(first.page)),'menu focus after takeover');
++      await writable(first);
+       assert.equal(activePid(id,state(first).roundId),menuPid);
+       await tty(first.page).press('Enter');
+       await until(async()=>/\[[✔✓x]\] Amber aperture/.test(await screen(first.page)),'selected after takeover');
+@@ -398,15 +409,28 @@ async function testSharedShell(mobileOwner) {
+       await until(()=>state(second)?.isOwner && visible(second,'CONFIRMED'+ask),'owner ready');
+       console.log('PASS menu focus, same native process, one accepted answer');
+     }
+-    await tty(second.page).pressSequentially('/exit');
+-    await tty(second.page).press('Enter');
+-    await until(()=>second.received.some(frame=>frame.type==='round_terminal_mode' && frame.mode==='manual'),'manual terminal');
+-    await tty(second.page).pressSequentially('echo ONLY-LOCAL');
+-    await tty(second.page).press('Enter');
+-    await until(()=>visible(second,'ONLY-LOCAL'),'manual input');
+-    assert(!JSON.stringify(first.received).includes('ONLY-LOCAL'));
+-    assert(!first.received.some(frame=>frame.type==='round_terminal_mode' && frame.mode==='manual'));
+-    console.log('PASS shared native Shell: editor, takeover, same pid, stop, queued successor, reload, continue, manual isolation', {mobileOwner,late});
++    await writable(second);
++    const prior = second.received.findLast(frame=>frame.type==='round_terminal_control').instanceId;
++    await exitClaude(second.page,until);
++    await until(()=>button(first,'Continue in Shell').isVisible(),'peer terminal closed');
++    for (const view of [first,second]) {
++      assert(!view.received.some(frame=>frame.mode==='manual'));
++      await until(()=>state(view)?.hasOwner===false,'exit released control');
++    }
++    await button(first,'Continue in Shell').click();
++    await nativeReady(first.page,until);
++    await writable(first);
++    const renewed = first.received.findLast(frame=>frame.type==='round_terminal_control');
++    assert(renewed.instanceId && renewed.instanceId!==prior);
++    const afterExit = marker();
++    resumeChecks.set(afterExit,[next,final]);
++    await tty(first.page).pressSequentially(afterExit);
++    await tty(first.page).press('Enter');
++    await until(()=>state(first)?.phase==='idle' && visible(first,'CONFIRMED'+afterExit),'resumed on the other device');
++    assert(!resumeChecks.has(afterExit));
++    assert.equal(calls.get(afterExit),1);
++    assert.equal(calls.get(final),1);
++    console.log('PASS shared native Shell: editor, takeover, same pid, stop, queued successor, reload, continue, clean exit and reopen', {mobileOwner,late});
+   } catch (error) {
+     for (const view of [first,second]) console.error('Fixture',state(view)?.phase,state(view)?.isOwner,
+       view.frames.filter(frame=>frame.type==='input').map(frame=>frame.data).join('').slice(-100),
+@@ -1008,21 +1032,25 @@ try {
+     assert.deepEqual(failures,[]);
+     console.log(JSON.stringify({version,results}));
+   } else if (!entryOnly) {
+-    const ids = {};
+     if (selectedCase === 'queue' || (!selectedCase && !process.argv.includes('--controls-only'))) {
+       await testQueue();
+       await testQueue(true);
+     }
+-    for (const [provider, id] of selectedCase === 'queue' ? [] : [['claude', native], ['codex', external]]) {
+-      const result = (await request('/api/session-copies/import', { provider, sourceIds: [id] })).results[0];
+-      assert.equal(result.status, 'imported', JSON.stringify(result));
+-      ids[provider] = result.id;
++    const pairs = ['native', 'claude', 'codex'].filter(kind=>
++      !process.argv.includes('--controls-only') && (!selectedCase || selectedCase===kind));
++    if (pairs.length) {
++      const ids = {};
++      for (const [provider, id] of [['claude', native], ['codex', external]]) {
++        const result = (await request('/api/session-copies/import', { provider, sourceIds: [id] })).results[0];
++        assert.equal(result.status, 'imported', JSON.stringify(result));
++        ids[provider] = result.id;
++      }
++      ids.native = (await request('/api/providers/sessions', { provider: 'claude', projectPath: project })).data.sessionId;
++      for (const kind of pairs) await testPair(kind, ids[kind], kind === 'codex' ? ids.claude : ids.codex);
+     }
+-    ids.native = (await request('/api/providers/sessions', { provider: 'claude', projectPath: project })).data.sessionId;
+-    for (const kind of ['native', 'claude', 'codex'].filter(k=>!process.argv.includes('--controls-only') && (!selectedCase || selectedCase===k))) await testPair(kind, ids[kind], kind === 'codex' ? ids.claude : ids.codex);
+     assert.deepEqual(await sourceManifest(),originals);
+     if (!process.argv.includes('--controls-only') && (!selectedCase || selectedCase==='menu-sync')) await testActiveMenu();
+-    const handoff = (!selectedCase || controlCases.includes(selectedCase)) && await verifyHandoff({ request, project, windowFor, until, hold, reached, calls, origin, selectedCase, activePid, transcriptHash });
++    const handoff = (!selectedCase || controlCases.includes(selectedCase)) && await verifyHandoff({ request, project, windowFor, until, hold, reached, calls, origin, selectedCase, activePid });
+     assert.deepEqual(await sourceManifest(),originals);
+     assert.deepEqual(failures, []);
+     console.log(JSON.stringify({version,results,handoff,unchangedOriginalFiles:Object.values(originals).filter(v=>v!=='directory').length}));
+diff --git a/tests/session-round-ui/native-terminal.mjs b/tests/session-round-ui/native-terminal.mjs
+index 0fd33a1..ce137ce 100644
+--- a/tests/session-round-ui/native-terminal.mjs
++++ b/tests/session-round-ui/native-terminal.mjs
+@@ -44,6 +44,16 @@ export async function menuAppearance(page) {
+     }));
+ }
+ 
++export async function exitClaude(page, until) {
++  await tty(page).pressSequentially('/exit');
++  await until(async () => {
++    const visible = await screen(page);
++    return /❯\s*\/exit\s/.test(visible) && /^ *\/exit\s{2,}\S/m.test(visible);
++  },'native exit command and completion');
++  await tty(page).press('Enter');
++  await until(()=>page.getByRole('button',{name:'Continue in Shell',exact:true}).isVisible(),'native terminal closed');
++}
++
+ export async function assertSlashMenu(view, until, modelCalls) {
+   const {page} = view;
+   await nativeReady(page,until);
