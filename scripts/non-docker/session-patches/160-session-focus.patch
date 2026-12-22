@@ -1,0 +1,1464 @@
+diff --git a/server/modules/websocket/services/round-protocol.js b/server/modules/websocket/services/round-protocol.js
+index 88cabe8..b6f15c7 100644
+--- a/server/modules/websocket/services/round-protocol.js
++++ b/server/modules/websocket/services/round-protocol.js
+@@ -1,5 +1,5 @@
+ import { randomUUID } from 'node:crypto';
+ import { observe, control, presenceChanged, validateClient } from './session-rounds.js';
+-import { sharedShell, trackWindow, windowChannel } from './shared-control.js';
++import { selectSession, sharedShell, trackWindow, windowChannel } from './shared-control.js';
+ import { sessionsDb } from '../../database/index.js';
+ 
+@@ -17,4 +17,9 @@ export function newChannel(ws, principal) {
+ }
+ function key(id,client,side = 'chat') { return JSON.stringify(sharedShell ? [id,client,side] : [id,client]); }
++function registerWindow(ctx, ws, client) {
++  if (ctx.principal == null || ws.readyState !== 1) throw Error('Authentication required');
++  if (!ctx.windows.has(client)) ctx.windows.set(client,trackWindow(ctx.principal,client,ws,presenceChanged));
++  if (windowChannel(ctx.principal,client) !== ws) throw Error('STALE_CONNECTION');
++}
+ export function bind(ws,id,client,shell,side = shell ? 'shell' : 'chat') {
+   const ctx = channels.get(ws);
+@@ -22,8 +27,6 @@ export function bind(ws,id,client,shell,side = shell ? 'shell' : 'chat') {
+   const binding = key(id,validateClient(client),side);
+   if (sharedShell) {
+-    if (ctx.principal == null || ws.readyState !== 1) throw Error('Authentication required');
+     if (side !== 'shell' && side !== 'chat') throw Error('INVALID_SIDE');
+-    if (!ctx.windows.has(client)) ctx.windows.set(client,trackWindow(ctx.principal,client,ws,presenceChanged));
+-    if (windowChannel(ctx.principal,client) !== ws) throw Error('STALE_CONNECTION');
++    registerWindow(ctx, ws, client);
+   }
+   const existing = ctx.bindings.get(binding);
+@@ -62,4 +65,11 @@ export function roundMessage(ws,data,answer) {
+   const ctx = channels.get(ws);
+   try {
++    if (sharedShell && data.type === 'round.select') {
++      const client = validateClient(data.clientId);
++      if (data.sessionId !== null && typeof data.sessionId !== 'string') throw Error('Invalid session');
++      registerWindow(ctx, ws, client);
++      selectSession(ctx.principal, client, ws, data.sessionId);
++      return;
++    }
+     if (data.type === 'round.observe') { bind(ws,data.sessionId,data.clientId,data.side==='shell' && data.follow !== false,data.side); return; }
+     if (data.type === 'round.unobserve') {
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+index 27c7b53..a05b550 100644
+--- a/server/modules/websocket/services/round-shell.js
++++ b/server/modules/websocket/services/round-shell.js
+@@ -24,5 +24,5 @@ import { sharedShell } from './shared-control.js';
+ import { createShellRelay } from './shell-relay.js';
+ import { queuedNative } from './native-queue.js';
+-import { noteInput, confirmInput, safeToRetire, shellIdleMs } from './shell-idle.js';
++import { noteInput, confirmInput, safeToRelease, safeToRetire, shellIdleMs } from './shell-idle.js';
+ 
+ const consoles = new Map();
+@@ -32,4 +32,35 @@ let shuttingDown = false;
+ const size = (n,fallback) => Number.isInteger(n) && n > 0 && n <= 1000 ? n : fallback;
+ 
++if (sharedShell) roundEvents.on('releaseCheck',(id,principal,callback) => {
++  const key = JSON.stringify([principal,id]);
++  const pending = consoles.get(key);
++  if (!pending) return callback(true);
++  const check = pending.then(async term => {
++    const timeout = new AbortController();
++    const safe = await Promise.race([
++      safeToRelease(term,nativeStatus,canRetireShell,queuedNative),
++      delay(5000,false,{ref:false,signal:timeout.signal})
++    ]).catch(() => false).finally(() => timeout.abort());
++    const pause = term.releaseDelay ?? 100;
++    if (!safe && !term.disposed && !term.job && term.proc?.started && !term.proc.unsent &&
++        !term.proc.submissions && !term.releaseTimer && pause <= 1600) {
++      term.releaseTimer = setTimeout(() => retryRelease(term,pause*4),pause).unref();
++    }
++    return safe;
++  });
++  check.then(
++    safe => callback(safe && !shuttingDown && consoles.get(key) === pending),
++    () => callback(false)
++  );
++});
++
++function retryRelease(term,pause = 100) {
++  if (!term.shared || shuttingDown) return;
++  clearTimeout(term.releaseTimer);
++  term.releaseTimer = null;
++  term.releaseDelay = pause;
++  roundEvents.emit('releaseRetry',term.id,term.principal);
++}
++
+ function updateControl(term) {
+   if (!term.shared || term.disposed) return;
+@@ -252,5 +283,8 @@ async function finish(job) {
+   });
+   await job.finishing;
+-  if (term.job === job) term.job = null;
++  if (term.job === job) {
++    term.job = null;
++    retryRelease(term);
++  }
+   evictWhenUnused(term);
+ }
+@@ -616,5 +650,8 @@ async function createConsole(key,id,principal,client,cols,rows) {
+   const listener = net.createServer(socket => {
+     sockets.add(socket);
+-    socket.once('close',() => sockets.delete(socket));
++    socket.once('close',() => {
++      sockets.delete(socket);
++      if (!term.job && !term.disposed) retryRelease(term);
++    });
+     controlPipe(term,socket);
+   });
+@@ -644,4 +681,5 @@ async function createConsole(key,id,principal,client,cols,rows) {
+     stopProcess(term.proc);
+     if (exited) releaseShell(id,principal,term.client);
++    retryRelease(term);
+   };
+   function onCommit(session,result,status,run) {
+@@ -662,4 +700,5 @@ async function createConsole(key,id,principal,client,cols,rows) {
+         // committed revision immediately. Only a native submit can rebase.
+       }
++      if (!term.job) retryRelease(term);
+     } catch (e) { failTerminal(term,e); }
+   }
+@@ -718,11 +757,17 @@ export async function attachConsole(ws,principal,data) {
+     }
+   }
+-  const detach = observe(id,principal,client,() => {});
+-  const mirror = term.shared && claimShell(id,principal,client,Boolean(data.instanceId)).owner !== client;
++  const detach = observe(id,principal,client,() => {},false,false,term.instanceId);
++  const mirror = term.shared && claimShell(id,principal,client,Boolean(data.instanceId || data.claimOnFocus)).owner !== client;
+   const peer = {client,mirror,delivery:data.delivery === 1,token:data.attach ? data.roundId : null,pending:[],bytes:0};
+   clearTimeout(term.timer);
+   term.timer = null;
+   term.peers.set(ws,peer);
+-  const release = () => { peer.release?.(); term.peers.delete(ws); detach(); evictWhenUnused(term); };
++  const release = () => {
++    peer.release?.();
++    term.peers.delete(ws);
++    detach();
++    evictWhenUnused(term);
++    retryRelease(term);
++  };
+   ws.once('close',release);
+   if (peer.delivery && !term.proc && !term.replay) {
+diff --git a/server/modules/websocket/services/session-rounds.js b/server/modules/websocket/services/session-rounds.js
+index 089c8f2..d0de286 100644
+--- a/server/modules/websocket/services/session-rounds.js
++++ b/server/modules/websocket/services/session-rounds.js
+@@ -4,5 +4,5 @@ import { createHash, randomUUID } from 'node:crypto';
+ import { EventEmitter } from 'node:events';
+ import { getConnection } from '../../database/connection.js';
+-import { checkPresence, grantControl, sessionControl, sharedShell, shellControl, windowChannel } from './shared-control.js';
++import { checkPresence, grantControl, sessionControl, sharedShell, shellControl, windowSelection } from './shared-control.js';
+ 
+ export { shellControl };
+@@ -136,5 +136,5 @@ export function claimShell(id, principal, client, reconnect = false) {
+   const state = sessionControl(id, principal);
+   const run = live.get(id);
+-  if (sharedShell && !reconnect && !state.owner && (!run || (run.principal === principal && run.side === 'shell'))) {
++  if (sharedShell && !reconnect && !state.owner && !state.protected && !run && canRetireShell(id)) {
+     transfer(state, client);
+     publish(id, principal);
+@@ -164,10 +164,40 @@ export function presenceChanged(state) {
+ function expireControl(state) {
+   transfer(state, null);
++  state.protected = true;
+   presenceChanged(state);
+ }
+ 
++function reconcileOwner(state) {
++  const { id, principal, owner } = state;
++  const selected = windowSelection(principal, owner);
++  state.check = null;
++  if (!state.protected && (!owner || selected === undefined || selected === id)) {
++    checkPresence(state, connected, expireControl);
++    return;
++  }
++  clearTimeout(state.timer);
++  state.timer = null;
++  if (connected(state) || !canRetireShell(id)) return;
++  const check = state.check = {};
++  const complete = safe => {
++    if (state.check !== check) return;
++    state.check = null;
++    if (!safe || state.owner !== owner || windowSelection(principal, owner) !== selected ||
++        connected(state) || !canRetireShell(id)) return;
++    if (owner) transfer(state, null);
++    else state.protected = false;
++    presenceChanged(state);
++  };
++  if (!roundEvents.emit('releaseCheck', id, principal, complete)) complete(true);
++}
++
++if (sharedShell) roundEvents.on('releaseRetry', (id, principal) => {
++  const state = sessionControl(id, principal);
++  if (state.owner || state.protected) reconcileOwner(state);
++});
++
+ function publish(id, principal = live.get(id)?.principal) {
+   if (sharedShell && principal != null) {
+-    checkPresence(sessionControl(id, principal), connected, expireControl);
++    reconcileOwner(sessionControl(id, principal));
+     roundEvents.emit('control', id, principal);
+   }
+@@ -199,5 +229,6 @@ function sendState(target,previewOnly = false) {
+     roundId: run?.token ?? lost?.token ?? null, phase: run?.phase ?? (recovering.has(id) ? 'syncing' : lost ? 'stopping' : 'idle'),
+     side: run?.side ?? null, isOwner: Boolean(owner),
+-    ...(state ? {shared:true, controlEpoch:state.controlEpoch, hasOwner:state.owner !== null} : {}),
++    ...(state ? {shared:true, controlEpoch:state.controlEpoch, hasOwner:state.owner !== null,
++      needsTakeover:!state.owner && Boolean(state.protected || queued)} : {}),
+     previousRevision: previous?.revision ?? 0,
+     ...(follows(target,run) ? {shellFeed:run.shellFeed ?? []} : {}),
+@@ -212,6 +243,8 @@ function sendState(target,previewOnly = false) {
+ }
+ function connected(run) {
+-  if (sharedShell && windowChannel(run.principal, run.owner)) return true;
+-  return [...(observers.get(run.id) ?? [])].some(entry => !entry.channel && entry.principal === run.principal && entry.client === run.owner);
++  const selected = sharedShell ? windowSelection(run.principal, run.owner) : undefined;
++  if (selected === run.id) return true;
++  return [...(observers.get(run.id) ?? [])].some(entry => (!entry.channel || selected === undefined)
++    && entry.principal === run.principal && entry.client === run.owner);
+ }
+ export function validateClient(value) {
+@@ -219,8 +252,8 @@ export function validateClient(value) {
+   return value;
+ }
+-export function observe(id, principal, client, send, shell = false, channel = false) {
++export function observe(id, principal, client, send, shell = false, channel = false, instanceId = null) {
+   validateClient(client);
+   if (principal == null) throw Error('Authentication required');
+-  const entry = { id, principal, client, send, shell, channel };
++  const entry = { id, principal, client, send, shell, channel, instanceId };
+   let group = observers.get(id);
+   if (!group) observers.set(id, group = new Set());
+@@ -318,5 +351,5 @@ function changeQueued(data, principal, run) {
+   })();
+   if (run) run.next = null;
+-  publish(data.sessionId);
++  publish(data.sessionId, principal);
+   return queued.parent;
+ }
+@@ -324,5 +357,6 @@ function changeQueued(data, principal, run) {
+ export function checkChatControl(data, principal, client) {
+   const state = sessionControl(data.sessionId, principal);
+-  if (client !== data.clientId || (state.owner && state.owner !== client)) throw Error('NOT_OWNER');
++  if (client !== data.clientId || (state.owner && state.owner !== client) ||
++      (!state.owner && (state.protected || queuedMessage(data.sessionId, principal)))) throw Error('NOT_OWNER');
+   if ((data.controlEpoch ?? 0) !== state.controlEpoch || (data.side && data.side !== 'chat'))
+     throw Error('STALE_CONTROL');
+@@ -445,4 +479,14 @@ export function control(data, principal, answer) {
+       throw Error('STALE_CONTROL');
+     if (!run && orphan(data.sessionId)) throw Error('TRANSCRIPT_SYNCING');
++    if (data.type === 'round.claim') {
++      if (state.owner || state.protected || run || !canRetireShell(state.id) || data.side !== 'shell' || data.roundId !== null ||
++          windowSelection(principal, data.clientId) !== data.sessionId ||
++          !data.instanceId || ![...(observers.get(data.sessionId) ?? [])].some(entry =>
++            entry.principal === principal && entry.client === data.clientId && entry.instanceId === data.instanceId))
++        throw Error('CLAIM_UNAVAILABLE');
++      transfer(state, data.clientId);
++      publish(state.id, principal);
++      return null;
++    }
+     if (data.type === 'round.stop') return sharedStop(data, state, run);
+     if (data.roundId !== (run?.token ?? null) || (run && run.side !== data.side)) throw Error('STALE_ROUND');
+diff --git a/server/modules/websocket/services/shared-control.js b/server/modules/websocket/services/shared-control.js
+index 0bf0dfa..1db4bf6 100644
+--- a/server/modules/websocket/services/shared-control.js
++++ b/server/modules/websocket/services/shared-control.js
+@@ -27,8 +27,22 @@ export function grantControl(state, owner) {
+   state.controlEpoch++;
+   state.natural = null;
++  state.check = null;
++  state.protected = false;
+ }
+ 
+ export function windowChannel(principal, client) {
+-  return windows.get(key(principal, client));
++  return windows.get(key(principal, client))?.socket;
++}
++
++export function windowSelection(principal, client) {
++  return windows.get(key(principal, client))?.session;
++}
++
++export function selectSession(principal, client, socket, id) {
++  const current = windows.get(key(principal, client));
++  if (!current || current.socket !== socket) throw Error('STALE_CONNECTION');
++  if (current.session === id) return;
++  current.session = id;
++  current.refresh();
+ }
+ 
+@@ -40,8 +54,9 @@ export function trackWindow(principal, client, socket, changed) {
+     }
+   };
+-  windows.set(identity, socket);
++  const current = { socket, refresh, session: undefined };
++  windows.set(identity, current);
+   refresh();
+   return () => {
+-    if (windows.get(identity) !== socket) return;
++    if (windows.get(identity) !== current) return;
+     windows.delete(identity);
+     refresh();
+diff --git a/server/modules/websocket/services/shell-idle.js b/server/modules/websocket/services/shell-idle.js
+index d3fb9d4..08da5cc 100644
+--- a/server/modules/websocket/services/shell-idle.js
++++ b/server/modules/websocket/services/shell-idle.js
+@@ -3,7 +3,11 @@ export const shellIdleMs = 30 * 60 * 1000;
+ export function noteInput(proc, data) {
+   if (!data || /^\x1b\[(?:I|O|\?1;2c)$/.test(data)) return;
+-  proc.unsent = true;
+-  proc.lastWasSubmit = data === '\r';
+-  if (proc.lastWasSubmit) proc.submissions = (proc.submissions ?? 0) + 1;
++  if (data !== '\r') {
++    proc.unsent = true;
++    return;
++  }
++  if (!proc.unsent) return;
++  proc.unsent = false;
++  proc.submissions = (proc.submissions ?? 0) + 1;
+ }
+ 
+@@ -12,11 +16,10 @@ export function confirmInput(proc, event) {
+       event.prompt.startsWith('<task-notification>')) return;
+   proc.submissions--;
+-  if (!proc.submissions && proc.lastWasSubmit) proc.unsent = false;
+ }
+ 
+-export async function safeToRetire(term, timer, status, idle, queued) {
++async function confirmedIdle(term, status, idle, queued, eligible, minimumAge) {
+   const proc = term.proc;
+   if (!proc) return false;
+-  const unchanged = () => term.timer === timer && !term.disposed && !term.peers.size && !term.job &&
++  const unchanged = () => eligible() && !term.disposed && !term.job &&
+     !term.offer && ![...term.hooks].some(socket => socket !== proc.nativeLink) &&
+     term.proc === proc && proc.started && !proc.killing && !proc.exited && !proc.restart &&
+@@ -25,7 +28,15 @@ export async function safeToRetire(term, timer, status, idle, queued) {
+   const {status:phase,statusUpdatedAt} = status(proc) ?? {};
+   if (phase !== 'idle' || !Number.isFinite(statusUpdatedAt) || statusUpdatedAt < proc.launchedAt ||
+-      Date.now() - statusUpdatedAt < shellIdleMs) return false;
++      Date.now() - statusUpdatedAt < minimumAge) return false;
+   if (await queued(proc.scope,true) || !unchanged()) return false;
+   const after = status(proc);
+   return after?.status === 'idle' && after.statusUpdatedAt === statusUpdatedAt;
+ }
++
++export function safeToRetire(term, timer, status, idle, queued) {
++  return confirmedIdle(term,status,idle,queued,() => term.timer === timer && !term.peers.size,shellIdleMs);
++}
++
++export function safeToRelease(term, status, idle, queued) {
++  return confirmedIdle(term,status,idle,queued,() => term.shared,0);
++}
+diff --git a/server/modules/websocket/tests/shared-control.test.js b/server/modules/websocket/tests/shared-control.test.js
+index a88a0d2..50792ec 100644
+--- a/server/modules/websocket/tests/shared-control.test.js
++++ b/server/modules/websocket/tests/shared-control.test.js
+@@ -12,6 +12,7 @@ process.env.DATABASE_PATH = database;
+ process.env.IGEMINI_SHARED_SHELL = '1';
+ const { getConnection } = await import('../../database/connection.js');
++const { selectSession, trackWindow } = await import('../services/shared-control.js');
+ const { canRetireShell, claimShell, committedBoundary, control, currentRound, enqueueChat, finishRound, isSessionRunning, releaseShell,
+-  mayContinueShell, mayOperate, observe, receipt, reserveShellSubmit, roundEvents, shellControl, startRound } =
++  mayContinueShell, mayOperate, observe, presenceChanged, receipt, reserveShellSubmit, roundEvents, shellControl, startRound } =
+   await import('../services/session-rounds.js');
+ const connection = getConnection();
+@@ -38,4 +39,80 @@ function fixture() {
+ }
+ 
++function openWindow(client, id) {
++  const socket = {};
++  const close = trackWindow(account, client, socket, presenceChanged);
++  const select = target => selectSession(account, client, socket, target);
++  select(id);
++  return { close, select };
++}
++
++test('a departed window waits for native input to drain; old release cannot clear a new selection', context => {
++  const first = fixture(), second = fixture(), client = randomUUID();
++  const window = openWindow(client, first.id);
++  context.after(window.close);
++  let decision;
++  const inspect = (id, principal, respond) => { decision = respond; };
++  roundEvents.on('releaseCheck', inspect);
++  context.after(() => roundEvents.off('releaseCheck', inspect));
++  const terminal = observe(first.id, account, client, () => {});
++  claimShell(first.id, account, client);
++  const epoch = first.state().controlEpoch;
++  window.select(second.id);
++  assert.equal(decision, undefined);
++  terminal();
++  const stale = decision;
++  window.select(first.id);
++  stale(true);
++  assert.equal(first.state().owner, client);
++  assert.equal(first.state().controlEpoch, epoch);
++  window.select(second.id);
++  decision(false);
++  assert.equal(first.state().owner, client);
++  roundEvents.emit('releaseRetry',first.id,account);
++  decision(true);
++  assert.equal(first.state().owner, null);
++  assert.equal(second.state().owner, null);
++});
++
++test('running and queued turns remain exclusive until final completion, independently of the new session',async context => {
++  const first = fixture(), second = fixture(), client = randomUUID();
++  const window = openWindow(client, first.id);
++  context.after(window.close);
++  const run = first.start('chat', client);
++  const queued = {...first.command('chat.queue',client,'chat',run.token),content:'pending'};
++  enqueueChat(queued,account,client,[]);
++  window.select(second.id);
++  const other = second.start('chat',client);
++  assert.equal(first.state().owner,client);
++  await finishRound(run,'completed',sync);
++  assert.equal(first.state().owner,client);
++  const next = first.start('chat',client,queued.requestId,run.token);
++  await finishRound(next,'completed',sync);
++  assert.equal(first.state().owner,null);
++  assert.equal(second.state().owner,client);
++  assert.equal(currentRound(second.id),other);
++  await finishRound(other,'completed',sync);
++});
++
++test('claim-if-free requires the selected terminal; a losing claim cannot become a takeover', context => {
++  const { id, state, command } = fixture();
++  const instanceId = randomUUID();
++  const clients = [randomUUID(),randomUUID()];
++  const windows = clients.map(client => openWindow(client,id));
++  const actions = clients.map((client,index) => {
++    context.after(observe(id, account, client, () => {}, false, false, instanceId));
++    context.after(windows[index].close);
++    return {...command('round.claim',client,'shell',null), instanceId};
++  });
++  windows[0].select(null);
++  assert.throws(() => control(actions[0],account), /CLAIM_UNAVAILABLE/);
++  windows[0].select(id);
++  assert.throws(() => control({...actions[0],instanceId:randomUUID()},account), /CLAIM_UNAVAILABLE/);
++  control(actions[1],account);
++  assert.throws(() => control(actions[0],account), /STALE_CONTROL/);
++  assert.throws(() => control({...actions[0],controlEpoch:state().controlEpoch},account), /CLAIM_UNAVAILABLE/);
++  assert.equal(state().owner,clients[1]);
++});
++
+ test('only the idle owner releases control; a held chat message prevents retirement',async()=>{
+   const {id,state,start,command}=fixture();
+@@ -216,4 +293,28 @@ test('an old expiry cannot revoke a reconnected owner or abort the running task'
+ });
+ 
++test('an expired window with an unsubmitted editor cannot be claimed by a passive viewer', context => {
++  context.mock.timers.enable({apis:['setTimeout']});
++  const { id, state, command } = fixture();
++  const viewer = randomUUID(), instanceId = randomUUID();
++  const window = openWindow(viewer,id);
++  context.after(window.close);
++  const owner = observe(id,account,desk,()=>{});
++  let latest;
++  const detach = observe(id,account,viewer,frame=>{latest=frame;},false,false,instanceId);
++  context.after(detach);
++  const protect = (target, principal, respond) => respond(false);
++  roundEvents.on('releaseCheck',protect);
++  context.after(()=>roundEvents.off('releaseCheck',protect));
++  claimShell(id,account,desk);
++  owner();
++  context.mock.timers.tick(31000);
++  assert.equal(state().owner,null);
++  assert(latest.needsTakeover);
++  assert.throws(()=>control({...command('round.claim',viewer,'shell',null),instanceId},account), /CLAIM_UNAVAILABLE/);
++  control(command('round.takeover',viewer,'shell',null),account);
++  assert.equal(state().owner,viewer);
++  assert(!latest.needsTakeover);
++});
++
+ test('reconnecting to an existing terminal never claims an expired lease', async context => {
+   context.mock.timers.enable({apis:['setTimeout']});
+diff --git a/server/modules/websocket/tests/shell-release.test.js b/server/modules/websocket/tests/shell-release.test.js
+new file mode 100644
+index 0000000..8743b15
+--- /dev/null
++++ b/server/modules/websocket/tests/shell-release.test.js
+@@ -0,0 +1,100 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { confirmInput, noteInput, safeToRelease, safeToRetire, shellIdleMs } from '../services/shell-idle.js';
++
++function fixture() {
++  const proc = {scope:{},started:true,launchedAt:Date.now()-100};
++  const term = {shared:true,proc,peers:new Map([['viewer',{}]]),hooks:new Set()};
++  const state = {status:'idle',statusUpdatedAt:Date.now()};
++  const check = (queued = async () => false, idle = () => true) =>
++    safeToRelease(term,() => state,idle,queued);
++  return {term,proc,state,check};
++}
++
++test('fresh idle shared Shell permits release with a viewer, not retirement',async () => {
++  const {term,proc,state,check} = fixture();
++  proc.nativeLink = {};
++  term.hooks.add(proc.nativeLink);
++  assert(await check());
++  assert(!await safeToRetire(term,undefined,() => state,() => true,async () => false));
++  assert(!await check(async (scope,strict) => {
++    assert.equal(scope,proc.scope);
++    assert.equal(strict,true);
++    return true;
++  }));
++  assert(!await check(undefined,() => false));
++});
++
++test('empty Enter never creates a receipt debt for release or retirement',async () => {
++  const {term,proc,state,check} = fixture();
++  term.peers.clear();
++  state.statusUpdatedAt -= shellIdleMs + 1000;
++  proc.launchedAt = state.statusUpdatedAt - 100;
++  const retire = () => safeToRetire(term,undefined,() => state,() => true,async () => false);
++  for (const input of ['\r','\x1b[I','\r','\x1b[O','\r']) {
++    noteInput(proc,input);
++    assert(await check());
++    assert(await retire());
++  }
++  noteInput(proc,'正常输入');
++  noteInput(proc,'\r');
++  noteInput(proc,'\r');
++  assert.equal(proc.submissions,1);
++  assert(!await check());
++  assert(!await retire());
++  confirmInput(proc,{prompt_id:'accepted',prompt:'正常输入'});
++  noteInput(proc,'\r');
++  assert(await check());
++  assert(await retire());
++});
++
++test('empty Enter cannot settle a queue or let a late receipt clear a newer draft',async () => {
++  const {proc,check} = fixture();
++  for (const text of ['first','second']) {
++    noteInput(proc,text);
++    noteInput(proc,'\r');
++    noteInput(proc,'\r');
++  }
++  confirmInput(proc,{prompt_id:'event',prompt:'<task-notification>done</task-notification>'});
++  assert.equal(proc.submissions,2);
++  confirmInput(proc,{prompt_id:'one',prompt:'first'});
++  noteInput(proc,'\r');
++  assert.equal(proc.submissions,1);
++  assert(!await check());
++  noteInput(proc,'\x1b[200~draft\rline two\x1b[201~');
++  confirmInput(proc,{prompt_id:'two',prompt:'second'});
++  assert.equal(proc.submissions,0);
++  assert(!await check());
++  assert(!JSON.stringify(proc).includes('line two'));
++  noteInput(proc,'\r');
++  assert(!await check());
++  confirmInput(proc,{prompt_id:'three',prompt:'draft\nline two'});
++  assert(await check());
++});
++
++test('unknown startup, drafts, menus and unsettled native input prevent release',async () => {
++  for (const change of [
++    ({proc}) => proc.started = false, ({proc}) => proc.submissions = 1,
++    ({proc}) => noteInput(proc,'/'), ({proc}) => noteInput(proc,'draft'),
++    ({state}) => state.status = 'waiting', ({state}) => state.status = 'busy',
++    ({state}) => state.statusUpdatedAt = 0, ({state}) => delete state.statusUpdatedAt,
++    ({term}) => term.offer = {}, ({term}) => term.proc = null,
++  ]) {
++    const current = fixture();
++    change(current);
++    assert.equal(await current.check(),false,String(change));
++  }
++});
++
++test('release rechecks the same process and idle state after the native queue read',async () => {
++  for (const change of [
++    ({term}) => term.job = {}, ({term}) => term.disposed = true,
++    ({term}) => term.hooks.add({}), ({proc}) => proc.restart = {},
++    ({proc}) => proc.killing = true, ({proc}) => proc.exited = true,
++    ({term,proc}) => term.proc = {...proc}, ({state}) => state.statusUpdatedAt++,
++    ({proc}) => noteInput(proc,'draft'),
++  ]) {
++    const current = fixture();
++    assert.equal(await current.check(async () => { change(current); return false; }),false,String(change));
++  }
++});
+diff --git a/src/components/app/AppContent.tsx b/src/components/app/AppContent.tsx
+index 3dece86..8173d25 100644
+--- a/src/components/app/AppContent.tsx
++++ b/src/components/app/AppContent.tsx
+@@ -6,5 +6,5 @@ import { SessionCopiesProvider } from '../session-copies/CopyContext';
+ import { useAuth } from '../auth/context/AuthContext';
+ import { promoteComposerDraft } from '../session-rounds/useComposerDraft';
+-import { isShellDraft, releaseShellDraft } from '../standalone-shell/draftSession';
++import { isShellDraft, releaseShellDraft, useWindowSelection } from '../standalone-shell/draftSession';
+ import Sidebar from '../sidebar/view/Sidebar';
+ import MainContent from '../main-content/view/MainContent';
+@@ -99,4 +99,6 @@ function AppContentInner() {
+   }, [selectedProject, sessionId]);
+ 
++  useWindowSelection(ws, String(draftAccount ?? ''), sessionId, selectedProject);
++
+   useEffect(() => subscribe(event => {
+     const id = event.sessionId;
+@@ -175,10 +177,9 @@ function AppContentInner() {
+       }
+ 
+-      setActiveTab('chat');
+       setSidebarOpen(false);
+       void refreshProjectsSilently();
+ 
+       if (typeof message.sessionId === 'string' && message.sessionId) {
+-        navigate(`/session/${message.sessionId}`);
++        navigate(`/session/${message.sessionId}`, { state: { openChat: true } });
+         return;
+       }
+@@ -192,5 +193,5 @@ function AppContentInner() {
+       navigator.serviceWorker.removeEventListener('message', handleServiceWorkerMessage);
+     };
+-  }, [navigate, refreshProjectsSilently, setActiveTab, setSidebarOpen]);
++  }, [navigate, refreshProjectsSilently, setSidebarOpen]);
+ 
+   // Pending tool permissions are recovered through the `chat.subscribe` flow:
+diff --git a/src/components/chat/hooks/useChatComposerState.ts b/src/components/chat/hooks/useChatComposerState.ts
+index 104d232..6a97ac2 100644
+--- a/src/components/chat/hooks/useChatComposerState.ts
++++ b/src/components/chat/hooks/useChatComposerState.ts
+@@ -792,9 +792,17 @@ export function useChatComposerState({
+         const sameIntent = sameFiles && previous.sessionId === targetSessionId && previous.text === currentInput;
+         const requestId = sameIntent ? previous.requestId : newRequestId();
+-        saveChatAttempt(receiptKey, { sessionId: targetSessionId, requestId, text: currentInput, files: attachedImages, queued: Boolean(afterRound) });
++        const rememberAttempt = () => saveChatAttempt(receiptKey, {
++          sessionId: targetSessionId, requestId, text: currentInput, files: attachedImages, queued: Boolean(afterRound),
++        });
++        const probeFirst = round.shared && !round.sessionId && !afterRound;
++        if (!probeFirst) rememberAttempt();
+         const forgetAttempt = () => clearChatAttempt(receiptKey, requestId);
+         const accepted = await round.start(targetSessionId, messageContent, {
+           ...buildSendOptions(messageContent), images: uploadedImages,
+-        }, requestId, forgetAttempt, afterRound);
++        }, requestId, forgetAttempt, afterRound, () => {
++          if (activeDraft.current !== draftKey || inputValueRef.current !== currentInput) return false;
++          rememberAttempt();
++          return true;
++        });
+         if (!accepted) return;
+         forgetAttempt();
+diff --git a/src/components/chat/hooks/useChatSessionState.ts b/src/components/chat/hooks/useChatSessionState.ts
+index e5bb1a3..815de36 100644
+--- a/src/components/chat/hooks/useChatSessionState.ts
++++ b/src/components/chat/hooks/useChatSessionState.ts
+@@ -1,3 +1,4 @@
+ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
++import { useParams } from 'react-router-dom';
+ 
+ import { authenticatedFetch } from '../../../utils/api';
+@@ -104,5 +105,7 @@ export function useChatSessionState({
+   sessionStore,
+ }: UseChatSessionStateArgs) {
+-  const [currentSessionId, setCurrentSessionId] = useState<string | null>(selectedSession?.id || null);
++  const { sessionId: routeId } = useParams();
++  const [loadedId, setCurrentSessionId] = useState<string | null>(selectedSession?.id || null);
++  const currentSessionId = routeId === loadedId ? loadedId : null;
+   const [isLoadingSessionMessages, setIsLoadingSessionMessages] = useState(false);
+   const [isLoadingMoreMessages, setIsLoadingMoreMessages] = useState(false);
+@@ -523,5 +526,5 @@ export function useChatSessionState({
+     }
+ 
+-    const sessionChanged = currentSessionId !== null && currentSessionId !== selectedSessionId;
++    const sessionChanged = loadedId !== null && loadedId !== selectedSessionId;
+     if (sessionChanged) {
+       resetStreamingState();
+diff --git a/src/components/main-content/view/MainContent.tsx b/src/components/main-content/view/MainContent.tsx
+index 40b456d..0c3d0e0 100644
+--- a/src/components/main-content/view/MainContent.tsx
++++ b/src/components/main-content/view/MainContent.tsx
+@@ -118,5 +118,5 @@ function MainContent({
+   useEffect(() => {
+     if (!shouldShowTasksTab && activeTab === 'tasks') {
+-      setActiveTab('chat');
++      setActiveTab(current => current === 'tasks' ? 'chat' : current);
+     }
+   }, [shouldShowTasksTab, activeTab, setActiveTab]);
+@@ -140,5 +140,5 @@ function MainContent({
+   useEffect(() => {
+     if (!shouldShowBrowserTab && activeTab === 'browser') {
+-      setActiveTab('chat');
++      setActiveTab(current => current === 'browser' ? 'chat' : current);
+     }
+   }, [shouldShowBrowserTab, activeTab, setActiveTab]);
+diff --git a/src/components/session-rounds/roundObserver.test.tsx b/src/components/session-rounds/roundObserver.test.tsx
+index a90e874..96d67be 100644
+--- a/src/components/session-rounds/roundObserver.test.tsx
++++ b/src/components/session-rounds/roundObserver.test.tsx
+@@ -54,4 +54,27 @@ const markup = (round: RoundObserver) => localized(<RoundControls round={round}
+ const last = <T,>(items: T[]) => items[items.length - 1];
+ 
++test('vacant Shell requests control only against the current idle epoch without showing takeover', () => {
++  const channel = new MockChannel();
++  const shell = new RoundObserver('copy', 'chat-window', 'shell', channel, async () => true, true);
++  shell.connect();
++  channel.state({ shared: true, hasOwner: false, controlEpoch: 5 });
++  assert.equal(shell.canTakeOver(), false);
++  shell.claimIfFree('term', 4);
++  assert.equal(channel.sent.length, 1);
++  shell.claimIfFree('term', 5);
++  assert.equal(last(channel.sent).type, 'round.claim');
++  assert.equal(last(channel.sent).controlEpoch, 5);
++  channel.state({ shared: true, hasOwner: false, needsTakeover: true, controlEpoch: 5 });
++  shell.claimIfFree('term', 5);
++  assert.equal(channel.sent.length, 2);
++  assert(shell.canTakeOver());
++  assert(!shell.canStart());
++  channel.state({ shared: true, hasOwner: true, controlEpoch: 6 });
++  shell.claimIfFree('term', 6);
++  assert.equal(channel.sent.length, 2);
++  assert(shell.canTakeOver());
++  shell.disconnect();
++});
++
+ test('shared ownership persists at idle and limits takeover and editing to the executing surface', async () => {
+   const channel = new MockChannel();
+@@ -656,2 +679,95 @@ test('a hidden chat defers reads and a pending transcript can stop but never que
+   round.disconnect();
+ });
++
++function reservedChat() {
++  const channel = new MockChannel();
++  const round = new RoundObserver(null, 'chat-window', 'chat', channel, async () => true, true);
++  round.connect();
++  return { channel, round };
++}
++
++test('first shared chat uses the reserved Shell session epoch only after its own refresh acknowledgement', async () => {
++  for (const controlEpoch of [0, 3, 4]) {
++    const { channel, round } = reservedChat();
++    const draft = 'first message  ';
++    const pending = round.start('copy', draft, {}, 'intent');
++    assert.deepEqual(channel.sent.map(frame => [frame.type, frame.sessionId, frame.side]), [
++      ['round.observe', 'copy', 'chat'], ['round.refreshShell', 'copy', 'chat'],
++    ]);
++    const probe = last(channel.sent);
++    channel.state({ shared: true, hasOwner: false, controlEpoch: 0 });
++    channel.ack({ ...probe, requestId: 'unrelated' });
++    await tick();
++    assert.equal(round.snapshot().pending, true);
++    assert.equal(await round.start('copy', draft, {}, 'duplicate'), false);
++    assert.equal(channel.sent.length, 2);
++    const owned = controlEpoch === 3;
++    channel.state({ shared: true, controlEpoch, hasOwner: owned, isOwner: owned });
++    channel.state({ shared: true, controlEpoch: 8, hasOwner: true, clientId: 'other' });
++    channel.state({ shared: true, controlEpoch: 9, hasOwner: true, sessionId: 'other' });
++    channel.ack(probe);
++    await tick();
++    assert.deepEqual(last(channel.sent), { type: 'chat.send', clientId: 'chat-window', side: 'chat',
++      sessionId: 'copy', requestId: 'intent', content: draft, options: {}, controlEpoch });
++    assert.equal(await round.start('copy', draft, {}, 'duplicate'), false);
++    assert.equal(channel.sent.length, 3);
++    channel.ack(last(channel.sent));
++    assert.equal(await pending, true);
++    round.disconnect();
++    assert.equal(channel.listeners.size, 0);
++    assert.equal(channel.closeListeners.size, 0);
++  }
++});
++
++test('a reserved draft never sends on missing authority, handoff, busy state or a rejected probe', async () => {
++  const { channel, round } = reservedChat();
++  const owned = { shared: true, controlEpoch: 3, hasOwner: true, isOwner: true };
++  const blocked: Partial<RoundState>[] = [
++    {}, { ...owned, controlEpoch: -1 }, { ...owned, isOwner: false, controlEpoch: 4 },
++    { ...owned, phase: 'running', roundId: 'busy', side: 'shell' },
++  ];
++  for (const state of blocked) {
++    const pending = round.start('copy', 'draft', {}, 'intent', () => assert.fail('no send was rejected'));
++    channel.state(state);
++    channel.ack(last(channel.sent));
++    assert.equal(await pending, false);
++    assert.equal(round.canStart(), true);
++  }
++  const failed = round.start('copy', 'draft', {}, 'intent', () => assert.fail('keep the receipt'));
++  channel.state(owned);
++  channel.ack(last(channel.sent), false);
++  assert.equal(await failed, false);
++  assert.equal(channel.sent.some(frame => frame.type === 'chat.send'), false);
++  const retry = round.start('copy', 'draft', {}, 'intent');
++  channel.state({ ...owned, controlEpoch: 5 });
++  channel.ack(last(channel.sent));
++  await tick();
++  const send = last(channel.sent);
++  assert.equal(send.type, 'chat.send');
++  assert.equal(send.controlEpoch, 5);
++  channel.deliver({ kind: 'round_ack', sessionId: 'copy', requestId: 'intent', accepted: false, error: 'STALE_CONTROL' });
++  assert.equal(await retry, false);
++  assert.equal(round.snapshot().error, 'STALE_CONTROL');
++  assert.equal(channel.sent.filter(frame => frame.type === 'chat.send').length, 1);
++  round.disconnect();
++});
++
++test('leaving a reserved draft or losing its connection cancels first send even with a late reply', async context => {
++  context.mock.timers.enable({ apis: ['setTimeout'] });
++  for (const reason of ['hidden', 'draft', 'disconnect', 'close', 'timeout']) {
++    const { channel, round } = reservedChat();
++    const pending = round.start('copy', 'draft', {}, 'intent', undefined, null, () => reason !== 'draft');
++    const probe = last(channel.sent);
++    channel.state({ shared: true, controlEpoch: 3, hasOwner: true, isOwner: true });
++    if (reason === 'hidden') { round.setVisible(false); round.setVisible(true); }
++    if (reason === 'disconnect') { round.disconnect(); round.connect(); }
++    if (reason === 'close') channel.close();
++    if (reason === 'timeout') context.mock.timers.tick(15000);
++    channel.ack(probe);
++    assert.equal(await pending, false);
++    assert.equal(round.snapshot().pending, false);
++    assert.equal(channel.sent.some(frame => frame.type === 'chat.send'), false);
++    assert.equal(channel.listeners.size, 0);
++    round.disconnect();
++  }
++});
+diff --git a/src/components/session-rounds/roundObserver.ts b/src/components/session-rounds/roundObserver.ts
+index 9b90fb6..2104126 100644
+--- a/src/components/session-rounds/roundObserver.ts
++++ b/src/components/session-rounds/roundObserver.ts
+@@ -26,4 +26,5 @@ export type RoundState = {
+   controlEpoch?: number;
+   hasOwner?: boolean;
++  needsTakeover?: boolean;
+   nativeEditor?: boolean;
+   ownerConnected: boolean;
+@@ -70,9 +71,10 @@ export function surfaceClientId(side: Side, account: string): string {
+ class RejectedRequest extends Error {}
+ 
+-export function requestAck(transport: Transport, frame: Frame): Promise<void> {
++export function requestAck(transport: Transport, frame: Frame, signal?: AbortSignal): Promise<void> {
+   return new Promise((resolve, reject) => {
+     if (!transport.open()) return reject(new Error('OFFLINE'));
+     const finish = (message?: string, rejected = false) => {
+       clearTimeout(timer);
++      signal?.removeEventListener('abort', cancel);
+       unsubscribe();
+       removeClose();
+@@ -84,6 +86,9 @@ export function requestAck(transport: Transport, frame: Frame): Promise<void> {
+       finish(event.accepted === true ? undefined : String(event.error || 'REJECTED'), event.accepted === false);
+     });
+-    const removeClose = transport.onClose(() => finish('DISCONNECTED'));
++    const cancel = () => finish('DISCONNECTED');
++    const removeClose = transport.onClose(cancel);
+     const timer = setTimeout(() => finish('ACK_TIMEOUT'), 15000);
++    if (signal?.aborted) return cancel();
++    signal?.addEventListener('abort', cancel);
+     try { transport.send(frame); } catch { finish('SEND_FAILED'); }
+   });
+@@ -111,4 +116,5 @@ export class RoundObserver {
+   private answered = '';
+   private firstSession: string | null = null;
++  private firstSync?: AbortController;
+   private retryTimer?: ReturnType<typeof setTimeout>;
+ 
+@@ -154,4 +160,5 @@ export class RoundObserver {
+   private reset = () => {
+     ++this.epoch;
++    this.firstSync?.abort();
+     this.connected = false;
+     clearTimeout(this.retryTimer);
+@@ -195,4 +202,5 @@ export class RoundObserver {
+   setVisible(visible: boolean) {
+     this.visible = visible;
++    if (!visible) this.firstSync?.abort();
+     if (visible) this.sync();
+   }
+@@ -221,10 +229,16 @@ export class RoundObserver {
+     const { state, synced, pending } = this.view;
+     return this.connected && this.transport.open() && !pending && (!this.sessionId ||
+-      (synced && state?.phase === 'idle' && (!this.shared || state.isOwner || state.hasOwner === false)));
++      (synced && state?.phase === 'idle' && (!this.shared || state.isOwner || (state.hasOwner === false && !state.needsTakeover))));
++  }
++  claimIfFree(instanceId: string, controlEpoch: number) {
++    const { state } = this.view;
++    if (!this.shared || this.side !== 'shell' || !this.connected || !this.transport.open() ||
++        state?.phase !== 'idle' || state.needsTakeover || state.hasOwner !== false || state.controlEpoch !== controlEpoch) return;
++    this.transport.send({ ...this.observeFrame('round.claim'), roundId: null, instanceId, requestId: newRequestId() });
+   }
+   canTakeOver() {
+     const { state } = this.view;
+     if (!this.shared || !state || state.isOwner) return false;
+-    if (state.phase === 'idle') return state.hasOwner === true || this.side === 'shell';
++    if (state.phase === 'idle') return state.hasOwner === true || state.needsTakeover === true;
+     return state.side === this.side && (state.phase === 'running' || state.phase === 'waiting');
+   }
+@@ -274,5 +288,24 @@ export class RoundObserver {
+     return state.phase === 'idle' || (state.isOwner && (state.phase === 'running' || state.phase === 'waiting'));
+   }
+-  async start(sessionId: string, content: string, options: Frame, requestId: string, onRejected?: () => void, afterRound?: string | null) {
++  private async firstChatEpoch(sessionId: string, signal: AbortSignal) {
++    let state: RoundState | undefined;
++    const detach = this.transport.listen(frame => {
++      if (frame.kind === 'round_state' && frame.sessionId === sessionId && frame.clientId === this.clientId)
++        state = frame as RoundState;
++    });
++    try {
++      this.transport.send({ ...this.observeFrame('round.observe'), sessionId });
++      await requestAck(this.transport, { ...this.observeFrame('round.refreshShell'), sessionId, requestId: newRequestId() }, signal);
++      if (!state?.shared || typeof state.controlEpoch !== 'number' || !Number.isSafeInteger(state.controlEpoch) ||
++          state.controlEpoch < 0 || !Number.isSafeInteger(state.revision) || state.revision < 0) throw Error('REJECTED');
++      if (state.phase !== 'idle' || state.roundId !== null || state.queued) throw Error('RUN_IN_PROGRESS');
++      if (state.needsTakeover || (state.isOwner !== true && state.hasOwner !== false)) throw Error('REJECTED');
++      return state.controlEpoch;
++    } finally {
++      detach();
++    }
++  }
++  async start(sessionId: string, content: string, options: Frame, requestId: string, onRejected?: () => void, afterRound?: string | null,
++    currentDraft?: () => boolean) {
+     if (afterRound) {
+       if (sessionId !== this.sessionId || afterRound !== this.queueTarget()) return false;
+@@ -280,10 +313,13 @@ export class RoundObserver {
+     }
+     if (!this.canStart() || (this.sessionId && this.sessionId !== sessionId)) return false;
++    const first = this.shared && !this.sessionId;
++    if (first && !this.visible) return false;
+     if (!this.sessionId && sessionId !== this.firstSession) {
+       if (this.firstSession) this.transport.send({ ...this.observeFrame('round.unobserve'), sessionId: this.firstSession });
+       this.firstSession = sessionId;
+-      this.transport.send({ ...this.observeFrame('round.observe'), sessionId });
++      if (!first) this.transport.send({ ...this.observeFrame('round.observe'), sessionId });
+     }
+-    return this.request({ type: 'chat.send', sessionId, content, options, requestId }, onRejected);
++    return this.request({ type: 'chat.send', sessionId, content, options, requestId }, onRejected,
++      first ? { sessionId, currentDraft } : undefined);
+   }
+   async control(type: 'round.stop' | 'round.takeover' | 'round.answer', data: Frame = {}) {
+@@ -319,15 +355,25 @@ export class RoundObserver {
+     return ok;
+   }
+-  private async request(frame: Frame, onRejected?: () => void) {
++  private async request(frame: Frame, onRejected?: () => void, first?: { sessionId: string; currentDraft?: () => boolean }) {
+     const epoch = this.epoch;
+     this.update({ pending: true, error: '' });
++    let sending = false;
+     try {
+-      await requestAck(this.transport, { ...frame, ...this.authority(), clientId: this.clientId });
++      const authority = this.authority();
++      if (first) {
++        const sync = this.firstSync = new AbortController();
++        authority.controlEpoch = await this.firstChatEpoch(first.sessionId, sync.signal);
++        if (sync.signal.aborted || epoch !== this.epoch || first.currentDraft?.() === false) return false;
++      }
++      sending = true;
++      await requestAck(this.transport, { ...frame, ...authority, clientId: this.clientId });
+       return true;
+     } catch (error) {
+-      if (error instanceof RejectedRequest) onRejected?.();
++      if (sending && error instanceof RejectedRequest) onRejected?.();
++      if (!sending && this.firstSync?.signal.aborted) return false;
+       if (epoch === this.epoch) this.update({ error: error instanceof Error ? error.message : 'FAILED' });
+       return false;
+     } finally {
++      if (first && epoch === this.epoch) this.firstSync = undefined;
+       if (epoch === this.epoch) this.update({ pending: false });
+     }
+diff --git a/src/components/shell/hooks/useShellConnection.ts b/src/components/shell/hooks/useShellConnection.ts
+index b032b01..6ce23fd 100644
+--- a/src/components/shell/hooks/useShellConnection.ts
++++ b/src/components/shell/hooks/useShellConnection.ts
+@@ -254,5 +254,5 @@ export function useShellConnection({
+               clientId,
+               ...(replay ? {delivery: 1, reader: 1, resume} : {}),
+-              ...(shared ? {shared: 1} : {}),
++              ...(shared ? {shared: 1, claimOnFocus: true} : {}),
+               ...(shared && instance.current && instance.current.sessionId === id ? { instanceId: instance.current.instanceId } : {}),
+               ...(attachRoundId ? { attach: true, roundId: attachRoundId } : {}),
+diff --git a/src/components/shell/view/Shell.tsx b/src/components/shell/view/Shell.tsx
+index 11a3ac7..3c5c5ab 100644
+--- a/src/components/shell/view/Shell.tsx
++++ b/src/components/shell/view/Shell.tsx
+@@ -128,4 +128,19 @@ export default function Shell({
+   }, [control, inputReady, terminalRef]);
+   const state = view.state;
++  useEffect(() => {
++    const instance = control?.instanceId;
++    if (!shared || !isActive || !isConnected || !inputReady || !control?.mirror || !instance ||
++        state?.hasOwner !== false || state.needsTakeover || state.phase !== 'idle' || state.controlEpoch !== control.controlEpoch) return;
++    const claim = () => {
++      if (!document.hidden && document.hasFocus()) round.claimIfFree(instance, control.controlEpoch);
++    };
++    claim();
++    window.addEventListener('focus', claim);
++    document.addEventListener('visibilitychange', claim);
++    return () => {
++      window.removeEventListener('focus', claim);
++      document.removeEventListener('visibilitychange', claim);
++    };
++  }, [shared, isActive, isConnected, inputReady, control, state?.hasOwner, state?.needsTakeover, state?.phase, state?.controlEpoch, round]);
+   const shown = !shared || (!control?.awaitOutput && (state?.side === 'chat' || Boolean(control && inputReady && painted === control &&
+     control.controlEpoch === state?.controlEpoch && control.roundId === state.roundId &&
+diff --git a/src/components/sidebar/hooks/useSidebarController.ts b/src/components/sidebar/hooks/useSidebarController.ts
+index 62cfac1..e5be19d 100644
+--- a/src/components/sidebar/hooks/useSidebarController.ts
++++ b/src/components/sidebar/hooks/useSidebarController.ts
+@@ -96,5 +96,5 @@ type UseSidebarControllerArgs = {
+   onRefresh: () => Promise<void> | void;
+   onProjectSelect: (project: Project) => void;
+-  onSessionSelect: (session: ProjectSession) => void;
++  onSessionSelect: (session: ProjectSession, openChat?: boolean) => void;
+   onSessionDelete?: (sessionId: string) => void;
+   onLoadMoreSessions?: (projectId: string) => Promise<void> | void;
+@@ -453,5 +453,5 @@ export function useSidebarController({
+       // Tag the session with its owning projectId so downstream handlers
+       // can correlate it with the selectedProject in the app state.
+-      onSessionSelect({ ...session, __projectId: projectId });
++      onSessionSelect({ ...session, __projectId: projectId }, '__searchTargetTimestamp' in session || '__searchTargetSnippet' in session);
+     },
+     [onSessionSelect],
+@@ -796,5 +796,5 @@ export function useSidebarController({
+     }
+ 
+-    onSessionSelect(sessionPayload);
++    onSessionSelect(sessionPayload, true);
+   }, [archivedProjects, handleProjectSelect, onSessionSelect, projects]);
+ 
+diff --git a/src/components/sidebar/types/types.ts b/src/components/sidebar/types/types.ts
+index 8dcbd0b..d27a0b6 100644
+--- a/src/components/sidebar/types/types.ts
++++ b/src/components/sidebar/types/types.ts
+@@ -44,5 +44,5 @@ export type SidebarProps = {
+   attentionSessionIds: ReadonlySet<string>;
+   onProjectSelect: (project: Project) => void;
+-  onSessionSelect: (session: ProjectSession) => void;
++  onSessionSelect: (session: ProjectSession, openChat?: boolean) => void;
+   onNewSession: (project: Project) => void;
+   onSessionDelete?: (sessionId: string) => void;
+diff --git a/src/components/sidebar/view/subcomponents/SidebarProjectSessions.tsx b/src/components/sidebar/view/subcomponents/SidebarProjectSessions.tsx
+index df08e4f..bfd4a1f 100644
+--- a/src/components/sidebar/view/subcomponents/SidebarProjectSessions.tsx
++++ b/src/components/sidebar/view/subcomponents/SidebarProjectSessions.tsx
+@@ -135,5 +135,4 @@ export default function SidebarProjectSessions({
+               onCancelEditingSession={onCancelEditingSession}
+               onSaveEditingSession={onSaveEditingSession}
+-              onProjectSelect={onProjectSelect}
+               onSessionSelect={onSessionSelect}
+               onDeleteSession={onDeleteSession}
+diff --git a/src/components/sidebar/view/subcomponents/SidebarSessionItem.tsx b/src/components/sidebar/view/subcomponents/SidebarSessionItem.tsx
+index 4fc6499..27e7f6b 100644
+--- a/src/components/sidebar/view/subcomponents/SidebarSessionItem.tsx
++++ b/src/components/sidebar/view/subcomponents/SidebarSessionItem.tsx
+@@ -24,5 +24,4 @@ type SidebarSessionItemProps = {
+   onCancelEditingSession: () => void;
+   onSaveEditingSession: (projectName: string, sessionId: string, summary: string, provider: LLMProvider) => void;
+-  onProjectSelect: (project: Project) => void;
+   onSessionSelect: (session: SessionWithProvider, projectName: string) => void;
+   onDeleteSession: (
+@@ -76,5 +75,4 @@ export default function SidebarSessionItem({
+   onCancelEditingSession,
+   onSaveEditingSession,
+-  onProjectSelect,
+   onSessionSelect,
+   onDeleteSession,
+@@ -113,5 +111,4 @@ export default function SidebarSessionItem({
+   // after the projectName → projectId migration.
+   const selectMobileSession = () => {
+-    onProjectSelect(project);
+     onSessionSelect(session, project.projectId);
+   };
+diff --git a/src/components/standalone-shell/draftSession.ts b/src/components/standalone-shell/draftSession.ts
+index d7d198b..bcb13f9 100644
+--- a/src/components/standalone-shell/draftSession.ts
++++ b/src/components/standalone-shell/draftSession.ts
+@@ -1,9 +1,32 @@
++import { useLayoutEffect, useSyncExternalStore } from 'react';
+ import type { Project } from '../../types/app';
+ import { authenticatedFetch } from '../../utils/api';
+-import { newRequestId, surfaceClientId } from '../session-rounds/roundObserver';
++import { newRequestId, sharedShellEnabled, surfaceClientId } from '../session-rounds/roundObserver';
+ 
+ type DraftProject = Pick<Project, 'projectId' | 'fullPath' | 'path'>;
+ type Reservation = { key: string; id?: string; pending?: Promise<string> };
+ const reservations = new Map<string, Reservation>();
++const listeners = new Set<() => void>();
++
++function subscribe(listener: () => void) {
++  listeners.add(listener);
++  return () => { listeners.delete(listener); };
++}
++
++export function useWindowSelection(ws: WebSocket | null, account: string, route: string | undefined, project: DraftProject | null) {
++  const shared = sharedShellEnabled();
++  const sessionId = useSyncExternalStore(subscribe, () => {
++    if (!shared || route || !project) return route ?? null;
++    const key = storageKey(project);
++    return (reservations.get(key) || readReservation(key))?.id ?? null;
++  });
++  useLayoutEffect(() => {
++    if (!shared || !ws || !account) return;
++    const select = () => ws.send(JSON.stringify({ type: 'round.select', sessionId, clientId: surfaceClientId('chat', account) }));
++    if (ws.readyState === WebSocket.OPEN) select();
++    else ws.addEventListener('open', select, { once: true });
++    return () => ws.removeEventListener('open', select);
++  }, [shared, ws, account, sessionId]);
++}
+ 
+ function storageKey(project: DraftProject) {
+@@ -45,4 +68,5 @@ export function reserveShellDraft(project: DraftProject): Promise<string> {
+     reservation.id = id;
+     persist(storage, reservation);
++    listeners.forEach(notify => notify());
+     return id;
+   })().catch(error => {
+@@ -63,3 +87,4 @@ export function releaseShellDraft(project: DraftProject, id: string) {
+   reservations.delete(storage);
+   try { sessionStorage.removeItem(storage); } catch { /* Storage may be disabled. */ }
++  listeners.forEach(notify => notify());
+ }
+diff --git a/src/hooks/sessionEntry.test.ts b/src/hooks/sessionEntry.test.ts
+new file mode 100644
+index 0000000..54c87e7
+--- /dev/null
++++ b/src/hooks/sessionEntry.test.ts
+@@ -0,0 +1,57 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import { sessionEntries } from './sessionEntry';
++
++function fixture() {
++  const values = new Map<string, string>();
++  const storage = {
++    getItem: (key: string) => values.get(key) ?? null,
++    setItem: (key: string, value: string) => { values.set(key, value); },
++  };
++  return (account = 'alice', windowId = 'desktop') => sessionEntries(account, windowId, storage);
++}
++
++test('sidebar and history resolve each session independently, including after reload', () => {
++  const open = fixture();
++  const entries = open();
++  entries.choose('first', 'visit-1', 'shell');
++  assert.equal(entries.restore('second', 'visit-2'), 'chat');
++  assert.equal(entries.restore('first', 'visit-1'), 'shell');
++  assert.equal(entries.restore('first', 'visit-3'), 'shell');
++  assert.equal(open().restore('first', 'visit-3'), 'shell');
++  assert.equal(open('bob').restore('first', 'visit-1'), 'chat');
++  assert.equal(open('alice', 'duplicate').restore('first', 'visit-1'), 'chat');
++  entries.choose('first', 'visit-3', 'chat');
++  assert.equal(open().restore('first', 'visit-1'), 'chat');
++});
++
++test('secondary tabs restore on reload without replacing the chosen entry', () => {
++  const open = fixture();
++  const entries = open();
++  entries.choose('first', 'visit-1', 'shell');
++  entries.choose('first', 'visit-1', 'files');
++  assert.equal(open().restore('first', 'visit-1'), 'files');
++  assert.equal(entries.restore('first', 'visit-2'), 'shell');
++});
++
++test('only the matching draft can transfer its entry once', () => {
++  const open = fixture();
++  const entries = open();
++  entries.choose(undefined, 'draft-1', 'shell');
++  assert.equal(entries.restore(undefined, 'draft-2'), 'chat');
++  entries.promote('draft-2', 'unrelated');
++  entries.promote('draft-1', 'created');
++  entries.promote('draft-1', 'later');
++  assert.equal(open().restore('created', 'visit'), 'shell');
++  assert.equal(open().restore('unrelated', 'visit'), 'chat');
++  assert.equal(open().restore('later', 'visit'), 'chat');
++  assert.equal(entries.restore(undefined, 'draft-1'), 'chat');
++});
++
++test('unavailable storage still allows switching within the current window', () => {
++  const unavailable = () => { throw Error('storage unavailable'); };
++  const entries = sessionEntries('alice', 'desktop', { getItem: unavailable, setItem: unavailable });
++  entries.choose('first', 'visit-1', 'shell');
++  assert.equal(entries.restore('second', 'visit-2'), 'chat');
++  assert.equal(entries.restore('first', 'visit-3'), 'shell');
++});
+diff --git a/src/hooks/sessionEntry.ts b/src/hooks/sessionEntry.ts
+new file mode 100644
+index 0000000..8b4a91c
+--- /dev/null
++++ b/src/hooks/sessionEntry.ts
+@@ -0,0 +1,55 @@
++import type { AppTab } from '../types/app';
++
++type Entry = 'chat' | 'shell';
++type Choice = { entry?: Entry; tab: AppTab; visit: string };
++
++const isEntry = (tab: unknown): tab is Entry => tab === 'chat' || tab === 'shell';
++
++export function sessionEntries(account: string, windowId: string, storage?: Pick<Storage, 'getItem' | 'setItem'>) {
++  const choices = new Map<string, Choice>();
++  let draft: Choice | undefined;
++  const key = (id: string) => JSON.stringify(['igemini.entry', account, windowId, id]);
++
++  function read(id: string): Choice | undefined {
++    const cached = choices.get(id);
++    if (cached) return cached;
++    try {
++      const saved = JSON.parse((storage ?? sessionStorage).getItem(key(id)) || 'null');
++      if (!saved || (saved.entry !== undefined && !isEntry(saved.entry))) return;
++      const tab = saved.tab;
++      if (isEntry(tab)) return tab === saved.entry ? saved : undefined;
++      if (typeof tab === 'string' && (['files', 'git', 'tasks', 'browser'].includes(tab) || tab.startsWith('plugin:'))) return saved;
++    } catch {
++      return;
++    }
++  }
++
++  function choose(id: string | undefined, visit: string, tab: AppTab) {
++    const previous = id ? read(id) : draft?.visit === visit ? draft : undefined;
++    const choice = { entry: isEntry(tab) ? tab : previous?.entry, tab, visit };
++    if (!id) {
++      draft = choice;
++      return;
++    }
++    choices.set(id, choice);
++    try {
++      (storage ?? sessionStorage).setItem(key(id), JSON.stringify(choice));
++    } catch {
++      return;
++    }
++  }
++
++  function restore(id: string | undefined, visit: string): AppTab {
++    if (!id) return draft?.visit === visit ? draft.tab : 'chat';
++    const choice = read(id);
++    return choice?.visit === visit ? choice.tab : choice?.entry ?? 'chat';
++  }
++
++  function promote(visit: string, id: string) {
++    if (draft?.visit !== visit) return;
++    if (draft.entry) choose(id, visit, draft.entry);
++    draft = undefined;
++  }
++
++  return { choose, restore, promote };
++}
+diff --git a/src/hooks/useProjectsState.ts b/src/hooks/useProjectsState.ts
+index 92a7245..21d2b6c 100644
+--- a/src/hooks/useProjectsState.ts
++++ b/src/hooks/useProjectsState.ts
+@@ -1,5 +1,8 @@
+-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+-import type { NavigateFunction } from 'react-router-dom';
++import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react';
++import { useLocation, useNavigationType, type NavigateFunction } from 'react-router-dom';
+ 
++import { useAuth } from '../components/auth/context/AuthContext';
++import { surfaceClientId } from '../components/session-rounds/roundObserver';
++import { sessionEntries } from './sessionEntry';
+ import { api } from '../utils/api';
+ import type { ServerEvent } from '../contexts/WebSocketContext';
+@@ -339,24 +342,4 @@ const removeSessionFromProject = (project: Project, sessionIdToDelete: string):
+ };
+ 
+-const VALID_TABS: Set<string> = new Set(['chat', 'files', 'shell', 'git', 'tasks', 'browser']);
+-
+-const isValidTab = (tab: string): tab is AppTab => {
+-  return VALID_TABS.has(tab) || tab.startsWith('plugin:');
+-};
+-
+-const readPersistedTab = (sessionId: string): AppTab => {
+-  try {
+-    const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+-    if (navigation?.type !== 'reload' && navigation?.type !== 'back_forward') return 'chat';
+-    const stored = sessionStorage.getItem('igemini.tab:' + sessionId);
+-    if (stored && isValidTab(stored)) {
+-      return stored as AppTab;
+-    }
+-  } catch {
+-    // Storage unavailable
+-  }
+-  return 'chat';
+-};
+-
+ export function useProjectsState({
+   sessionId,
+@@ -371,13 +354,23 @@ export function useProjectsState({
+   const [selectedSession, setSelectedSession] = useState<ProjectSession | null>(null);
+   const [attentionSessionIds, setAttentionSessionIds] = useState<Set<string>>(new Set());
+-  const [activeTab, setActiveTab] = useState<AppTab>(() => sessionId ? readPersistedTab(sessionId) : 'chat');
+-
+-  useEffect(() => {
+-    try {
+-      if (sessionId) sessionStorage.setItem('igemini.tab:' + sessionId, activeTab);
+-    } catch {
+-      // Silently ignore storage errors
+-    }
+-  }, [activeTab, sessionId]);
++  const { user } = useAuth();
++  const account = String(user?.id ?? user?.username ?? '');
++  const entries = useMemo(() => sessionEntries(account, surfaceClientId('chat', account)), [account]);
++  const location = useLocation();
++  const navigation = useNavigationType();
++  const visit = JSON.stringify([location.key, sessionId, sessionId ? null : selectedProject?.projectId]);
++  const [display, setDisplay] = useState<{ entries: typeof entries; location: typeof location; visit: string; tab: AppTab }>();
++  const requestedTab = display?.entries === entries && display.location === location && display.visit === visit
++    ? display.tab
++    : navigation === 'PUSH' && location.state?.openChat ? 'chat' : entries.restore(sessionId, visit);
++  const aligned = sessionId === selectedSession?.id &&
++    (!selectedSession?.__projectId || selectedSession.__projectId === selectedProject?.projectId);
++  const activeTab = requestedTab === 'shell' && selectedProject && !aligned ? 'chat' : requestedTab;
++
++  const setActiveTab = useCallback((update: SetStateAction<AppTab>) => {
++    const tab = typeof update === 'function' ? update(activeTab) : update;
++    if (typeof update === 'string' && (aligned || !selectedProject)) entries.choose(sessionId, visit, tab);
++    setDisplay({ entries, location, visit, tab });
++  }, [activeTab, aligned, entries, location, selectedProject, sessionId, visit]);
+ 
+   const [sidebarOpen, setSidebarOpen] = useState(false);
+@@ -507,4 +500,8 @@ export function useProjectsState({
+     }
+ 
++    if (!sessionId && project.projectId === selectedProject?.projectId) {
++      entries.promote(visit, newSessionId);
++    }
++
+     const now = new Date().toISOString();
+     const optimisticSession: ProjectSession = {
+@@ -564,5 +561,5 @@ export function useProjectsState({
+         : optimisticSession
+     ));
+-  }, []);
++  }, [entries, sessionId, selectedProject?.projectId, visit]);
+ 
+   // Hydrates TaskMaster details for the given `projectId`. The project
+@@ -790,5 +787,9 @@ export function useProjectsState({
+ 
+   useEffect(() => {
+-    if (!sessionId || projects.length === 0) {
++    if (!sessionId) {
++      setSelectedSession(null);
++      return;
++    }
++    if (projects.length === 0) {
+       return;
+     }
+@@ -853,28 +854,15 @@ export function useProjectsState({
+ 
+   const handleSessionSelect = useCallback(
+-    (session: ProjectSession) => {
++    (session: ProjectSession, openChat = false) => {
+       clearSessionAttention(session.id);
+       setSelectedSession(session);
++      const owner = projects.find(project => project.projectId === session.__projectId);
++      if (owner) setSelectedProject(owner);
+ 
+-      if (activeTab === 'tasks' || activeTab === 'browser') {
+-        setActiveTab('chat');
+-      }
+-
+-      if (isMobile) {
+-        // Sessions are tagged with the owning project's DB `projectId` when
+-        // picked from the sidebar (see useSidebarController); compare against
+-        // the current selection's `projectId` so we know whether to collapse
+-        // the sidebar after navigation.
+-        const sessionProjectId = session.__projectId;
+-        const currentProjectId = selectedProject?.projectId;
+-
+-        if (sessionProjectId !== currentProjectId) {
+-          setSidebarOpen(false);
+-        }
+-      }
++      if (isMobile) setSidebarOpen(false);
+ 
+-      navigate(`/session/${session.id}`);
++      navigate(`/session/${session.id}`, { state: openChat ? { openChat } : null });
+     },
+-    [activeTab, clearSessionAttention, isMobile, navigate, selectedProject?.projectId],
++    [clearSessionAttention, isMobile, navigate, projects],
+   );
+ 
+@@ -883,5 +871,4 @@ export function useProjectsState({
+       setSelectedProject(project);
+       setSelectedSession(null);
+-      setActiveTab('chat');
+       setNewSessionTrigger((previous) => previous + 1);
+       navigate('/');
+diff --git a/tests/session-round-ui/live.mjs b/tests/session-round-ui/live.mjs
+index 1397512..0ef8089 100644
+--- a/tests/session-round-ui/live.mjs
++++ b/tests/session-round-ui/live.mjs
+@@ -272,4 +272,79 @@ async function selectSession(page, sessionId) {
+   await page.waitForURL(url => url.pathname === '/session/' + sessionId);
+ }
++async function testSessionFocus(mobileOwner) {
++  const create = async () => (await request('/api/providers/sessions',{provider:'claude',projectPath:project})).data.sessionId;
++  const first = await create(), second = await create();
++  const operator = await windowFor(first,false,true);
++  const peer = await windowFor(second,mobileOwner,true);
++  const state = (view,id) => view.received.findLast(frame => frame.kind==='round_state' && frame.sessionId===id);
++  const control = (view,id) => view.received.findLast(frame => frame.type==='round_terminal_control' && frame.sessionId===id);
++  const shell = view => view.page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first().click();
++  const ready = async (view,id) => {
++    await until(()=>state(view,id)?.isOwner && control(view,id)?.mirror===false &&
++      control(view,id).controlEpoch===state(view,id).controlEpoch,'ready editor for selected session');
++    await nativeReady(view.page,until);
++  };
++  const submit = async (view,text) => {
++    await tty(view.page).pressSequentially(text);
++    await tty(view.page).press('Enter');
++    await until(()=>reached.has(text),'independent native prompt');
++  };
++  const marker = () => 'NATIVE-HOLD-'+randomUUID().slice(0,8);
++  const original = marker(), other = marker();
++  const finishOriginal = hold(original), finishOther = hold(other);
++  try {
++    await shell(operator);
++    await ready(operator,first);
++    await submit(operator,original);
++    const token = state(operator,first).roundId;
++    const pid = activePid(first,token);
++    assert(pid);
++    await selectSession(operator.page,second);
++    await until(()=>composer(operator.page).isEditable().catch(()=>false),'unoccupied chat');
++    assert(!operator.frames.some(frame=>frame.type==='init' && frame.sessionId===second));
++    await shell(peer);
++    await ready(peer,second);
++    await until(async()=>!await composer(operator.page).isEditable(),'same session read only');
++    const edge = peer.frames.length;
++    await tty(peer.page).press('Enter');
++    await tty(peer.page).press('Enter');
++    await until(()=>peer.frames.slice(edge).filter(frame=>frame.type==='input' && frame.data==='\r').length===2,
++      'both empty Enter keys forwarded to the native terminal');
++    await submit(peer,other);
++    const otherPid = activePid(second,state(peer,second).roundId);
++    assert(otherPid && otherPid!==pid);
++    finishOther();
++    await until(()=>state(peer,second).phase==='idle','second completion');
++    await selectSession(operator.page,first);
++    await until(()=>operator.frames.filter(frame=>frame.type==='init' && frame.sessionId===first).length>=2,
++      'remembered native entry');
++    await ready(operator,first);
++    assert.equal(activePid(first,token),pid);
++    assert.equal(state(peer,second).isOwner,true);
++    finishOriginal();
++    await until(()=>state(operator,first).phase==='idle','first completion');
++    await selectSession(operator.page,second);
++    await until(async()=>await composer(operator.page).isVisible() && !await composer(operator.page).isEditable(),
++      'remembered Chat entry without stealing control');
++    assert(!operator.frames.some(frame=>frame.type==='init' && frame.sessionId===second));
++    if (mobileOwner) {
++      await peer.page.getByRole('button',{name:'Open menu',exact:true}).click();
++      const link = peer.page.locator('a[href="/session/'+first+'"]').first();
++      if (!await link.count()) await peer.page.locator('[title="Round UI Fixture"]:visible').first().click();
++      await link.locator('xpath=../..').locator('div[class="md:hidden"] > div:visible').first().click();
++      await peer.page.waitForURL(url=>url.pathname==='/session/'+first);
++    } else await selectSession(peer.page,first);
++    await until(()=>composer(operator.page).isEditable(),'explicit departure releases idle session');
++    assert.equal(calls.get(original),1);
++    assert.equal(calls.get(other),1);
++    console.log('PASS independent sessions and entries, parallel CLI processes and idle release after empty Enter');
++  } finally {
++    finishOriginal();
++    finishOther();
++    await operator.context.close();
++    await peer.context.close();
++  }
++}
++
+ async function testSharedShell(mobileOwner) {
+   const id = (await request('/api/providers/sessions',{provider:'claude',projectPath:project})).data.sessionId;
+@@ -1019,5 +1094,6 @@ try {
+   } finally { await empty.context.close(); }
+   if(shared && !selectedCase && !entryOnly){
+-    await testSharedShell(process.argv.includes('--phone-owner'));
++    if (process.argv.includes('--session-focus')) await testSessionFocus(process.argv.includes('--phone-owner'));
++    else await testSharedShell(process.argv.includes('--phone-owner'));
+     assert.deepEqual(await sourceManifest(),originals);
+     assert.deepEqual(failures,[]);

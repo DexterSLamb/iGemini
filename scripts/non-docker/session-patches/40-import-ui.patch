@@ -10,7 +10,7 @@ index d94b75d..af04ecd 100644
  import Sidebar from '../sidebar/view/Sidebar';
  import MainContent from '../main-content/view/MainContent';
  import CommandPalette from '../command-palette/CommandPalette';
-@@ -203,6 +204,15 @@ function AppContentInner() {
+@@ -203,6 +204,14 @@ function AppContentInner() {
    }, []);
  
    return (
@@ -19,14 +19,13 @@ index d94b75d..af04ecd 100644
 +        const project = sidebarSharedProps.projects.find(entry => entry.projectId === copy.projectId)
 +          || { projectId: copy.projectId, path: copy.projectPath, fullPath: copy.projectPath, displayName: copy.projectPath };
 +        sidebarSharedProps.onProjectSelect(project);
-+        sidebarSharedProps.onSessionSelect({ id: copy.id, summary: copy.title, __projectId: copy.projectId, __provider: 'claude' });
-+        setActiveTab('chat');
++        sidebarSharedProps.onSessionSelect({ id: copy.id, summary: copy.title, __projectId: copy.projectId, __provider: 'claude' }, true);
 +        setSidebarOpen(false);
 +      }}>
      <div className="fixed inset-0 flex bg-background" style={{ bottom: 'var(--keyboard-height, 0px)' }}>
        {!isMobile ? (
          <div className="h-full flex-shrink-0 border-r border-border/50">
-@@ -271,5 +281,6 @@ function AppContentInner() {
+@@ -271,5 +280,6 @@ function AppContentInner() {
          onShowTab={setActiveTab}
        />
      </div>
