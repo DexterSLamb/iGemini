@@ -44,6 +44,7 @@ SHELL_PATCHES = (
     "150-shared-shell.patch",
     "155-shell-lifecycle.patch",
     "160-session-focus.patch",
+    "165-shell-editor.patch",
 )
 
 

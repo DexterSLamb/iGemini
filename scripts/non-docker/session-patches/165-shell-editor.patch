@@ -1,0 +1,501 @@
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+index a05b550..c843bb7 100644
+--- a/server/modules/websocket/services/round-shell.js
++++ b/server/modules/websocket/services/round-shell.js
+@@ -23,7 +23,7 @@ import { followShell } from './shell-follow.js';
+ import { sharedShell } from './shared-control.js';
+ import { createShellRelay } from './shell-relay.js';
+ import { queuedNative } from './native-queue.js';
+-import { noteInput, confirmInput, safeToRelease, safeToRetire, shellIdleMs } from './shell-idle.js';
++import { noteInput, noteInterruption, confirmInput, safeToRelease, safeToRetire, shellIdleMs } from './shell-idle.js';
+ 
+ const consoles = new Map();
+ const attachments = new Map();
+@@ -42,7 +42,8 @@ if (sharedShell) roundEvents.on('releaseCheck',(id,principal,callback) => {
+       delay(5000,false,{ref:false,signal:timeout.signal})
+     ]).catch(() => false).finally(() => timeout.abort());
+     const pause = term.releaseDelay ?? 100;
+-    if (!safe && !term.disposed && !term.job && term.proc?.started && !term.proc.unsent &&
++    if (!safe && !term.disposed && !term.job && term.proc?.started &&
++        (!term.proc.unsent || term.proc.checkFrom !== undefined) &&
+         !term.proc.submissions && !term.releaseTimer && pause <= 1600) {
+       term.releaseTimer = setTimeout(() => retryRelease(term,pause*4),pause).unref();
+     }
+@@ -152,6 +153,7 @@ function clearInterrupt(job) {
+ }
+ 
+ function observeEscape(term,proc,job) {
++  noteInterruption(proc,term.replayFailed ? undefined : term.replay);
+   if (job.interruptTimer || job.finishing || job.restarting) return;
+   const pressed = Date.now();
+   const previous = nativeStatus(proc);
+@@ -817,7 +819,7 @@ export async function attachConsole(ws,principal,data) {
+       proc.pty.resize(term.cols,term.rows);
+       record(term,{type:'round_terminal_size',sessionId:id,cols:term.cols,rows:term.rows});
+     } else if (typeof msg.data === 'string') {
+-      noteInput(proc,msg.data);
++      noteInput(proc,msg.data,term.replayFailed ? undefined : term.replay);
+       if (run && (msg.data === '\x1b' || msg.data === '\x03')) observeEscape(term,proc,term.job);
+       proc.pty.write(msg.data);
+     }
+diff --git a/server/modules/websocket/services/shell-idle.js b/server/modules/websocket/services/shell-idle.js
+index 08da5cc..9ead76d 100644
+--- a/server/modules/websocket/services/shell-idle.js
++++ b/server/modules/websocket/services/shell-idle.js
+@@ -1,13 +1,36 @@
+ export const shellIdleMs = 30 * 60 * 1000;
+ 
+-export function noteInput(proc, data) {
++export function noteInterruption(proc, replay) {
++  proc.editorEpoch = (proc.editorEpoch ?? 0)+1;
++  proc.unsent = true;
++  proc.linear = undefined;
++  proc.checkFrom = replay?.bytes;
++}
++
++export function noteInput(proc, data, replay) {
+   if (!data || /^\x1b\[(?:I|O|\?1;2c)$/.test(data)) return;
++  proc.editorEpoch = (proc.editorEpoch ?? 0)+1;
+   if (data !== '\r') {
++    const erasing = /^[\x08\x7f\x15]+$/.test(data);
++    if (erasing && !proc.unsent) return;
++    const length = proc.unsent ? proc.linear : 0;
++    if (data === '\x15') {
++      proc.linear = 0;
++    } else if (length !== undefined && data.length <= 256 && /^[\p{L}\p{N}\p{P}\p{S} ]+$/u.test(data)) {
++      proc.linear = length+Array.from(data).length;
++    } else if (length !== undefined && erasing) {
++      proc.linear = data.includes('\x15') ? 0 : Math.max(0,length-data.length);
++    } else {
++      proc.linear = undefined;
++    }
++    proc.checkFrom = erasing && !proc.linear ? (proc.checkFrom ?? replay?.bytes) : undefined;
+     proc.unsent = true;
+     return;
+   }
+   if (!proc.unsent) return;
++  if (proc.linear === 0 && proc.checkFrom !== undefined) return;
+   proc.unsent = false;
++  proc.checkFrom = undefined;
+   proc.submissions = (proc.submissions ?? 0) + 1;
+ }
+ 
+@@ -20,14 +43,20 @@ export function confirmInput(proc, event) {
+ async function confirmedIdle(term, status, idle, queued, eligible, minimumAge) {
+   const proc = term.proc;
+   if (!proc) return false;
++  const epoch = proc.editorEpoch;
++  const replay = term.replay;
++  const position = replay?.bytes;
+   const unchanged = () => eligible() && !term.disposed && !term.job &&
+     !term.offer && ![...term.hooks].some(socket => socket !== proc.nativeLink) &&
+     term.proc === proc && proc.started && !proc.killing && !proc.exited && !proc.restart &&
+-    !proc.unsent && !proc.submissions && idle(term.id);
++    proc.editorEpoch === epoch && !proc.submissions && idle(term.id) &&
++    (!proc.unsent || (!term.replayFailed && replay === term.replay && position === replay?.bytes &&
++      replay?.editorPaintEnd > proc.checkFrom));
+   if (!unchanged()) return false;
+   const {status:phase,statusUpdatedAt} = status(proc) ?? {};
+   if (phase !== 'idle' || !Number.isFinite(statusUpdatedAt) || statusUpdatedAt < proc.launchedAt ||
+       Date.now() - statusUpdatedAt < minimumAge) return false;
++  if (proc.unsent && (!await replay.editorEmpty() || !unchanged())) return false;
+   if (await queued(proc.scope,true) || !unchanged()) return false;
+   const after = status(proc);
+   return after?.status === 'idle' && after.statusUpdatedAt === statusUpdatedAt;
+diff --git a/server/modules/websocket/services/terminal-checkpoint.js b/server/modules/websocket/services/terminal-checkpoint.js
+index 716e2f4..bb71189 100644
+--- a/server/modules/websocket/services/terminal-checkpoint.js
++++ b/server/modules/websocket/services/terminal-checkpoint.js
+@@ -13,6 +13,21 @@ let position = 0;
+ const block = Buffer.allocUnsafe(128*1024);
+ const write = text => new Promise(resolve => terminal.write(text,resolve));
+ 
++function emptyEditor() {
++  const buffer = terminal.buffer.active;
++  if (buffer.type !== 'normal' || buffer.cursorX !== 2 || buffer.cursorY < 1 || buffer.cursorY >= terminal.rows-1) return false;
++  const row = buffer.baseY+buffer.cursorY;
++  const border = index => {
++    const text = buffer.getLine(index)?.translateToString(true);
++    return text && text.length >= terminal.cols-2 && /^─+$/.test(text);
++  };
++  const line = buffer.getLine(row);
++  const text = line?.translateToString(true);
++  return Boolean(line && !line.isWrapped && line.getCell(0)?.isFgDefault() && /^❯[ \u00a0]$/.test(text.slice(0,2)) &&
++    (text.length === 2 || (text.length === 3 && text[2] === ' ' && line.getCell(2)?.isInverse())) &&
++    border(row-1) && border(row+1));
++}
++
+ parentPort.on('message', async ({end,fd,start:boundary,previous}) => {
+   if (workerData.seed) {
+     await write(workerData.seed.data);
+@@ -50,14 +65,15 @@ parentPort.on('message', async ({end,fd,start:boundary,previous}) => {
+   const buffer = terminal._core?._bufferService?.buffer;
+   const safe = handler?._parser?.currentState === 0 && !handler?._stringDecoder?._interim &&
+     buffer?.scrollTop === 0 && buffer.scrollBottom === terminal.rows-1;
++  const blank = Boolean(safe && emptyEditor());
+   const cursor = terminal._core?.coreService?.isCursorHidden ? '\x1b[?25l' : '';
+   const data = safe ? serializer.serialize()+cursor : null;
+   const size = data == null ? Infinity : Buffer.byteLength(data);
+   if (size >= end || size > 8*1024*1024) {
+-    parentPort.postMessage({end});
++    parentPort.postMessage({end,blank});
+     return;
+   }
+-  const snapshot = {end,cols:terminal.cols,rows:terminal.rows,data,size};
++  const snapshot = {end,cols:terminal.cols,rows:terminal.rows,data,size,blank};
+   if (terminal.buffer.active.type === 'normal' && terminal.buffer.active.baseY > 128 && size > 64*1024) {
+     const preview = serializer.serialize({scrollback:72})+cursor;
+     const previewSize = Buffer.byteLength(preview);
+diff --git a/server/modules/websocket/services/round-terminal-replay.js b/server/modules/websocket/services/round-terminal-replay.js
+index 627fca3..891b9b5 100644
+--- a/server/modules/websocket/services/round-terminal-replay.js
++++ b/server/modules/websocket/services/round-terminal-replay.js
+@@ -41,6 +41,7 @@ export class TurnTerminalReplay {
+     this.fileStart = 0;
+     this.reading = 0;
+     this.bytes = 0;
++    this.editorPaintEnd = 0;
+     this.written = 0;
+     this.queue = [];
+     this.flow = flow;
+@@ -87,6 +88,8 @@ export class TurnTerminalReplay {
+     }
+     this.queue.push(chunk);
+     this.bytes += chunk.length;
++    if (frame.type === 'output' && /❯|\x1b\[7m |\x1b\[(?:0|2)?K/.test(frame.data))
++      this.editorPaintEnd = this.bytes;
+     if (!this.paused && this.bytes - this.written >= highWater) {
+       this.paused = true;
+       this.flow(true);
+@@ -121,13 +124,36 @@ export class TurnTerminalReplay {
+   fail(error) {
+     waiting.delete(this);
+     this.error = error;
++    this.editorProbe?.finish(false);
+     this.queue = [];
+   }
+ 
++  editorEmpty() {
++    const end = this.bytes;
++    if (!this.initialSize || this.finished || this.error || this.disabled) return Promise.resolve(false);
++    if (this.scanned === end) return Promise.resolve(this.blank === true);
++    if (this.editorProbe) return this.editorProbe.end === end ? this.editorProbe.result : Promise.resolve(false);
++    const probe = {end};
++    probe.result = new Promise(resolve => {
++      const timer = setTimeout(() => probe.finish(false),1800);
++      timer.unref();
++      probe.finish = blank => {
++        if (this.editorProbe !== probe) return;
++        clearTimeout(timer);
++        this.editorProbe = null;
++        resolve(blank);
++      };
++    });
++    this.editorProbe = probe;
++    this.scheduleCheckpoint();
++    return probe.result;
++  }
++
+   scheduleCheckpoint() {
+     const threshold = this.shared ? 64*1024 : 256*1024;
+     if (!this.initialSize || this.finished || this.error || this.disabled || this.checkpointBusy ||
+-        this.timer || this.retiring || waiting.has(this) || this.written - (this.scanned ?? 0) < threshold) return;
++        this.timer || this.retiring || waiting.has(this)) return;
++    if (this.editorProbe ? this.written < this.editorProbe.end : this.written - (this.scanned ?? 0) < threshold) return;
+     this.timer = setTimeout(() => {
+       this.timer = null;
+       if (this.finished || this.error || this.disabled || this.retiring) return;
+@@ -136,7 +162,7 @@ export class TurnTerminalReplay {
+         waiting.add(this);
+         dispatchCheckpoints();
+       }
+-    },this.shared ? 100 : 300);
++    },this.editorProbe ? 0 : this.shared ? 100 : 300);
+     this.timer.unref();
+   }
+ 
+@@ -150,12 +176,15 @@ export class TurnTerminalReplay {
+         this.worker = new Worker(new URL('./terminal-checkpoint.js',import.meta.url),{
+           workerData:{...this.initialSize,seed},execArgv:[],trackUnmanagedFds:false
+         });
+-      } catch { this.disabled = true; return; }
++      } catch { this.disabled = true; this.editorProbe?.finish(false); return; }
+       workers.add(this);
+       this.readers++;
+       this.worker.on('message', snapshot => {
+         if (this.finished || this.retiring) return;
+         this.scanned = snapshot.end;
++        this.blank = snapshot.blank === true;
++        if (this.editorProbe && this.editorProbe.end <= snapshot.end)
++          this.editorProbe.finish(this.editorProbe.end === snapshot.end && this.bytes === snapshot.end && this.blank);
+         if (typeof snapshot.data === 'string') this.snapshot = snapshot;
+         this.checkpointBusy = false;
+         this.retirePrevious();
+@@ -175,7 +204,10 @@ export class TurnTerminalReplay {
+           releasing = false;
+           this.retiring = false;
+           this.scheduleCheckpoint();
+-        } else this.disabled = true;
++        } else {
++          this.disabled = true;
++          this.editorProbe?.finish(false);
++        }
+         this.readers--;
+         this.closeIfFinished();
+         dispatchCheckpoints();
+@@ -238,6 +270,7 @@ export class TurnTerminalReplay {
+ 
+   finish() {
+     this.finished = true;
++    this.editorProbe?.finish(false);
+     waiting.delete(this);
+     clearTimeout(this.idleTimer);
+     clearTimeout(this.timer);
+diff --git a/server/modules/websocket/tests/round-terminal-replay.test.js b/server/modules/websocket/tests/round-terminal-replay.test.js
+index 1c29916..2a8a4c6 100644
+--- a/server/modules/websocket/tests/round-terminal-replay.test.js
++++ b/server/modules/websocket/tests/round-terminal-replay.test.js
+@@ -26,6 +26,35 @@ async function fixture(testContext, flow) {
+   return replay;
+ }
+ 
++test('editor evidence is bound to the requested byte boundary, not a newer prompt',async context => {
++  const replay = await fixture(context);
++  const rule = '─'.repeat(80);
++  const draw = (content,top=rule,bottom=rule) => {
++    replay.append({type:'output',data:'\x1b[2J\x1b[H'+top+'\r\n❯\u00a0'+content+'\r\n'+bottom+'\x1b[2;3H'});
++    return replay.editorEmpty();
++  };
++  assert.equal(await replay.editorEmpty(),false);
++  replay.append({type:'round_terminal_size',cols:80,rows:24});
++  assert.equal(await draw('\x1b[7m \x1b[27m'),true);
++  const before = draw('');
++  replay.append({type:'output',data:'restored draft'});
++  assert.equal(await before,false);
++  assert.equal(await replay.editorEmpty(),false);
++  const position = replay.editorPaintEnd;
++  replay.append({type:'round_terminal_size',cols:80,rows:24});
++  replay.append({type:'output',data:'\x1b[0m'});
++  replay.append({type:'output',data:'\x1b[?25l'});
++  assert.equal(replay.editorPaintEnd,position);
++  assert.equal(await draw(''),true);
++  assert.equal(await draw('a'),false);
++  assert.equal(await draw(' ','',''),false);
++  assert.equal(await draw('',rule,'second line'),false);
++  assert.equal(await draw('','history'),false);
++  const last = draw('');
++  await replay.finish();
++  assert.equal(await last,false);
++});
++
+ test('two overlapping reconnects get exact ordered snapshots while writes are in flight',async context => {
+   const pressure = [];
+   const replay = await fixture(context,paused => pressure.push(paused));
+diff --git a/server/modules/websocket/tests/shell-release.test.js b/server/modules/websocket/tests/shell-release.test.js
+index 8743b15..0a82317 100644
+--- a/server/modules/websocket/tests/shell-release.test.js
++++ b/server/modules/websocket/tests/shell-release.test.js
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict';
+ import { test } from 'node:test';
+-import { confirmInput, noteInput, safeToRelease, safeToRetire, shellIdleMs } from '../services/shell-idle.js';
++import { confirmInput, noteInput, noteInterruption, safeToRelease, safeToRetire, shellIdleMs } from '../services/shell-idle.js';
+ 
+ function fixture() {
+   const proc = {scope:{},started:true,launchedAt:Date.now()-100};
+@@ -72,6 +72,99 @@ test('empty Enter cannot settle a queue or let a late receipt clear a newer draf
+   assert(await check());
+ });
+ 
++test('release and retirement require fresh evidence after erase or interrupt',async () => {
++  const {term,proc,state,check} = fixture();
++  term.peers.clear();
++  state.statusUpdatedAt -= shellIdleMs + 1000;
++  proc.launchedAt = state.statusUpdatedAt-100;
++  const retire = () => safeToRetire(term,undefined,() => state,() => true,async () => false);
++  const replay = term.replay = {bytes:1,editorPaintEnd:1,editorEmpty:async()=>true};
++  noteInput(proc,'x',replay);
++  noteInput(proc,'\x7f',replay);
++  assert(!await check());
++  replay.bytes++;
++  assert(!await check());
++  replay.editorPaintEnd = ++replay.bytes;
++  assert(await check());
++  assert(await retire());
++  noteInput(proc,'\r',replay);
++  assert(await check());
++  noteInterruption(proc,replay);
++  assert(!await check());
++  replay.editorPaintEnd = ++replay.bytes;
++  replay.editorEmpty = async()=>false;
++  assert(!await check());
++  assert(!await retire());
++  replay.editorEmpty = async()=>true;
++  assert(!await check(async()=>true));
++  assert(!await check(async()=>{ replay.bytes++; return false; }));
++  assert(!await check(async()=>{ noteInput(proc,'new',replay); return false; }));
++  assert(!await retire());
++});
++
++test('non-letter input and cleared menus do not accrue phantom submissions',async () => {
++  for (const keys of [['a=b','\x7f\x7f\x7f'],['😀','\x7f'],['/hel','\x1b','\x15'],['\x1b[200~text\x1b[201~','\x15']]) {
++    const {term,proc,check} = fixture();
++    const replay = term.replay = {bytes:5,editorPaintEnd:5,editorEmpty:async()=>true};
++    for (const key of [...keys,'\r','\r']) noteInput(proc,key,replay);
++    assert(!await check());
++    replay.editorPaintEnd = ++replay.bytes;
++    assert(await check());
++    assert(proc.unsent);
++    assert(!proc.submissions);
++  }
++});
++
++test('fast erase and Enter stay protected pending an actual empty redraw',async () => {
++  const {term,proc,check} = fixture();
++  const replay = term.replay = {bytes:1,editorPaintEnd:1,editorEmpty:async()=>true};
++  const key = data => noteInput(proc,data,replay);
++  key('你好0');
++  key('\x7f\x7f\x7f');
++  key('\r');
++  key('\r');
++  assert(!await check());
++  replay.bytes++;
++  assert(!await check());
++  replay.editorPaintEnd = ++replay.bytes;
++  assert(await check());
++  key('ab');
++  key('\x7f');
++  replay.editorPaintEnd = ++replay.bytes;
++  assert(!await check());
++  key('\r');
++  assert(!await check());
++  assert.equal(proc.submissions,1);
++  confirmInput(proc,{prompt_id:'answer',prompt:'a'});
++  assert(await check());
++});
++
++test('late blank evidence never settles an input, a queued successor or a new editor',async () => {
++  for (const action of ['submit','replace','draft','advance','fail']) {
++    const {term,proc,check} = fixture();
++    let resolveProbe;
++    const replay = term.replay = {bytes:1,editorPaintEnd:1,editorEmpty:()=>new Promise(resolve=>{resolveProbe=resolve;})};
++    const key = data => noteInput(proc,data,replay);
++    key('x');
++    key('\x7f');
++    replay.editorPaintEnd = ++replay.bytes;
++    const old = check();
++    if (action==='submit') {
++      key('first');
++      key('\r');
++      key('queued');
++      key('\r');
++      confirmInput(proc,{prompt_id:'first',prompt:'first'});
++    } else if (action==='replace') term.replay = {...replay};
++    else if (action==='draft') key('z');
++    else if (action==='fail') term.replayFailed = true;
++    else replay.editorPaintEnd = ++replay.bytes;
++    resolveProbe(true);
++    assert(!await old);
++    if (action==='submit') assert.equal(proc.submissions,1);
++  }
++});
++
+ test('unknown startup, drafts, menus and unsettled native input prevent release',async () => {
+   for (const change of [
+     ({proc}) => proc.started = false, ({proc}) => proc.submissions = 1,
+diff --git a/tests/session-round-ui/live.mjs b/tests/session-round-ui/live.mjs
+index 0ef8089..1d1ff92 100644
+--- a/tests/session-round-ui/live.mjs
++++ b/tests/session-round-ui/live.mjs
+@@ -271,7 +271,7 @@ async function selectSession(page, sessionId) {
+   await link.click();
+   await page.waitForURL(url => url.pathname === '/session/' + sessionId);
+ }
+-async function testSessionFocus(mobileOwner) {
++async function testSessionFocus(mobileOwner,editorCase) {
+   const create = async () => (await request('/api/providers/sessions',{provider:'claude',projectPath:project})).data.sessionId;
+   const first = await create(), second = await create();
+   const operator = await windowFor(first,false,true);
+@@ -313,8 +313,46 @@ async function testSessionFocus(mobileOwner) {
+     await submit(peer,other);
+     const otherPid = activePid(second,state(peer,second).roundId);
+     assert(otherPid && otherPid!==pid);
++    const stopping = editorCase === 'escape' || editorCase === 'stop';
++    if (stopping) {
++      if (editorCase === 'escape') await tty(peer.page).press('Escape');
++      else await peer.page.getByRole('button',{name:'Stop turn',exact:true}).filter({visible:true}).first().click();
++      await until(()=>state(peer,second).phase==='idle','interrupted before response');
++      assert.equal(state(peer,second).outcome,'stopped');
++      await until(async()=>(await screen(peer.page)).includes(other),'native prompt restored');
++    }
+     finishOther();
+     await until(()=>state(peer,second).phase==='idle','second completion');
++    if (editorCase && !stopping) {
++      await until(async()=>{
++        const current = state(peer,second), terminal = control(peer,second);
++        return current?.isOwner && terminal?.mirror===false && terminal.controlEpoch===current.controlEpoch &&
++          terminal.roundId===current.roundId && !terminal.questionId &&
++          await tty(peer.page).evaluate(node=>!node.closest('[inert],[aria-hidden="true"]') && !node.disabled && !node.readOnly);
++      },'round and terminal ready for editor test');
++      const editor = tty(peer.page);
++      const text = editorCase==='menu' ? '/hel' : 'abcXYZ';
++      await editor.pressSequentially(text,{delay:35});
++      await until(async()=>(await screen(peer.page)).includes(text),'synthetic editor text');
++      if (editorCase==='menu') {
++        await until(async()=>/\/help\s+\S/.test(await screen(peer.page)),'native completion visible');
++        await editor.press('Escape');
++        await until(async()=>!/\/help\s+\S/.test(await screen(peer.page)),'native completion closed');
++        await editor.press('Control+u');
++      } else {
++        for (let count=0;count<text.length;count++) await editor.press('Backspace');
++      }
++      if (editorCase==='fast' || editorCase==='menu') await editor.press('Enter');
++      await until(async()=>(await screen(peer.page)).split('\n').some(line=>line.trim()==='❯'),'native prompt cleared');
++      if (editorCase==='enter') {
++        await editor.press('Enter');
++        const follow = marker();
++        await submit(peer,follow);
++        await until(()=>state(peer,second).phase==='idle','completed prompt after erase');
++        assert.equal(calls.get(follow),1);
++      }
++      if (editorCase==='draft') await editor.pressSequentially('z');
++    }
+     await selectSession(operator.page,first);
+     await until(()=>operator.frames.filter(frame=>frame.type==='init' && frame.sessionId===first).length>=2,
+       'remembered native entry');
+@@ -334,10 +372,21 @@ async function testSessionFocus(mobileOwner) {
+       await link.locator('xpath=../..').locator('div[class="md:hidden"] > div:visible').first().click();
+       await peer.page.waitForURL(url=>url.pathname==='/session/'+first);
+     } else await selectSession(peer.page,first);
+-    await until(()=>composer(operator.page).isEditable(),'explicit departure releases idle session');
++    if (stopping || editorCase==='draft') {
++      await delay(2700);
++      assert.equal(state(operator,second).hasOwner,true,'protected editor was released');
++      assert(!await composer(operator.page).isEditable());
++      await shell(operator);
++      await operator.page.getByRole('button',{name:'Take over',exact:true}).filter({visible:true}).first().click();
++      await ready(operator,second);
++      await tty(operator.page).pressSequentially('xyz9');
++      await until(async()=>(await screen(operator.page)).includes((stopping?other:'z')+'xyz9'),'takeover retained the actual editable text');
++    } else {
++      await until(()=>composer(operator.page).isEditable(),'explicit departure releases idle session',6500);
++    }
+     assert.equal(calls.get(original),1);
+     assert.equal(calls.get(other),1);
+-    console.log('PASS independent sessions and entries, parallel CLI processes and idle release after empty Enter');
++    console.log('PASS independent sessions and entries, parallel CLI processes, editor:',editorCase ?? 'empty Enter');
+   } finally {
+     finishOriginal();
+     finishOther();
+@@ -1093,7 +1142,10 @@ try {
+     throw error;
+   } finally { await empty.context.close(); }
+   if(shared && !selectedCase && !entryOnly){
+-    if (process.argv.includes('--session-focus')) await testSessionFocus(process.argv.includes('--phone-owner'));
++    if (process.argv.includes('--editor')) {
++      for (const editorCase of ['erase','fast','enter','menu','draft','stop','escape'])
++        await testSessionFocus(process.argv.includes('--phone-owner'),editorCase);
++    } else if (process.argv.includes('--session-focus')) await testSessionFocus(process.argv.includes('--phone-owner'));
+     else await testSharedShell(process.argv.includes('--phone-owner'));
+     assert.deepEqual(await sourceManifest(),originals);
+     assert.deepEqual(failures,[]);
