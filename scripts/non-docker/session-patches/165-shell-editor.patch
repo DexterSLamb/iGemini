@@ -1,5 +1,5 @@
 diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
-index a05b550..c843bb7 100644
+index a05b550..4b7583f 100644
 --- a/server/modules/websocket/services/round-shell.js
 +++ b/server/modules/websocket/services/round-shell.js
 @@ -23,7 +23,7 @@ import { followShell } from './shell-follow.js';
@@ -34,53 +34,91 @@ index a05b550..c843bb7 100644
        record(term,{type:'round_terminal_size',sessionId:id,cols:term.cols,rows:term.rows});
      } else if (typeof msg.data === 'string') {
 -      noteInput(proc,msg.data);
-+      noteInput(proc,msg.data,term.replayFailed ? undefined : term.replay);
++      noteInput(proc,msg.data,term.replayFailed ? undefined : term.replay,!run && !term.job);
        if (run && (msg.data === '\x1b' || msg.data === '\x03')) observeEscape(term,proc,term.job);
        proc.pty.write(msg.data);
      }
 diff --git a/server/modules/websocket/services/shell-idle.js b/server/modules/websocket/services/shell-idle.js
-index 08da5cc..9ead76d 100644
+index 08da5cc..9b913ba 100644
 --- a/server/modules/websocket/services/shell-idle.js
 +++ b/server/modules/websocket/services/shell-idle.js
-@@ -1,13 +1,36 @@
+@@ -1,13 +1,72 @@
  export const shellIdleMs = 30 * 60 * 1000;
++const localHelp = '/help';
++const movement = new Map([
++  ['\x1b[D',-1],['\x1bOD',-1],['\x1b[C',1],['\x1bOC',1],
++  ['\x1b[H',-Infinity],['\x1bOH',-Infinity],['\x1b[F',Infinity],['\x1bOF',Infinity]
++]);
  
 -export function noteInput(proc, data) {
 +export function noteInterruption(proc, replay) {
 +  proc.editorEpoch = (proc.editorEpoch ?? 0)+1;
 +  proc.unsent = true;
-+  proc.linear = undefined;
++  proc.linear = proc.cursor = undefined;
++  proc.helpPrefix = false;
++  proc.helpOpen = false;
 +  proc.checkFrom = replay?.bytes;
 +}
 +
-+export function noteInput(proc, data, replay) {
++function noteEdit(proc, data, replay) {
++  const erasing = /^[\x08\x7f\x15]+$/.test(data);
++  const length = proc.unsent ? proc.linear : 0;
++  const cursor = proc.unsent ? proc.cursor ?? length : 0;
++  if (!proc.unsent && erasing) return;
++  if (length > 0 && movement.has(data)) {
++    proc.cursor = Math.max(0,Math.min(length,cursor+movement.get(data)));
++    return;
++  }
++  const prefix = length === 0 || proc.helpPrefix;
++  proc.helpPrefix = false;
++  if (data === '\x15' && length === undefined) {
++    proc.linear = proc.cursor = 0;
++  } else if (length !== undefined && erasing) {
++    const removed = data.includes('\x15') ? cursor : Math.min(cursor,data.length);
++    proc.linear = length-removed;
++    proc.cursor = cursor-removed;
++  } else if (length !== undefined && data.length <= 256 && /^[\p{L}\p{N}\p{P}\p{S} ]+$/u.test(data)) {
++    const count = Array.from(data).length;
++    proc.helpPrefix = cursor === length && prefix && localHelp.startsWith(data,length);
++    proc.linear = length+count;
++    proc.cursor = cursor+count;
++  } else if (length === 0 && data === '\x1b[200~'+localHelp+'\x1b[201~') {
++    proc.helpPrefix = true;
++    proc.linear = proc.cursor = localHelp.length;
++  } else {
++    proc.linear = proc.cursor = undefined;
++  }
++  proc.checkFrom = erasing && !proc.linear ? (proc.checkFrom ?? replay?.bytes) : undefined;
++  proc.unsent = true;
++}
++
++export function noteInput(proc, data, replay, canOpenHelp = true) {
    if (!data || /^\x1b\[(?:I|O|\?1;2c)$/.test(data)) return;
+-  if (data !== '\r') {
+-    proc.unsent = true;
 +  proc.editorEpoch = (proc.editorEpoch ?? 0)+1;
-   if (data !== '\r') {
-+    const erasing = /^[\x08\x7f\x15]+$/.test(data);
-+    if (erasing && !proc.unsent) return;
-+    const length = proc.unsent ? proc.linear : 0;
-+    if (data === '\x15') {
-+      proc.linear = 0;
-+    } else if (length !== undefined && data.length <= 256 && /^[\p{L}\p{N}\p{P}\p{S} ]+$/u.test(data)) {
-+      proc.linear = length+Array.from(data).length;
-+    } else if (length !== undefined && erasing) {
-+      proc.linear = data.includes('\x15') ? 0 : Math.max(0,length-data.length);
-+    } else {
-+      proc.linear = undefined;
-+    }
-+    proc.checkFrom = erasing && !proc.linear ? (proc.checkFrom ?? replay?.bytes) : undefined;
-     proc.unsent = true;
++  if (proc.helpOpen && data === '\x1b') {
++    proc.helpOpen = false;
++    proc.checkFrom = replay?.bytes;
      return;
    }
++  if (data !== '\r') return noteEdit(proc,data,replay);
    if (!proc.unsent) return;
++  if (canOpenHelp && proc.helpPrefix && proc.linear === localHelp.length) {
++    proc.helpOpen = true;
++    proc.helpPrefix = false;
++    proc.linear = proc.cursor = 0;
++    proc.checkFrom = undefined;
++    return;
++  }
 +  if (proc.linear === 0 && proc.checkFrom !== undefined) return;
    proc.unsent = false;
++  proc.helpOpen = false;
 +  proc.checkFrom = undefined;
    proc.submissions = (proc.submissions ?? 0) + 1;
  }
  
-@@ -20,14 +43,20 @@ export function confirmInput(proc, event) {
+@@ -20,14 +79,20 @@ export function confirmInput(proc, event) {
  async function confirmedIdle(term, status, idle, queued, eligible, minimumAge) {
    const proc = term.proc;
    if (!proc) return false;
@@ -91,7 +129,7 @@ index 08da5cc..9ead76d 100644
      !term.offer && ![...term.hooks].some(socket => socket !== proc.nativeLink) &&
      term.proc === proc && proc.started && !proc.killing && !proc.exited && !proc.restart &&
 -    !proc.unsent && !proc.submissions && idle(term.id);
-+    proc.editorEpoch === epoch && !proc.submissions && idle(term.id) &&
++    proc.editorEpoch === epoch && !proc.helpOpen && !proc.submissions && idle(term.id) &&
 +    (!proc.unsent || (!term.replayFailed && replay === term.replay && position === replay?.bytes &&
 +      replay?.editorPaintEnd > proc.checkFrom));
    if (!unchanged()) return false;
@@ -292,7 +330,7 @@ index 1c29916..2a8a4c6 100644
    const pressure = [];
    const replay = await fixture(context,paused => pressure.push(paused));
 diff --git a/server/modules/websocket/tests/shell-release.test.js b/server/modules/websocket/tests/shell-release.test.js
-index 8743b15..0a82317 100644
+index 8743b15..2cb56ec 100644
 --- a/server/modules/websocket/tests/shell-release.test.js
 +++ b/server/modules/websocket/tests/shell-release.test.js
 @@ -1,6 +1,6 @@
@@ -303,7 +341,7 @@ index 8743b15..0a82317 100644
  
  function fixture() {
    const proc = {scope:{},started:true,launchedAt:Date.now()-100};
-@@ -72,6 +72,99 @@ test('empty Enter cannot settle a queue or let a late receipt clear a newer draf
+@@ -72,6 +72,183 @@ test('empty Enter cannot settle a queue or let a late receipt clear a newer draf
    assert(await check());
  });
  
@@ -347,6 +385,90 @@ index 8743b15..0a82317 100644
 +    assert(await check());
 +    assert(proc.unsent);
 +    assert(!proc.submissions);
++  }
++});
++
++test('moving across the draft before erasing cannot leave a pending submission',async () => {
++  for (const movement of [['\x1b[D','\x1b[C'],['\x1bOD','\x1bOC'],['\x1b[H','\x1b[F']]) {
++    const {term,proc,state,check} = fixture();
++    term.peers.clear();
++    state.statusUpdatedAt -= shellIdleMs+1000;
++    proc.launchedAt = state.statusUpdatedAt-100;
++    const replay = term.replay = {bytes:3,editorPaintEnd:3,editorEmpty:async()=>true};
++    const retire = () => safeToRetire(term,undefined,() => state,() => true,async()=>false);
++    for (const key of ['abcXYZ',...movement,'\x7f'.repeat(6),'\r','\r']) noteInput(proc,key,replay);
++    assert(!proc.submissions);
++    assert(!await check());
++    replay.editorPaintEnd = ++replay.bytes;
++    assert(await check());
++    assert(await retire());
++    noteInput(proc,'new prompt',replay);
++    noteInput(proc,'\r',replay);
++    assert(!await check());
++    confirmInput(proc,{prompt_id:'new',prompt:'new prompt'});
++    assert(await check());
++  }
++});
++
++test('backspace at the beginning does not cancel an actual submission',async () => {
++  const {term,proc,check} = fixture();
++  const replay = term.replay = {bytes:1,editorPaintEnd:1,editorEmpty:async()=>true};
++  for (const key of ['abc','\x1b[D','\x1b[D','\x1b[D','\x7f\x7f\x7f','\r']) noteInput(proc,key,replay);
++  replay.editorPaintEnd = ++replay.bytes;
++  assert.equal(proc.submissions,1);
++  assert(!await check());
++});
++
++test('local help is not a model submission and closing it requires a fresh editor',async () => {
++  for (const keys of [[...'/help'],['/help'],['\x1b[200~/help\x1b[201~']]) {
++    const {term,proc,check} = fixture();
++    const replay = term.replay = {bytes:6,editorPaintEnd:6,editorEmpty:async()=>true};
++    const send = data => noteInput(proc,data,replay);
++    for (const key of [...keys,'\r']) send(key);
++    assert(!proc.submissions);
++    replay.editorPaintEnd = ++replay.bytes;
++    assert(!await check());
++    send('\x1b');
++    assert(!await check());
++    replay.editorPaintEnd = ++replay.bytes;
++    assert(!await check(async()=>true));
++    assert(await check());
++    send('next');
++    send('\r');
++    assert.equal(proc.submissions,1);
++    confirmInput(proc,{prompt_id:'next',prompt:'next'});
++    assert(await check());
++  }
++});
++
++test('local actions never pay for an earlier prompt or expose a later draft',async () => {
++  const {term,proc,check} = fixture();
++  const replay = term.replay = {bytes:1,editorPaintEnd:1,editorEmpty:async()=>true};
++  for (const key of ['earlier','\r','/help','\r','\x1b','a','\x1b[D','\x1b[C','\x7f','\r']) noteInput(proc,key,replay);
++  replay.editorPaintEnd = ++replay.bytes;
++  assert.equal(proc.submissions,1);
++  assert(!await check());
++  noteInput(proc,'later draft',replay);
++  confirmInput(proc,{prompt_id:'earlier',prompt:'earlier'});
++  assert(!await check());
++  assert(!JSON.stringify(proc).includes('later draft'));
++});
++
++test('local shortcut detection stays off for interactive questions and in-flight turns',async () => {
++  const {proc,check} = fixture();
++  for (const key of ['/help','\r']) noteInput(proc,key,undefined,false);
++  assert.equal(proc.submissions,1);
++  assert(!await check());
++});
++
++test('unrecognized commands and ambiguous input still require a receipt',async () => {
++  for (const keys of [['/hel'],['/help',' me'],['other','/help'],['/custom'],['/help','\x1b[D','x'],['\x1b[A','/help']]) {
++    const {term,proc,check} = fixture();
++    const replay = term.replay = {bytes:0,editorPaintEnd:0,editorEmpty:async()=>true};
++    for (const key of [...keys,'\r']) noteInput(proc,key,replay);
++    replay.editorPaintEnd = ++replay.bytes;
++    assert.equal(proc.submissions,1);
++    assert(!await check());
 +  }
 +});
 +
@@ -404,7 +526,7 @@ index 8743b15..0a82317 100644
    for (const change of [
      ({proc}) => proc.started = false, ({proc}) => proc.submissions = 1,
 diff --git a/tests/session-round-ui/live.mjs b/tests/session-round-ui/live.mjs
-index 0ef8089..1d1ff92 100644
+index 0ef8089..caf79f8 100644
 --- a/tests/session-round-ui/live.mjs
 +++ b/tests/session-round-ui/live.mjs
 @@ -271,7 +271,7 @@ async function selectSession(page, sessionId) {
@@ -416,7 +538,7 @@ index 0ef8089..1d1ff92 100644
    const create = async () => (await request('/api/providers/sessions',{provider:'claude',projectPath:project})).data.sessionId;
    const first = await create(), second = await create();
    const operator = await windowFor(first,false,true);
-@@ -313,8 +313,46 @@ async function testSessionFocus(mobileOwner) {
+@@ -313,8 +313,56 @@ async function testSessionFocus(mobileOwner) {
      await submit(peer,other);
      const otherPid = activePid(second,state(peer,second).roundId);
      assert(otherPid && otherPid!==pid);
@@ -438,21 +560,31 @@ index 0ef8089..1d1ff92 100644
 +          await tty(peer.page).evaluate(node=>!node.closest('[inert],[aria-hidden="true"]') && !node.disabled && !node.readOnly);
 +      },'round and terminal ready for editor test');
 +      const editor = tty(peer.page);
-+      const text = editorCase==='menu' ? '/hel' : 'abcXYZ';
++      const help = editorCase.startsWith('help');
++      const text = help ? '/help' : editorCase==='menu' ? '/hel' : 'abcXYZ';
 +      await editor.pressSequentially(text,{delay:35});
 +      await until(async()=>(await screen(peer.page)).includes(text),'synthetic editor text');
-+      if (editorCase==='menu') {
++      if (help) {
++        await editor.press('Enter');
++        await until(async()=>/Shortcuts[\s\S]*Esc to cancel/.test(await screen(peer.page)),'local help panel');
++        await editor.press('Escape');
++        await until(async()=>!(await screen(peer.page)).includes('Esc to cancel'),'local help closed');
++      } else if (editorCase==='menu') {
 +        await until(async()=>/\/help\s+\S/.test(await screen(peer.page)),'native completion visible');
 +        await editor.press('Escape');
 +        await until(async()=>!/\/help\s+\S/.test(await screen(peer.page)),'native completion closed');
 +        await editor.press('Control+u');
 +      } else {
++        if (editorCase.startsWith('cursor')) {
++          await editor.press('ArrowLeft');
++          await editor.press('ArrowRight');
++        }
 +        for (let count=0;count<text.length;count++) await editor.press('Backspace');
 +      }
-+      if (editorCase==='fast' || editorCase==='menu') await editor.press('Enter');
++      if (['fast','menu','cursor-enter'].includes(editorCase)) await editor.press('Enter');
 +      await until(async()=>(await screen(peer.page)).split('\n').some(line=>line.trim()==='❯'),'native prompt cleared');
-+      if (editorCase==='enter') {
-+        await editor.press('Enter');
++      if (['enter','cursor-follow','help-follow'].includes(editorCase)) {
++        if (!help) await editor.press('Enter');
 +        const follow = marker();
 +        await submit(peer,follow);
 +        await until(()=>state(peer,second).phase==='idle','completed prompt after erase');
@@ -463,7 +595,7 @@ index 0ef8089..1d1ff92 100644
      await selectSession(operator.page,first);
      await until(()=>operator.frames.filter(frame=>frame.type==='init' && frame.sessionId===first).length>=2,
        'remembered native entry');
-@@ -334,10 +372,21 @@ async function testSessionFocus(mobileOwner) {
+@@ -334,10 +382,21 @@ async function testSessionFocus(mobileOwner) {
        await link.locator('xpath=../..').locator('div[class="md:hidden"] > div:visible').first().click();
        await peer.page.waitForURL(url=>url.pathname==='/session/'+first);
      } else await selectSession(peer.page,first);
@@ -487,13 +619,14 @@ index 0ef8089..1d1ff92 100644
    } finally {
      finishOriginal();
      finishOther();
-@@ -1093,7 +1142,10 @@ try {
+@@ -1093,7 +1152,11 @@ try {
      throw error;
    } finally { await empty.context.close(); }
    if(shared && !selectedCase && !entryOnly){
 -    if (process.argv.includes('--session-focus')) await testSessionFocus(process.argv.includes('--phone-owner'));
 +    if (process.argv.includes('--editor')) {
-+      for (const editorCase of ['erase','fast','enter','menu','draft','stop','escape'])
++      for (const editorCase of ['erase','fast','enter','menu','draft','stop','escape',
++        'cursor','cursor-enter','cursor-follow','help','help-follow'])
 +        await testSessionFocus(process.argv.includes('--phone-owner'),editorCase);
 +    } else if (process.argv.includes('--session-focus')) await testSessionFocus(process.argv.includes('--phone-owner'));
      else await testSharedShell(process.argv.includes('--phone-owner'));
