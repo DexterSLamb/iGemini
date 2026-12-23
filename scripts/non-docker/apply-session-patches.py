@@ -35,6 +35,7 @@ PATCHES = (
     "135-stop-and-send.patch",
     "140-shell-markdown.patch",
     "145-shell-handoff.patch",
+    "170-project-files.patch",
 )
 
 

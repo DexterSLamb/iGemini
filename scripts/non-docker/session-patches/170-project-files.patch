@@ -1,0 +1,1829 @@
+diff --git a/server/index.js b/server/index.js
+index 41563ca..0fef80a 100755
+--- a/server/index.js
++++ b/server/index.js
+@@ -45,6 +45,7 @@ import {
+     extractUrlsFromText,
+     shouldAutoOpenUrlFromOutput,
+ } from './utils/url-detection.js';
++import { projectFiles, workspaceDirectories } from './modules/projects/file-browser.js';
+ import gitRoutes from './routes/git.js';
+ import authRoutes from './routes/auth.js';
+ import cursorRoutes from './routes/cursor.js';
+@@ -267,7 +268,7 @@ const expandWorkspacePath = (inputPath) => {
+     return inputPath;
+ };
+ 
+-// Browse filesystem endpoint for project suggestions - uses existing getFileTree
++// Browse filesystem endpoint for project suggestions
+ app.get('/api/browse-filesystem', authenticateToken, async (req, res) => {
+     try {
+         const { path: dirPath } = req.query;
+@@ -300,10 +301,7 @@ app.get('/api/browse-filesystem', authenticateToken, async (req, res) => {
+             return res.status(404).json({ error: 'Directory not accessible' });
+         }
+ 
+-        // Use existing getFileTree function with shallow depth (only direct children)
+-        const fileTree = await getFileTree(resolvedPath, 1, 0, false); // maxDepth=1, showHidden=false
+-
+-        // Filter only directories and format for suggestions
++        const fileTree = await workspaceDirectories(resolvedPath);
+         const directories = fileTree
+             .filter(item => item.type === 'directory')
+             .map(item => ({
+@@ -539,32 +537,7 @@ app.put('/api/projects/:projectId/file', authenticateToken, async (req, res) =>
+     }
+ });
+ 
+-app.get('/api/projects/:projectId/files', authenticateToken, async (req, res) => {
+-    try {
+-
+-        // Using fsPromises from import
+-
+-        // Resolve the project's absolute path through the DB (projectId is the
+-        // primary key of the `projects` table after the identifier migration).
+-        const actualPath = await projectsDb.getProjectPathById(req.params.projectId);
+-        if (!actualPath) {
+-            return res.status(404).json({ error: 'Project not found' });
+-        }
+-
+-        // Check if path exists
+-        try {
+-            await fsPromises.access(actualPath);
+-        } catch (e) {
+-            return res.status(404).json({ error: `Project path not found: ${actualPath}` });
+-        }
+-
+-        const files = await getFileTree(actualPath, 10, 0, true);
+-        res.json(files);
+-    } catch (error) {
+-        console.error('[ERROR] File tree error:', error.message);
+-        res.status(500).json({ error: error.message });
+-    }
+-});
++app.get('/api/projects/:projectId/files', authenticateToken, projectFiles(projectsDb));
+ 
+ // ============================================================================
+ // FILE OPERATIONS API ENDPOINTS
+@@ -1231,149 +1204,6 @@ app.use((err, req, res, next) => {
+   });
+ });
+ 
+-// Helper function to convert permissions to rwx format
+-function permToRwx(perm) {
+-    const r = perm & 4 ? 'r' : '-';
+-    const w = perm & 2 ? 'w' : '-';
+-    const x = perm & 1 ? 'x' : '-';
+-    return r + w + x;
+-}
+-
+-// Directories that are almost never interesting for a project tree but can
+-// contain tens of thousands of files. Skipping them before recursion keeps
+-// traversal time bounded on large monorepos and high-latency filesystems
+-// (NFS / SMB).
+-const IGNORED_DIRS = new Set([
+-    // JS / TS toolchains
+-    'node_modules', 'dist', 'build', '.next', '.nuxt', '.cache', '.parcel-cache',
+-    // VCS
+-    '.git', '.svn', '.hg',
+-    // Python
+-    '__pycache__', '.pytest_cache', '.mypy_cache', '.tox', 'venv', '.venv',
+-    // Rust / Go / Java / Ruby
+-    'target', 'vendor',
+-    // Build output / IDE
+-    '.gradle', '.idea', 'coverage', '.nyc_output'
+-]);
+-
+-const DEFAULT_FS_CONCURRENCY = 64;
+-const parsedFsConcurrency = Number.parseInt(process.env.FS_CONCURRENCY || '', 10);
+-const FS_CONCURRENCY = Number.isFinite(parsedFsConcurrency) && parsedFsConcurrency > 0
+-    ? parsedFsConcurrency
+-    : DEFAULT_FS_CONCURRENCY;
+-let activeFsOperations = 0;
+-const pendingFsOperations = [];
+-
+-async function acquire() {
+-    if (activeFsOperations < FS_CONCURRENCY) {
+-        activeFsOperations += 1;
+-        return;
+-    }
+-
+-    await new Promise((resolve) => {
+-        pendingFsOperations.push(resolve);
+-    });
+-}
+-
+-function release() {
+-    const next = pendingFsOperations.shift();
+-    if (next) {
+-        next();
+-        return;
+-    }
+-
+-    activeFsOperations = Math.max(0, activeFsOperations - 1);
+-}
+-
+-async function getFileTree(dirPath, maxDepth = 3, currentDepth = 0, showHidden = true) {
+-    // Using fsPromises from import
+-    let entries;
+-    try {
+-        await acquire();
+-        try {
+-            entries = await fsPromises.readdir(dirPath, { withFileTypes: true });
+-        } finally {
+-            release();
+-        }
+-    } catch (error) {
+-        // Only log non-permission errors to avoid spam
+-        if (error.code !== 'EACCES' && error.code !== 'EPERM') {
+-            console.error('Error reading directory:', error);
+-        }
+-        return [];
+-    }
+-
+-    const filteredEntries = entries.filter((entry) => !(entry.isDirectory() && IGNORED_DIRS.has(entry.name)));
+-
+-    // Process every entry in parallel. On high-latency filesystems (NFS/SMB)
+-    // serial stat() was the real bottleneck — issuing them concurrently lets
+-    // the kernel pipeline the round-trips and the recursive calls overlap too.
+-    const items = await Promise.all(filteredEntries.map(async (entry) => {
+-        const itemPath = path.join(dirPath, entry.name);
+-        const item = {
+-            name: entry.name,
+-            path: itemPath,
+-            type: entry.isDirectory() ? 'directory' : 'file'
+-        };
+-
+-        // Get file stats for additional metadata
+-        try {
+-            await acquire();
+-            try {
+-              const stats = await fsPromises.lstat(itemPath);
+-              item.size = stats.size;
+-              item.modified = stats.mtime.toISOString();
+-
+-              // Mark symlinks so UI can distinguish them
+-              if (stats.isSymbolicLink()) {
+-                item.isSymlink = true;
+-              }
+-
+-              // Convert permissions to rwx format
+-              const mode = stats.mode;
+-              const ownerPerm = (mode >> 6) & 7;
+-              const groupPerm = (mode >> 3) & 7;
+-              const otherPerm = mode & 7;
+-              item.permissions =
+-                ((mode >> 6) & 7).toString() +
+-                ((mode >> 3) & 7).toString() +
+-                (mode & 7).toString();
+-              item.permissionsRwx =
+-                permToRwx(ownerPerm) +
+-                permToRwx(groupPerm) +
+-                permToRwx(otherPerm);
+-            } finally {
+-                release();
+-            }
+-        } catch (statError) {
+-            // If stat fails, provide default values
+-            item.size = 0;
+-            item.modified = null;
+-            item.permissions = '000';
+-            item.permissionsRwx = '---------';
+-        }
+-
+-        if (entry.isDirectory() && currentDepth < maxDepth) {
+-            // Recurse. Let readdir's own EACCES bubble up through the catch in
+-            // the recursive call rather than doing a separate access() probe
+-            // (which doubled the round-trip count on SMB without adding info).
+-            // The recursive call starts with a bounded readdir; holding a permit
+-            // for the whole subtree can deadlock when sibling directories are
+-            // waiting on their own children.
+-            item.children = await getFileTree(itemPath, maxDepth, currentDepth + 1, showHidden);
+-        }
+-
+-        return item;
+-    }));
+-
+-    return items.sort((a, b) => {
+-        if (a.type !== b.type) {
+-            return a.type === 'directory' ? -1 : 1;
+-        }
+-        return a.name.localeCompare(b.name);
+-    });
+-}
+-
+ const SERVER_PORT = process.env.SERVER_PORT || 3001;
+ const HOST = process.env.HOST || '0.0.0.0';
+ const DISPLAY_HOST = getConnectableHost(HOST);
+diff --git a/server/modules/projects/file-browser.js b/server/modules/projects/file-browser.js
+new file mode 100644
+index 0000000..0db18e8
+--- /dev/null
++++ b/server/modules/projects/file-browser.js
+@@ -0,0 +1,306 @@
++import fs from 'node:fs/promises';
++import path from 'node:path';
++import { setImmediate as yieldTurn } from 'node:timers/promises';
++
++const ignored = new Set([
++  'node_modules', 'dist', 'build', '.next', '.nuxt', '.cache', '.parcel-cache',
++  '.git', '.svn', '.hg', '__pycache__', '.pytest_cache', '.mypy_cache', '.tox',
++  'venv', '.venv', 'target', 'vendor', '.gradle', '.idea', 'coverage', '.nyc_output',
++]);
++const pageSize = 200;
++const failure = (status) => Object.assign(new Error('File listing failed'), { status });
++
++export function projectLane(capacity, share) {
++  const queues = new Map();
++  const running = new Map();
++  let active = 0;
++
++  function pump() {
++    while (active < capacity && queues.size) {
++      let next;
++      for (const [project, queue] of queues) {
++        if ((running.get(project) || 0) >= share) continue;
++        next = queue.values().next().value;
++        queue.delete(next);
++        queues.delete(project);
++        if (queue.size) queues.set(project, queue);
++        break;
++      }
++      if (!next) return;
++      next();
++    }
++  }
++
++  return function schedule(project, signal, work) {
++    return new Promise((resolve, reject) => {
++      signal.throwIfAborted();
++      const queue = queues.get(project) || new Set();
++      if (queue.size >= 24 || queues.size >= 64) return reject(failure(503));
++      function cancel() {
++        queue.delete(start);
++        if (!queue.size) queues.delete(project);
++        reject(signal.reason);
++      }
++      function start() {
++        signal.removeEventListener('abort', cancel);
++        active++;
++        running.set(project, (running.get(project) || 0) + 1);
++        Promise.resolve().then(work).then(resolve, reject).finally(() => {
++          active--;
++          const left = running.get(project) - 1;
++          if (left) running.set(project, left);
++          else running.delete(project);
++          pump();
++        });
++      }
++      queue.add(start);
++      queues.set(project, queue);
++      signal.addEventListener('abort', cancel, { once: true });
++      pump();
++    });
++  };
++}
++
++const concurrency = Math.min(64, Math.max(1, Number.parseInt(process.env.FS_CONCURRENCY, 10) || 64));
++const lists = projectLane(Math.min(concurrency, 8), Math.min(3, Math.ceil(concurrency / 2)));
++const searches = projectLane(4, 1);
++const workers = Math.min(6, Math.max(1, Math.floor(concurrency / 10)));
++
++const compareNames = new Intl.Collator().compare;
++
++function order(left, right) {
++  return Number(right.isDirectory()) - Number(left.isDirectory()) ||
++    compareNames(left.name, right.name) || (left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
++}
++
++function searchOrder(left, right) {
++  return Number(left.isDirectory()) - Number(right.isDirectory()) ||
++    Number(left.name.startsWith('.')) - Number(right.name.startsWith('.')) || order(left, right);
++}
++
++async function sortedEntries(folder, signal, compare) {
++  let rows = await entries(folder, signal);
++  const batch = 512;
++  if (rows.length <= batch) return rows.sort(compare);
++  let scratch = new Array(rows.length);
++  for (let start = 0; start < rows.length; start += batch) {
++    await yieldTurn();
++    signal.throwIfAborted();
++    const group = rows.slice(start, start + batch).sort(compare);
++    for (let offset = 0; offset < group.length; offset++) rows[start + offset] = group[offset];
++  }
++  for (let width = batch; width < rows.length; width *= 2) {
++    for (let start = 0; start < rows.length; start += 2 * width) {
++      const middle = Math.min(start + width, rows.length);
++      const end = Math.min(middle + width, rows.length);
++      let left = start;
++      let right = middle;
++      for (let index = start; index < end; index++) {
++        if (index % 2048 === 0) {
++          await yieldTurn();
++          signal.throwIfAborted();
++        }
++        scratch[index] = right === end || (left < middle && compare(rows[left], rows[right]) <= 0)
++          ? rows[left++] : rows[right++];
++      }
++    }
++    [rows, scratch] = [scratch, rows];
++  }
++  return rows;
++}
++
++async function entries(folder, signal) {
++  signal.throwIfAborted();
++  const rows = await fs.readdir(folder, { withFileTypes: true });
++  signal.throwIfAborted();
++  return rows.filter(row => !row.isDirectory() || !ignored.has(row.name));
++}
++
++export async function workspaceDirectories(folder) {
++  const rows = await entries(folder, new AbortController().signal);
++  return rows.filter(row => row.isDirectory()).map(row => node(folder, row));
++}
++
++function node(folder, row) {
++  return { name: row.name, path: path.join(folder, row.name), type: row.isDirectory() ? 'directory' : 'file' };
++}
++
++async function describe(items, signal) {
++  let index = 0;
++  async function worker() {
++    while (index < items.length) {
++      signal.throwIfAborted();
++      const item = items[index++];
++      try {
++        const info = await fs.lstat(item.path);
++        item.size = info.size;
++        item.modified = info.mtime.toISOString();
++        if (info.isSymbolicLink()) item.isSymlink = true;
++        item.permissions = (info.mode & 0o777).toString(8).padStart(3, '0');
++        item.permissionsRwx = Array.from('rwxrwxrwx', (letter, bit) =>
++          info.mode & (256 >> bit) ? letter : '-').join('');
++      } catch (error) {
++        if (!['ENOENT', 'EACCES', 'EPERM'].includes(error.code)) throw error;
++        item.size = 0;
++        item.modified = null;
++        item.permissions = '000';
++        item.permissionsRwx = '---------';
++      }
++    }
++  }
++  await Promise.all(Array.from({ length: Math.min(workers, items.length) }, worker));
++}
++
++async function validateFolder(root, directory, signal) {
++  const folder = path.resolve(root, directory);
++  const relative = path.relative(root, folder);
++  if (!relative) return root;
++  if (path.isAbsolute(relative)) throw failure(403);
++  let current = root;
++  for (const part of relative.split(path.sep)) {
++    signal.throwIfAborted();
++    if (part === '..' || ignored.has(part)) throw failure(403);
++    current = path.join(current, part);
++    const stat = await fs.lstat(current);
++    if (stat.isSymbolicLink() || !stat.isDirectory()) throw failure(403);
++  }
++  return folder;
++}
++
++async function listing(root, directory, after, signal) {
++  const folder = await validateFolder(root, directory, signal);
++  const rows = await sortedEntries(folder, signal, order);
++  const start = after ? rows.findIndex(row => row.name === after) + 1 : 0;
++  if (after && !start) throw failure(409);
++  const items = rows.slice(start, start + pageSize).map(row => node(folder, row));
++  await describe(items, signal);
++  return { items, next: start + items.length < rows.length ? items.at(-1).name : null };
++}
++
++async function* walk(folder, relative, cursor, signal) {
++  const rows = await sortedEntries(folder, signal, searchOrder);
++  const start = cursor.length ? rows.findIndex(row => row.name === cursor[0]) : 0;
++  if (start < 0) throw failure(409);
++  for (let index = start; index < rows.length; index++) {
++    if (index && index % 256 === 0) await yieldTurn();
++    signal.throwIfAborted();
++    const row = rows[index];
++    const resume = index === start && cursor.length > 0;
++    const name = relative ? relative + '/' + row.name : row.name;
++    if (!resume) yield { row, folder, name };
++    if (!row.isDirectory()) continue;
++    const child = path.join(folder, row.name);
++    try {
++      yield* walk(child, name, resume ? cursor.slice(1) : [], signal);
++    } catch (error) {
++      if (!['ENOENT', 'EACCES', 'EPERM'].includes(error.code)) throw error;
++    }
++  }
++}
++
++function addMatch(root, tree, folders, item, name) {
++  const parts = name.split('/');
++  parts.pop();
++  let parent = root;
++  let branch = tree;
++  for (const part of parts) {
++    parent = path.join(parent, part);
++    if (!folders.has(parent)) {
++      const directory = { name: part, path: parent, type: 'directory', children: [] };
++      folders.set(parent, directory);
++      branch.push(directory);
++    }
++    branch = folders.get(parent).children;
++  }
++  if (item.type === 'directory') {
++    item.children = [];
++    folders.set(item.path, item);
++  }
++  branch.push(item);
++}
++
++async function search(root, mode, query, after, signal) {
++  const tree = mode === 'search';
++  const limit = tree ? pageSize : mode === 'mention' ? 10 : 500;
++  const needle = query.toLowerCase();
++  const target = query.replaceAll('\\', '/').replace(/^\.\//, '').replace(/^\/+/, '');
++  const basename = target.split('/').pop();
++  const items = [];
++  const folders = new Map();
++  const metadata = [];
++  let fallback;
++  let last = null;
++  let next = null;
++  for await (const { row, folder, name } of walk(root, '', after ? after.split('/') : [], signal)) {
++    if (mode === 'resolve') {
++      if (row.isDirectory() || row.name !== basename) continue;
++      const item = node(folder, row);
++      const absolute = item.path.replaceAll('\\', '/');
++      if (absolute === target || absolute.endsWith('/' + target)) return { items: [item] };
++      fallback ??= item;
++      continue;
++    }
++    if (tree) {
++      if (!row.name.toLowerCase().includes(needle)) continue;
++      if (metadata.length === limit) {
++        next = last;
++        break;
++      }
++      const item = node(folder, row);
++      addMatch(root, items, folders, item, name);
++      metadata.push(item);
++      last = name;
++    } else if (!row.isDirectory() && name.toLowerCase().includes(needle)) {
++      items.push({ ...node(folder, row), relativePath: name });
++      if (items.length === limit) break;
++    }
++  }
++  if (fallback) items.push(fallback);
++  if (tree) {
++    for (const branch of [items, ...Array.from(folders.values(), directory => directory.children)]) {
++      branch.sort((left, right) =>
++        Number(right.type === 'directory') - Number(left.type === 'directory') || left.name.localeCompare(right.name));
++    }
++    await describe(Array.from(new Set([...metadata, ...folders.values()])), signal);
++  }
++  return { items, next };
++}
++
++export function projectFiles(projectsDb, timeout) {
++  return async (req, res) => {
++    const mode = ['search', 'mention', 'palette', 'resolve'].find(key => key in req.query);
++    const query = mode ? req.query[mode] : '';
++    const { dir = '', after = '' } = req.query;
++    if (![query, dir, after].every(value => typeof value === 'string' && value.length <= 4096 && !value.includes('\0'))) {
++      return res.status(400).json({ error: 'Invalid file request' });
++    }
++    const controller = new AbortController();
++    const { signal } = controller;
++    const cancel = () => controller.abort();
++    const timer = setTimeout(() => {
++      cancel();
++      if (!res.destroyed && !res.headersSent) res.status(504).json({ error: 'File request timed out' });
++    }, timeout ?? (mode ? 30000 : 10000));
++    res.once('close', cancel);
++    try {
++      const project = req.params.projectId;
++      const location = projectsDb.getProjectPathById(project);
++      if (!location) throw failure(404);
++      const root = path.resolve(location);
++      const { items, next } = mode
++        ? await searches(project, signal, () => search(root, mode, query, after, signal))
++        : await lists(project, signal, () => listing(root, dir, after, signal));
++      if (signal.aborted) return;
++      if (next) res.setHeader('X-File-After', encodeURIComponent(next));
++      res.json(items);
++    } catch (error) {
++      if (signal.aborted || res.destroyed) return;
++      const status = error.status || ({ ENOENT: 404, ENOTDIR: 404, EACCES: 403, EPERM: 403 })[error.code] || 500;
++      res.status(status).json({ error: 'File listing failed' });
++    } finally {
++      clearTimeout(timer);
++      res.off('close', cancel);
++      cancel();
++    }
++  };
++}
+diff --git a/server/modules/projects/tests/file-browser.test.js b/server/modules/projects/tests/file-browser.test.js
+new file mode 100644
+index 0000000..a13cd52
+--- /dev/null
++++ b/server/modules/projects/tests/file-browser.test.js
+@@ -0,0 +1,139 @@
++import assert from 'node:assert/strict';
++import { EventEmitter } from 'node:events';
++import fs from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++import test from 'node:test';
++import { setImmediate as tick } from 'node:timers/promises';
++import { projectFiles, projectLane } from '../file-browser.js';
++
++function request(handler, projectId, query = {}) {
++  const res = Object.assign(new EventEmitter(), {
++    statusCode: 200,
++    status(code) { this.statusCode = code; return this; },
++    setHeader(name, value) { if (name === 'X-File-After') this.next = decodeURIComponent(value); },
++    json(data) {
++      assert.equal(this.headersSent, undefined);
++      this.headersSent = true;
++      this.data = data;
++      this.emit('sent');
++    },
++  });
++  const sent = new Promise(resolve => res.once('sent', resolve));
++  const done = handler({ params: { projectId }, query }, res);
++  return { res, sent, done, close() { res.destroyed = true; res.emit('close'); } };
++}
++
++async function fetchPage(handler, query, expected = 200) {
++  const { res, done } = request(handler, 'project', query);
++  await done;
++  assert.equal(res.statusCode, expected);
++  return res;
++}
++
++test('root is shallow, directory and search pages are complete, mentions and references stay deep', async context => {
++  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ig-list-'));
++  context.after(() => fs.rm(root, { recursive: true, force: true }));
++  const folder = path.join(root, 'folder');
++  const nested = path.join(folder, ...Array(12).fill('deep'));
++  await fs.mkdir(nested, { recursive: true });
++  await fs.mkdir(path.join(root, 'node_modules'));
++  await fs.writeFile(path.join(root, 'node_modules', 'ignore.txt'), '');
++  await fs.writeFile(path.join(nested, '中文 #+%.txt'), 'content');
++  for (let index = 0; index < 205; index++) await fs.writeFile(path.join(folder, 'data-' + index), '');
++  const handler = projectFiles({ getProjectPathById: () => root });
++  const list = (query, expected) => fetchPage(handler, query, expected);
++  const reader = context.mock.method(fs, 'readdir');
++  const rootPage = await list({});
++  assert.equal(reader.mock.callCount(), 1);
++  assert.deepEqual(rootPage.data.map(item => item.name), ['folder']);
++  assert.equal(rootPage.data[0].children, undefined);
++  const first = await list({ dir: folder });
++  assert.equal(first.data.length, 200);
++  const last = await list({ dir: folder, after: first.next });
++  assert.equal(new Set([...first.data, ...last.data].map(file => file.name)).size, 206);
++  assert.equal(last.next, undefined);
++  const results = await list({ search: 'DATA-' });
++  const tail = await list({ search: 'DATA-', after: results.next });
++  assert.equal(new Set([...results.data[0].children, ...tail.data[0].children].map(file => file.path)).size, 205);
++  const match = (await list({ mention: 'deep/中文' })).data[0];
++  assert.equal(match.relativePath, 'folder/' + 'deep/'.repeat(12) + '中文 #+%.txt');
++  assert.equal((await list({ resolve: 'deep/中文 #+%.txt' })).data[0].path, match.path);
++  assert.equal((await list({ palette: '中文' })).data[0].path, match.path);
++  assert.equal((await list({ search: '中文' })).data[0].name, 'folder');
++  assert.deepEqual((await list({ search: 'ignore.txt' })).data, []);
++  await list({ dir: '..' }, 403);
++  await list({ dir: 'node_modules' }, 403);
++  await list({ dir: 'absent' }, 404);
++  await list({ after: 'stale' }, 409);
++  await list({ dir: ['bad'] }, 400);
++  await fs.symlink(nested, path.join(root, 'alias'), process.platform === 'win32' ? 'junction' : 'dir');
++  await list({ dir: 'alias' }, 403);
++});
++
++test('cancelled waiters do not run and a busy project cannot consume the whole lane', async () => {
++  const schedule = projectLane(2, 1);
++  const first = new AbortController();
++  const next = new AbortController();
++  let release;
++  const blocked = schedule('big', first.signal, () => new Promise(resolve => { release = resolve; }));
++  const queued = schedule('big', next.signal, () => assert.fail('cancelled task ran'));
++  next.abort();
++  await assert.rejects(queued, { name: 'AbortError' });
++  const result = await schedule('small', first.signal, () => 'ready');
++  assert.equal(result, 'ready');
++  release();
++  await blocked;
++});
++
++test('blocked disk reads time out; switching away stops traversal and cannot send late data', async context => {
++  const root = path.resolve('synthetic');
++  const handler = projectFiles({ getProjectPathById: id => path.join(root, id) }, 100);
++  const pending = [];
++  const empty = { name: 'one', isDirectory: () => true };
++  const reader = context.mock.method(fs, 'readdir', async folder => {
++    if (folder.endsWith('small')) return [];
++    return new Promise(resolve => pending.push(resolve));
++  });
++  const slow = request(handler, 'big', { search: 'missing' });
++  await tick();
++  const stopped = request(handler, 'big', {});
++  await tick();
++  stopped.close();
++  const other = request(handler, 'small');
++  await other.done;
++  assert.deepEqual(other.res.data, []);
++  await slow.sent;
++  assert.equal(slow.res.statusCode, 504);
++  for (const release of pending) release([empty]);
++  await Promise.all([slow.done, stopped.done]);
++  assert.equal(stopped.res.headersSent, undefined);
++  assert.equal(reader.mock.callCount(), 3);
++});
++
++test('wide directories yield to a small project and preserve sort order across pages', async context => {
++  const rows = Array.from({ length: 2081 }, (_, index) => ({
++    name: '条目-' + ((index * 53) % 2081),
++    isDirectory: () => false,
++  }));
++  const handler = projectFiles({ getProjectPathById: id => path.resolve(id) });
++  const metadata = context.mock.method(fs, 'lstat', async () => ({
++    size: 1, mtime: new Date(0), mode: 0o644, isSymbolicLink: () => false,
++  }));
++  context.mock.method(fs, 'readdir', async folder => folder.endsWith('small') ? rows.slice(0, 1) : rows);
++  const wide = request(handler, 'project');
++  await tick();
++  const small = request(handler, 'small');
++  await small.done;
++  assert.equal(small.res.data.length, 1);
++  assert.equal(wide.res.headersSent, undefined);
++  await wide.done;
++  assert.equal(metadata.mock.callCount(), 201);
++  let page = wide.res;
++  const names = page.data.map(item => item.name);
++  while (page.next) {
++    page = await fetchPage(handler, { after: page.next });
++    names.push(...page.data.map(item => item.name));
++  }
++  assert.deepEqual(names, rows.map(row => row.name).sort(new Intl.Collator().compare));
++});
+diff --git a/src/components/chat/hooks/useFileMentions.tsx b/src/components/chat/hooks/useFileMentions.tsx
+index 4061605..9d1cabe 100644
+--- a/src/components/chat/hooks/useFileMentions.tsx
++++ b/src/components/chat/hooks/useFileMentions.tsx
+@@ -1,16 +1,9 @@
+ import { useCallback, useEffect, useMemo, useState } from 'react';
+ import type { Dispatch, KeyboardEvent, RefObject, SetStateAction } from 'react';
+-import { api } from '../../../utils/api';
++import { readFiles } from '../../../utils/projectFiles';
+ import { escapeRegExp } from '../utils/chatFormatting';
+ import type { Project } from '../../../types/app';
+ 
+-interface ProjectFileNode {
+-  name: string;
+-  type: 'file' | 'directory';
+-  path?: string;
+-  children?: ProjectFileNode[];
+-}
+-
+ export interface MentionableFile {
+   name: string;
+   path: string;
+@@ -24,30 +17,8 @@ interface UseFileMentionsOptions {
+   textareaRef: RefObject<HTMLTextAreaElement>;
+ }
+ 
+-const flattenFileTree = (files: ProjectFileNode[], basePath = ''): MentionableFile[] => {
+-  let flattened: MentionableFile[] = [];
+-
+-  files.forEach((file) => {
+-    const fullPath = basePath ? `${basePath}/${file.name}` : file.name;
+-    if (file.type === 'directory' && file.children) {
+-      flattened = flattened.concat(flattenFileTree(file.children, fullPath));
+-      return;
+-    }
+-
+-    if (file.type === 'file') {
+-      flattened.push({
+-        name: file.name,
+-        path: fullPath,
+-        relativePath: file.path,
+-      });
+-    }
+-  });
+-
+-  return flattened;
+-};
+-
+ export function useFileMentions({ selectedProject, input, setInput, textareaRef }: UseFileMentionsOptions) {
+-  const [fileList, setFileList] = useState<MentionableFile[]>([]);
++  const [pending, setPending] = useState(false);
+   const [fileMentions, setFileMentions] = useState<string[]>([]);
+   const [filteredFiles, setFilteredFiles] = useState<MentionableFile[]>([]);
+   const [showFileDropdown, setShowFileDropdown] = useState(false);
+@@ -55,74 +26,43 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef
+   const [cursorPosition, setCursorPosition] = useState(0);
+   const [atSymbolPosition, setAtSymbolPosition] = useState(-1);
+ 
+-  useEffect(() => {
+-    const abortController = new AbortController();
+-
+-    const fetchProjectFiles = async () => {
+-      // File list is keyed by DB projectId now; the backend resolves it to
+-      // the project's path before reading.
+-      const projectId = selectedProject?.projectId;
+-      setFileList([]);
+-      setFilteredFiles([]);
+-      if (!projectId) {
+-        return;
+-      }
++  const projectId = selectedProject?.projectId;
++  const beforeCursor = input.slice(0, cursorPosition);
++  const start = beforeCursor.lastIndexOf('@');
++  const token = start < 0 ? null : beforeCursor.slice(start + 1);
++  const query = token !== null && !/\s/.test(token) ? token : null;
+ 
++  useEffect(() => {
++    setFilteredFiles([]);
++    setSelectedFileIndex(-1);
++    setPending(query !== null && Boolean(projectId));
++    setAtSymbolPosition(query === null ? -1 : start);
++    setShowFileDropdown(query !== null && Boolean(projectId));
++  }, [projectId, start, query]);
+ 
++  useEffect(() => {
++    if (!showFileDropdown || !projectId || query === null) return;
++    const controller = new AbortController();
++    const { signal } = controller;
++    const timer = setTimeout(async () => {
+       try {
+-        const response = await api.getFiles(projectId, { signal: abortController.signal });
+-        if (!response.ok) {
+-          return;
+-        }
+-
+-        const files = (await response.json()) as ProjectFileNode[];
+-        setFileList(flattenFileTree(files));
+-      } catch (error) {
+-        // Ignore aborts from rapid project switches; we only care about the latest request.
+-        if ((error as { name?: string })?.name === 'AbortError') {
+-          return;
++        const result = await readFiles(projectId, { mention: query }, signal);
++        if (!signal.aborted) {
++          setFilteredFiles(result.files.map(file => ({
++            name: file.name, path: String(file.relativePath), relativePath: file.path,
++          })));
+         }
+-        console.error('Error fetching files:', error);
++      } catch {
++        if (!signal.aborted) setShowFileDropdown(false);
++      } finally {
++        if (!signal.aborted) setPending(false);
+       }
+-    };
+-
+-    fetchProjectFiles();
++    }, 160);
+     return () => {
+-      abortController.abort();
++      clearTimeout(timer);
++      controller.abort();
+     };
+-  }, [selectedProject?.projectId]);
+-
+-  useEffect(() => {
+-    const textBeforeCursor = input.slice(0, cursorPosition);
+-    const lastAtIndex = textBeforeCursor.lastIndexOf('@');
+-
+-    if (lastAtIndex === -1) {
+-      setShowFileDropdown(false);
+-      setAtSymbolPosition(-1);
+-      return;
+-    }
+-
+-    const textAfterAt = textBeforeCursor.slice(lastAtIndex + 1);
+-    if (textAfterAt.includes(' ')) {
+-      setShowFileDropdown(false);
+-      setAtSymbolPosition(-1);
+-      return;
+-    }
+-
+-    setAtSymbolPosition(lastAtIndex);
+-    setShowFileDropdown(true);
+-    setSelectedFileIndex(-1);
+-
+-    const matchingFiles = fileList
+-      .filter(
+-        (file) =>
+-          file.name.toLowerCase().includes(textAfterAt.toLowerCase()) ||
+-          file.path.toLowerCase().includes(textAfterAt.toLowerCase()),
+-      )
+-      .slice(0, 10);
+-
+-    setFilteredFiles(matchingFiles);
+-  }, [input, cursorPosition, fileList]);
++  }, [projectId, query, showFileDropdown, start]);
+ 
+   const activeFileMentions = useMemo(() => {
+     if (!input || fileMentions.length === 0) {
+@@ -217,6 +157,11 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef
+ 
+   const handleFileMentionsKeyDown = useCallback(
+     (event: KeyboardEvent<HTMLTextAreaElement>): boolean => {
++      if (showFileDropdown && pending && ['Enter', 'Tab', 'Escape'].includes(event.key)) {
++        event.preventDefault();
++        if (event.key === 'Escape') setShowFileDropdown(false);
++        return true;
++      }
+       if (!showFileDropdown || filteredFiles.length === 0) {
+         return false;
+       }
+@@ -255,7 +200,7 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef
+ 
+       return false;
+     },
+-    [showFileDropdown, filteredFiles, selectedFileIndex, selectFile],
++    [showFileDropdown, pending, filteredFiles, selectedFileIndex, selectFile],
+   );
+ 
+   return {
+diff --git a/src/components/command-palette/CommandPalette.tsx b/src/components/command-palette/CommandPalette.tsx
+index 0250223..e5ca36d 100644
+--- a/src/components/command-palette/CommandPalette.tsx
++++ b/src/components/command-palette/CommandPalette.tsx
+@@ -112,7 +112,7 @@ export default function CommandPalette({
+   const copySearch = useCopySearch(search, open && showSessions && !!projectId);
+   const copyHits = copySearch?.data?.hits.filter(hit => hit.projectId === projectId) || [];
+   const messageMatches = useSessionMessageSearch(projectId, search, open && showSessions);
+-  const files = useFilesSource(projectId, open && showFiles);
++  const files = useFilesSource(projectId, open && showFiles, search.trim());
+   const commits = useCommitsSource(projectId, open && showCommits);
+   const branches = useBranchesSource(projectId, open && showBranches);
+   const git = useGitActions(projectId);
+diff --git a/src/components/command-palette/sources/useFilesSource.ts b/src/components/command-palette/sources/useFilesSource.ts
+index e96b511..a2f4b4f 100644
+--- a/src/components/command-palette/sources/useFilesSource.ts
++++ b/src/components/command-palette/sources/useFilesSource.ts
+@@ -1,42 +1,29 @@
+-import { api } from '../../../utils/api';
+-
+-import { useApiSource } from './useApiSource';
++import { useEffect, useState } from 'react';
++import { readFiles } from '../../../utils/projectFiles';
+ 
+ export type FileResult = {
+   path: string;
+   name: string;
+ };
+ 
+-interface FileNode {
+-  type: 'file' | 'directory';
+-  name: string;
+-  path: string;
+-  children?: FileNode[];
+-}
+-
+-const MAX_FILES = 500;
+-
+-function flatten(nodes: FileNode[], out: FileResult[]): void {
+-  for (const node of nodes) {
+-    if (out.length >= MAX_FILES) return;
+-    if (node.type === 'file') {
+-      out.push({ path: node.path, name: node.name });
+-    } else if (node.children && node.children.length > 0) {
+-      flatten(node.children, out);
+-    }
+-  }
+-}
+-
+-export function useFilesSource(projectId: string | undefined, enabled: boolean) {
+-  return useApiSource<FileResult, unknown>({
+-    enabled: enabled && !!projectId,
+-    deps: [projectId],
+-    fetcher: (signal) => api.getFiles(projectId!, { signal }),
+-    parse: (data) => {
+-      const tree: FileNode[] = Array.isArray(data) ? (data as FileNode[]) : [];
+-      const flat: FileResult[] = [];
+-      flatten(tree, flat);
+-      return flat;
+-    },
+-  });
++export function useFilesSource(projectId: string | undefined, enabled: boolean, query: string) {
++  const [items, setItems] = useState<FileResult[]>([]);
++  useEffect(() => {
++    setItems([]);
++    if (!enabled || !projectId) return;
++    const controller = new AbortController();
++    const { signal } = controller;
++    const timer = setTimeout(() => {
++      readFiles(projectId, { palette: query }, signal).then(result => {
++        if (!signal.aborted) setItems(result.files);
++      }).catch(() => {
++        if (!signal.aborted) setItems([]);
++      });
++    }, 180);
++    return () => {
++      clearTimeout(timer);
++      controller.abort();
++    };
++  }, [projectId, enabled, query]);
++  return items;
+ }
+diff --git a/src/components/file-tree/hooks/useFileTreeData.ts b/src/components/file-tree/hooks/useFileTreeData.ts
+index 0a7a9b8..b8f69d9 100644
+--- a/src/components/file-tree/hooks/useFileTreeData.ts
++++ b/src/components/file-tree/hooks/useFileTreeData.ts
+@@ -1,91 +1,67 @@
+-import { useCallback, useEffect, useRef, useState } from 'react';
+-import { api } from '../../../utils/api';
+-import type { Project } from '../../../types/app';
++import { createContext, useCallback, useEffect, useRef, useState } from 'react';
++import { readFiles } from '../../../utils/projectFiles';
+ import type { FileTreeNode } from '../types/types';
+ 
+-type UseFileTreeDataResult = {
++export const DirectoryContext = createContext({ projectId: '', revision: 0 });
++
++function mergePages(current: FileTreeNode[], added: FileTreeNode[]): FileTreeNode[] {
++  const byPath = new Map(current.map(item => [item.path, item]));
++  for (const item of added) {
++    const previous = byPath.get(item.path);
++    if (previous?.children && item.children) {
++      byPath.set(item.path, { ...previous, children: mergePages(previous.children, item.children) });
++    } else {
++      byPath.set(item.path, item);
++    }
++  }
++  return Array.from(byPath.values());
++}
++
++type Page = {
++  key: string;
+   files: FileTreeNode[];
+   loading: boolean;
+-  refreshFiles: () => void;
++  failed: boolean;
++  next: string;
+ };
+ 
+-export function useFileTreeData(selectedProject: Project | null): UseFileTreeDataResult {
+-  const [files, setFiles] = useState<FileTreeNode[]>([]);
+-  const [loading, setLoading] = useState(false);
+-  const [refreshKey, setRefreshKey] = useState(0);
+-  const abortControllerRef = useRef<AbortController | null>(null);
++const empty: Page = { key: '', files: [], loading: true, failed: false, next: '' };
+ 
+-  const refreshFiles = useCallback(() => {
+-    setRefreshKey((prev) => prev + 1);
+-  }, []);
+-
+-  useEffect(() => {
+-    // File-tree requests use the DB projectId; the backend resolves it to the
+-    // project's absolute path through the projects table.
+-    const projectId = selectedProject?.projectId;
+-
+-    if (!projectId) {
+-      setFiles([]);
+-      setLoading(false);
+-      return;
+-    }
++export function useFileTreeData(projectId: string, revision: number, dir = '', search = '') {
++  const key = JSON.stringify([projectId, revision, dir, search]);
++  const [page, setPage] = useState(empty);
++  const active = useRef<AbortController | null>(null);
++  const current = page.key === key ? page : empty;
+ 
+-    // Abort previous request
+-    if (abortControllerRef.current) {
+-      abortControllerRef.current.abort();
++  const load = useCallback(async (after = '') => {
++    active.current?.abort();
++    const controller = new AbortController();
++    active.current = controller;
++    const { signal } = controller;
++    const params = search ? { search } : dir ? { dir } : {};
++    setPage(previous => ({ ...(previous.key === key && after ? previous : empty), key, loading: true }));
++    try {
++      const result = await readFiles(projectId, after ? { ...params, after } : params, signal);
++      if (signal.aborted) return;
++      setPage(previous => ({
++        key, loading: false, failed: false, next: result.next,
++        files: after && previous.key === key ? mergePages(previous.files, result.files) : result.files,
++      }));
++    } catch {
++      if (!signal.aborted) setPage(previous => ({ ...previous, key, loading: false, failed: true }));
+     }
+-    abortControllerRef.current = new AbortController();
+-
+-    // Track mount state so aborted or late responses do not enqueue stale state updates.
+-    let isActive = true;
+-
+-    const fetchFiles = async () => {
+-      if (isActive) {
+-        setLoading(true);
+-      }
+-      try {
+-        const response = await api.getFiles(projectId, { signal: abortControllerRef.current!.signal });
+-
+-        if (!response.ok) {
+-          const errorText = await response.text();
+-          console.error('File fetch failed:', response.status, errorText);
+-          if (isActive) {
+-            setFiles([]);
+-          }
+-          return;
+-        }
+-
+-        const data = (await response.json()) as FileTreeNode[];
+-        if (isActive) {
+-          setFiles(data);
+-        }
+-      } catch (error) {
+-        if ((error as { name?: string }).name === 'AbortError') {
+-          return;
+-        }
+-
+-        console.error('Error fetching files:', error);
+-        if (isActive) {
+-          setFiles([]);
+-        }
+-      } finally {
+-        if (isActive) {
+-          setLoading(false);
+-        }
+-      }
+-    };
+-
+-    void fetchFiles();
++  }, [projectId, key, dir, search]);
+ 
++  useEffect(() => {
++    const timer = setTimeout(() => void load(), search ? 200 : 0);
+     return () => {
+-      isActive = false;
+-      abortControllerRef.current?.abort();
++      clearTimeout(timer);
++      active.current?.abort();
+     };
+-  }, [selectedProject?.projectId, refreshKey]);
++  }, [load, search]);
+ 
+   return {
+-    files,
+-    loading,
+-    refreshFiles,
++    ...current,
++    advance: () => void load(current.failed ? '' : current.next),
+   };
+ }
+diff --git a/src/components/file-tree/hooks/useFileTreeOperations.ts b/src/components/file-tree/hooks/useFileTreeOperations.ts
+index 559654c..35f3fdc 100644
+--- a/src/components/file-tree/hooks/useFileTreeOperations.ts
++++ b/src/components/file-tree/hooks/useFileTreeOperations.ts
+@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react';
+ import { useTranslation } from 'react-i18next';
+ import JSZip from 'jszip';
+ import { api } from '../../../utils/api';
++import { readFiles } from '../../../utils/projectFiles';
+ import type { FileTreeNode } from '../types/types';
+ import type { Project } from '../../../types/app';
+ 
+@@ -303,33 +304,26 @@ export function useFileTreeOperations({
+ 
+     const zip = new JSZip();
+ 
+-    // Recursively get all files in the folder
+-    const collectFiles = async (node: FileTreeNode, currentPath: string) => {
+-      const fullPath = currentPath ? `${currentPath}/${node.name}` : node.name;
+-
+-      if (node.type === 'file') {
+-        const response = await api.readFileBlob(selectedProject.projectId, node.path);
+-        if (!response.ok) {
+-          throw new Error(`Failed to download "${node.name}" for ZIP export`);
+-        }
+-
+-        // Store raw bytes in the archive so binary files stay intact.
+-        const fileBytes = await response.arrayBuffer();
+-        zip.file(fullPath, fileBytes);
+-      } else if (node.type === 'directory' && node.children) {
+-        // Recursively process children
+-        for (const child of node.children) {
+-          await collectFiles(child, fullPath);
++    const collectFiles = async (directory: string, prefix: string) => {
++      let after = '';
++      do {
++        const page = await readFiles(selectedProject.projectId, { dir: directory, after });
++        for (const child of page.files) {
++          const name = prefix + child.name;
++          if (child.type === 'directory') {
++            zip.folder(name);
++            await collectFiles(child.path, name + '/');
++          } else {
++            const response = await api.readFileBlob(selectedProject.projectId, child.path);
++            if (!response.ok) throw new Error('Failed to download "' + child.name + '" for ZIP export');
++            zip.file(name, await response.arrayBuffer());
++          }
+         }
+-      }
++        after = page.next;
++      } while (after);
+     };
+ 
+-    // If the folder has children, process them
+-    if (folder.children && folder.children.length > 0) {
+-      for (const child of folder.children) {
+-        await collectFiles(child, '');
+-      }
+-    }
++    await collectFiles(folder.path, '');
+ 
+     // Generate ZIP file
+     const zipBlob = await zip.generateAsync({ type: 'blob' });
+diff --git a/src/components/file-tree/hooks/useFileTreeSearch.ts b/src/components/file-tree/hooks/useFileTreeSearch.ts
+index 388a717..8a2c552 100644
+--- a/src/components/file-tree/hooks/useFileTreeSearch.ts
++++ b/src/components/file-tree/hooks/useFileTreeSearch.ts
+@@ -1,42 +1,25 @@
+-import { useEffect, useState } from 'react';
+-import { collectExpandedDirectoryPaths, filterFileTree } from '../utils/fileTreeUtils';
+-import type { FileTreeNode } from '../types/types';
++import { useCallback, useEffect, useState } from 'react';
++import { useExpandedDirectories } from './useExpandedDirectories';
++import { useFileTreeData } from './useFileTreeData';
++import { collectExpandedDirectoryPaths } from '../utils/fileTreeUtils';
+ 
+-type UseFileTreeSearchArgs = {
+-  files: FileTreeNode[];
+-  expandDirectories: (paths: string[]) => void;
+-};
+-
+-type UseFileTreeSearchResult = {
+-  searchQuery: string;
+-  setSearchQuery: (query: string) => void;
+-  filteredFiles: FileTreeNode[];
+-};
+-
+-export function useFileTreeSearch({
+-  files,
+-  expandDirectories,
+-}: UseFileTreeSearchArgs): UseFileTreeSearchResult {
++export function useFileTreeSearch(projectId: string) {
+   const [searchQuery, setSearchQuery] = useState('');
+-  const [filteredFiles, setFilteredFiles] = useState<FileTreeNode[]>(files);
++  const [revision, setRevision] = useState(0);
++  const refreshFiles = useCallback(() => setRevision(value => value + 1), []);
++  const browse = useExpandedDirectories();
++  const results = useExpandedDirectories();
++  const query = searchQuery.trim();
++  const page = useFileTreeData(projectId, revision, '', query);
++  const { expandDirectories, collapseAll } = results;
+ 
++  useEffect(() => collapseAll(), [query, collapseAll]);
+   useEffect(() => {
+-    const query = searchQuery.trim().toLowerCase();
+-
+-    if (!query) {
+-      setFilteredFiles(files);
+-      return;
+-    }
+-
+-    const filtered = filterFileTree(files, query);
+-    setFilteredFiles(filtered);
+-    // Keep search results visible by opening every matching ancestor directory once per query update.
+-    expandDirectories(collectExpandedDirectoryPaths(filtered));
+-  }, [files, searchQuery, expandDirectories]);
++    if (query) expandDirectories(collectExpandedDirectoryPaths(page.files));
++  }, [query, page.files, expandDirectories]);
+ 
+   return {
+-    searchQuery,
+-    setSearchQuery,
+-    filteredFiles,
++    searchQuery, setSearchQuery, revision, refreshFiles, page,
++    ...(query ? results : browse),
+   };
+ }
+diff --git a/src/components/file-tree/view/DirectoryStatus.tsx b/src/components/file-tree/view/DirectoryStatus.tsx
+new file mode 100644
+index 0000000..8c097d5
+--- /dev/null
++++ b/src/components/file-tree/view/DirectoryStatus.tsx
+@@ -0,0 +1,24 @@
++import { useTranslation } from 'react-i18next';
++import type { useFileTreeData } from '../hooks/useFileTreeData';
++import FileTreeLoadingState from './FileTreeLoadingState';
++
++export default function DirectoryStatus({ page, level = 0 }: {
++  page: ReturnType<typeof useFileTreeData>;
++  level?: number;
++}) {
++  const { t } = useTranslation();
++  if (page.loading && !level && !page.files.length) return <FileTreeLoadingState />;
++  if (!page.loading && !page.failed && !page.next) return null;
++  return (
++    <div className="py-1 text-xs text-muted-foreground" style={{ paddingLeft: level * 16 + 4 }} role="status">
++      {page.loading ? t('fileTree.loading') : (
++        <>
++          {page.failed && t('messages.operationFailed')}
++          <button type="button" onClick={page.advance} className="ml-1 hover:text-foreground hover:underline">
++            {page.failed ? t('buttons.retry') : t('navigation.next')}
++          </button>
++        </>
++      )}
++    </div>
++  );
++}
+diff --git a/src/components/file-tree/view/FileTree.tsx b/src/components/file-tree/view/FileTree.tsx
+index bd90c36..29b2ef5 100644
+--- a/src/components/file-tree/view/FileTree.tsx
++++ b/src/components/file-tree/view/FileTree.tsx
+@@ -4,8 +4,7 @@ import { AlertTriangle, Check, X, Loader2, Folder, Upload } from 'lucide-react';
+ 
+ import { cn } from '../../../lib/utils';
+ import { ICON_SIZE_CLASS, getFileIconData } from '../constants/fileIcons';
+-import { useExpandedDirectories } from '../hooks/useExpandedDirectories';
+-import { useFileTreeData } from '../hooks/useFileTreeData';
++import { DirectoryContext } from '../hooks/useFileTreeData';
+ import { useFileTreeOperations } from '../hooks/useFileTreeOperations';
+ import { useFileTreeSearch } from '../hooks/useFileTreeSearch';
+ import { useFileTreeViewMode } from '../hooks/useFileTreeViewMode';
+@@ -18,7 +17,7 @@ import { ScrollArea, Input } from '../../../shared/view/ui';
+ import FileTreeBody from './FileTreeBody';
+ import FileTreeDetailedColumns from './FileTreeDetailedColumns';
+ import FileTreeHeader from './FileTreeHeader';
+-import FileTreeLoadingState from './FileTreeLoadingState';
++import DirectoryStatus from './DirectoryStatus';
+ import FileTreeUploadProgress from './FileTreeUploadProgress';
+ import ImageViewer from './ImageViewer';
+ 
+@@ -28,7 +27,12 @@ type FileTreeProps = {
+   onFileOpen?: (filePath: string) => void;
+ };
+ 
+-export default function FileTree({ selectedProject, onFileOpen }: FileTreeProps) {
++export default function FileTree(props: FileTreeProps) {
++  const projectId = props.selectedProject?.projectId;
++  return projectId ? <ProjectTree key={projectId} {...props} projectId={projectId} /> : null;
++}
++
++function ProjectTree({ selectedProject, onFileOpen, projectId }: FileTreeProps & { projectId: string }) {
+   const { t } = useTranslation();
+   const [selectedImage, setSelectedImage] = useState<FileTreeImageSelection | null>(null);
+   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+@@ -48,13 +52,9 @@ export default function FileTree({ selectedProject, onFileOpen }: FileTreeProps)
+     }
+   }, [toast]);
+ 
+-  const { files, loading, refreshFiles } = useFileTreeData(selectedProject);
+   const { viewMode, changeViewMode } = useFileTreeViewMode();
+-  const { expandedDirs, toggleDirectory, expandDirectories, collapseAll } = useExpandedDirectories();
+-  const { searchQuery, setSearchQuery, filteredFiles } = useFileTreeSearch({
+-    files,
+-    expandDirectories,
+-  });
++  const { searchQuery, setSearchQuery, page, revision, refreshFiles, expandedDirs, toggleDirectory, collapseAll } =
++    useFileTreeSearch(projectId);
+ 
+   // File operations
+   const operations = useFileTreeOperations({
+@@ -122,10 +122,6 @@ export default function FileTree({ selectedProject, onFileOpen }: FileTreeProps)
+     [t],
+   );
+ 
+-  if (loading) {
+-    return <FileTreeLoadingState />;
+-  }
+-
+   return (
+     <div
+       ref={upload.treeRef}
+@@ -155,7 +151,7 @@ export default function FileTree({ selectedProject, onFileOpen }: FileTreeProps)
+         onNewFolder={() => operations.handleStartCreate('', 'directory')}
+         onRefresh={refreshFiles}
+         onCollapseAll={collapseAll}
+-        loading={loading}
++        loading={page.loading}
+         operationLoading={operationLoading}
+         isUploading={upload.uploadProgress?.status === 'uploading'}
+         uploadProgress={upload.uploadProgress?.progress ?? null}
+@@ -163,7 +159,7 @@ export default function FileTree({ selectedProject, onFileOpen }: FileTreeProps)
+ 
+       <FileTreeUploadProgress upload={upload.uploadProgress} />
+ 
+-      {viewMode === 'detailed' && filteredFiles.length > 0 && <FileTreeDetailedColumns />}
++      {viewMode === 'detailed' && page.files.length > 0 && <FileTreeDetailedColumns />}
+ 
+       <ScrollArea className="flex-1 px-2 py-1">
+         {/* New item input */}
+@@ -198,32 +194,36 @@ export default function FileTree({ selectedProject, onFileOpen }: FileTreeProps)
+           </div>
+         )}
+ 
+-        <FileTreeBody
+-          files={files}
+-          filteredFiles={filteredFiles}
+-          searchQuery={searchQuery}
+-          viewMode={viewMode}
+-          expandedDirs={expandedDirs}
+-          onItemClick={handleItemClick}
+-          renderFileIcon={renderFileIcon}
+-          formatFileSize={formatFileSize}
+-          formatRelativeTime={formatRelativeTimeLabel}
+-          onRename={operations.handleStartRename}
+-          onDelete={operations.handleStartDelete}
+-          onNewFile={(path) => operations.handleStartCreate(path, 'file')}
+-          onNewFolder={(path) => operations.handleStartCreate(path, 'directory')}
+-          onCopyPath={operations.handleCopyPath}
+-          onDownload={operations.handleDownload}
+-          onRefresh={refreshFiles}
+-          // Pass rename state and handlers for inline editing
+-          renamingItem={operations.renamingItem}
+-          renameValue={operations.renameValue}
+-          setRenameValue={operations.setRenameValue}
+-          handleConfirmRename={operations.handleConfirmRename}
+-          handleCancelRename={operations.handleCancelRename}
+-          renameInputRef={renameInputRef}
+-          operationLoading={operationLoading}
+-        />
++        <DirectoryContext.Provider value={{ projectId, revision }}>
++          {(page.files.length > 0 || (!page.failed && !page.loading)) && (
++            <FileTreeBody
++              files={page.files}
++              searchQuery={searchQuery.trim()}
++              viewMode={viewMode}
++              expandedDirs={expandedDirs}
++              onItemClick={handleItemClick}
++              renderFileIcon={renderFileIcon}
++              formatFileSize={formatFileSize}
++              formatRelativeTime={formatRelativeTimeLabel}
++              onRename={operations.handleStartRename}
++              onDelete={operations.handleStartDelete}
++              onNewFile={(path) => operations.handleStartCreate(path, 'file')}
++              onNewFolder={(path) => operations.handleStartCreate(path, 'directory')}
++              onCopyPath={operations.handleCopyPath}
++              onDownload={operations.handleDownload}
++              onRefresh={refreshFiles}
++              // Pass rename state and handlers for inline editing
++              renamingItem={operations.renamingItem}
++              renameValue={operations.renameValue}
++              setRenameValue={operations.setRenameValue}
++              handleConfirmRename={operations.handleConfirmRename}
++              handleCancelRename={operations.handleCancelRename}
++              renameInputRef={renameInputRef}
++              operationLoading={operationLoading}
++            />
++          )}
++          <DirectoryStatus page={page} />
++        </DirectoryContext.Provider>
+       </ScrollArea>
+ 
+       {selectedImage && (
+diff --git a/src/components/file-tree/view/FileTreeBody.tsx b/src/components/file-tree/view/FileTreeBody.tsx
+index 2793354..ab0b0d1 100644
+--- a/src/components/file-tree/view/FileTreeBody.tsx
++++ b/src/components/file-tree/view/FileTreeBody.tsx
+@@ -7,7 +7,6 @@ import FileTreeList from './FileTreeList';
+ 
+ type FileTreeBodyProps = {
+   files: FileTreeNode[];
+-  filteredFiles: FileTreeNode[];
+   searchQuery: string;
+   viewMode: FileTreeViewMode;
+   expandedDirs: Set<string>;
+@@ -34,7 +33,6 @@ type FileTreeBodyProps = {
+ 
+ export default function FileTreeBody({
+   files,
+-  filteredFiles,
+   searchQuery,
+   viewMode,
+   expandedDirs,
+@@ -61,13 +59,13 @@ export default function FileTreeBody({
+ 
+   return (
+     <>
+-      {files.length === 0 ? (
++      {files.length === 0 && !searchQuery ? (
+         <FileTreeEmptyState
+           icon={Folder}
+           title={t('fileTree.noFilesFound')}
+           description={t('fileTree.checkProjectPath')}
+         />
+-      ) : filteredFiles.length === 0 && searchQuery ? (
++      ) : files.length === 0 ? (
+         <FileTreeEmptyState
+           icon={Search}
+           title={t('fileTree.noMatchesFound')}
+@@ -75,7 +73,7 @@ export default function FileTreeBody({
+         />
+       ) : (
+         <FileTreeList
+-          items={filteredFiles}
++          items={files}
+           viewMode={viewMode}
+           expandedDirs={expandedDirs}
+           onItemClick={onItemClick}
+diff --git a/src/components/file-tree/view/FileTreeNode.tsx b/src/components/file-tree/view/FileTreeNode.tsx
+index dcda2a4..093ed88 100644
+--- a/src/components/file-tree/view/FileTreeNode.tsx
++++ b/src/components/file-tree/view/FileTreeNode.tsx
+@@ -1,9 +1,11 @@
+-import type { ReactNode, RefObject } from 'react';
++import { useContext, type ReactNode, type RefObject } from 'react';
+ import { ChevronRight, Folder, FolderOpen } from 'lucide-react';
+ import { cn } from '../../../lib/utils';
+ import type { FileTreeNode as FileTreeNodeType, FileTreeViewMode } from '../types/types';
+ import { Input } from '../../../shared/view/ui';
+ import FileContextMenu from './FileContextMenu';
++import DirectoryStatus from './DirectoryStatus';
++import { DirectoryContext, useFileTreeData } from '../hooks/useFileTreeData';
+ 
+ type FileTreeNodeProps = {
+   item: FileTreeNodeType;
+@@ -59,33 +61,45 @@ function TreeItemIcon({ item, isOpen, renderFileIcon }: TreeItemIconProps) {
+   return <span className="ml-[18px] flex flex-shrink-0 items-center">{renderFileIcon(item.name)}</span>;
+ }
+ 
+-export default function FileTreeNode({
+-  item,
+-  level,
+-  viewMode,
+-  expandedDirs,
+-  onItemClick,
+-  renderFileIcon,
+-  formatFileSize,
+-  formatRelativeTime,
+-  onRename,
+-  onDelete,
+-  onNewFile,
+-  onNewFolder,
+-  onCopyPath,
+-  onDownload,
+-  onRefresh,
+-  renamingItem,
+-  renameValue,
+-  setRenameValue,
+-  handleConfirmRename,
+-  handleCancelRename,
+-  renameInputRef,
+-  operationLoading,
+-}: FileTreeNodeProps) {
++function DirectoryChildren({ path, level, children }: {
++  path: string;
++  level: number;
++  children: (item: FileTreeNodeType) => ReactNode;
++}) {
++  const { projectId, revision } = useContext(DirectoryContext);
++  const page = useFileTreeData(projectId, revision, path);
++  return <>{page.files.map(children)}<DirectoryStatus page={page} level={level} /></>;
++}
++
++export default function FileTreeNode(props: FileTreeNodeProps) {
++  const {
++    item,
++    level,
++    viewMode,
++    expandedDirs,
++    onItemClick,
++    renderFileIcon,
++    formatFileSize,
++    formatRelativeTime,
++    onRename,
++    onDelete,
++    onNewFile,
++    onNewFolder,
++    onCopyPath,
++    onDownload,
++    onRefresh,
++    renamingItem,
++    renameValue,
++    setRenameValue,
++    handleConfirmRename,
++    handleCancelRename,
++    renameInputRef,
++    operationLoading,
++  } = props;
+   const isDirectory = item.type === 'directory';
+   const isOpen = isDirectory && expandedDirs.has(item.path);
+-  const hasChildren = Boolean(isDirectory && item.children && item.children.length > 0);
++  const renderChild = (child: FileTreeNodeType) =>
++    <FileTreeNode {...props} key={child.path} item={child} level={level + 1} />;
+   const isRenaming = renamingItem?.path === item.path;
+ 
+   const nameClassName = cn(
+@@ -199,40 +213,16 @@ export default function FileTreeNode({
+         rowContent
+       )}
+ 
+-      {isDirectory && isOpen && hasChildren && (
++      {isOpen && (
+         <div className="relative">
+           <span
+             className="absolute bottom-0 top-0 border-l border-border/40"
+             style={{ left: `${level * 16 + 14}px` }}
+             aria-hidden="true"
+           />
+-          {item.children?.map((child) => (
+-            <FileTreeNode
+-              key={child.path}
+-              item={child}
+-              level={level + 1}
+-              viewMode={viewMode}
+-              expandedDirs={expandedDirs}
+-              onItemClick={onItemClick}
+-              renderFileIcon={renderFileIcon}
+-              formatFileSize={formatFileSize}
+-              formatRelativeTime={formatRelativeTime}
+-              onRename={onRename}
+-              onDelete={onDelete}
+-              onNewFile={onNewFile}
+-              onNewFolder={onNewFolder}
+-              onCopyPath={onCopyPath}
+-              onDownload={onDownload}
+-              onRefresh={onRefresh}
+-              renamingItem={renamingItem}
+-              renameValue={renameValue}
+-              setRenameValue={setRenameValue}
+-              handleConfirmRename={handleConfirmRename}
+-              handleCancelRename={handleCancelRename}
+-              renameInputRef={renameInputRef}
+-              operationLoading={operationLoading}
+-            />
+-          ))}
++          {item.children ? item.children.map(renderChild) : (
++            <DirectoryChildren path={item.path} level={level + 1}>{renderChild}</DirectoryChildren>
++          )}
+         </div>
+       )}
+     </div>
+diff --git a/src/hooks/useFileOpenResolver.ts b/src/hooks/useFileOpenResolver.ts
+index ed5fd1f..15491a1 100644
+--- a/src/hooks/useFileOpenResolver.ts
++++ b/src/hooks/useFileOpenResolver.ts
+@@ -1,108 +1,33 @@
+-import { useCallback, useRef } from 'react';
++import { useCallback, useEffect, useRef } from 'react';
+ 
+-import { api } from '../utils/api';
++import { readFiles } from '../utils/projectFiles';
+ import type { Project } from '../types/app';
+ 
+-type FileNode = {
+-  type: 'file' | 'directory';
+-  name: string;
+-  path: string;
+-  children?: FileNode[];
+-};
+-
+-type FlatFile = {
+-  name: string;
+-  path: string;
+-};
+-
+ // `diffInfo` is intentionally `any` so this resolver can wrap editor handlers
+ // that expect a concrete diff payload type as well as generic callers.
+ type OnFileOpen = (filePath: string, diffInfo?: any) => void;
+ 
+-const normalize = (value: string): string => value.replace(/\\/g, '/');
+-
+-const flatten = (nodes: FileNode[], out: FlatFile[]): void => {
+-  for (const node of nodes) {
+-    if (node.type === 'file') {
+-      out.push({ name: node.name, path: node.path });
+-    } else if (node.children && node.children.length > 0) {
+-      flatten(node.children, out);
+-    }
+-  }
+-};
+-
+-// References inside chat messages are often bare basenames (`foo.ts`) or partial
+-// paths (`utils/foo.ts`) rather than full paths, so match by path suffix and
+-// fall back to filename equality.
+-const findBestMatch = (files: FlatFile[], ref: string): string | null => {
+-  const target = normalize(ref).replace(/^\.\//, '').replace(/^\/+/, '');
+-  if (!target) {
+-    return null;
+-  }
+-
+-  const suffixMatch = files.find((file) => {
+-    const filePath = normalize(file.path);
+-    return filePath === target || filePath.endsWith(`/${target}`);
+-  });
+-  if (suffixMatch) {
+-    return suffixMatch.path;
+-  }
+-
+-  const base = target.split('/').pop() || target;
+-  return files.find((file) => file.name === base)?.path ?? null;
+-};
+-
+-/**
+- * Wraps an `onFileOpen` handler so a possibly bare/partial file reference is
+- * resolved against the project's file tree (cached per project) before the file
+- * is opened in the in-app editor.
+- */
+ export function useFileOpenResolver(
+   selectedProject: Project | null | undefined,
+   onFileOpen: OnFileOpen,
+ ): OnFileOpen {
+   const projectId = selectedProject?.projectId;
+-  const cacheRef = useRef<{ projectId?: string; files: Promise<FlatFile[]> | null }>({
+-    projectId: undefined,
+-    files: null,
+-  });
+-
+-  const loadFiles = useCallback((): Promise<FlatFile[]> => {
+-    if (!projectId) {
+-      return Promise.resolve([]);
+-    }
+-    if (cacheRef.current.projectId === projectId && cacheRef.current.files) {
+-      return cacheRef.current.files;
+-    }
+-
+-    const filesPromise = (async () => {
+-      try {
+-        const response = await api.getFiles(projectId);
+-        if (!response.ok) {
+-          return [];
+-        }
+-        const data = await response.json();
+-        const tree: FileNode[] = Array.isArray(data) ? data : [];
+-        const flat: FlatFile[] = [];
+-        flatten(tree, flat);
+-        return flat;
+-      } catch {
+-        return [];
+-      }
+-    })();
+-
+-    cacheRef.current = { projectId, files: filesPromise };
+-    return filesPromise;
+-  }, [projectId]);
++  const current = useRef<AbortController | null>(null);
++  useEffect(() => () => current.current?.abort(), [projectId]);
+ 
+   return useCallback(
+     (filePath: string, diffInfo?: any) => {
+-      const ref = normalize(filePath).trim();
+-      void loadFiles().then((files) => {
+-        const match = findBestMatch(files, ref);
+-        onFileOpen(match ?? filePath, diffInfo);
+-      });
++      current.current?.abort();
++      if (!projectId) return onFileOpen(filePath, diffInfo);
++      const controller = new AbortController();
++      current.current = controller;
++      const { signal } = controller;
++      void readFiles(projectId, { resolve: filePath.trim() }, signal)
++        .then(result => result.files[0]?.path, () => undefined)
++        .then(match => {
++          if (!signal.aborted) onFileOpen(match ?? filePath, diffInfo);
++        });
+     },
+-    [loadFiles, onFileOpen],
++    [projectId, onFileOpen],
+   );
+ }
+diff --git a/src/utils/api.js b/src/utils/api.js
+index 14d0ce7..539e836 100644
+--- a/src/utils/api.js
++++ b/src/utils/api.js
+@@ -146,8 +146,8 @@ export const api = {
+       method: 'PUT',
+       body: JSON.stringify({ filePath, content }),
+     }),
+-  getFiles: (projectId, options = {}) =>
+-    authenticatedFetch(`/api/projects/${projectId}/files`, options),
++  getFiles: (projectId, options = {}, query = '') =>
++    authenticatedFetch(`/api/projects/${encodeURIComponent(projectId)}/files${query}`, options),
+ 
+   // File operations
+   createFile: (projectId, { path, type, name }) =>
+diff --git a/src/utils/projectFiles.ts b/src/utils/projectFiles.ts
+new file mode 100644
+index 0000000..2e35d3b
+--- /dev/null
++++ b/src/utils/projectFiles.ts
+@@ -0,0 +1,26 @@
++import { api } from './api';
++import type { FileTreeNode } from '../components/file-tree/types/types';
++
++type Parameters = { dir?: string; search?: string; mention?: string; palette?: string; resolve?: string; after?: string };
++
++export async function readFiles(projectId: string, params: Parameters, parent?: AbortSignal) {
++  const query = new URLSearchParams(params).toString();
++  const controller = new AbortController();
++  const cancel = () => controller.abort();
++  if (parent?.aborted) cancel();
++  parent?.addEventListener('abort', cancel, { once: true });
++  const scanning = ['search', 'mention', 'palette', 'resolve'].some(key => key in params);
++  const timer = setTimeout(cancel, scanning ? 35000 : 15000);
++  try {
++    const response = await api.getFiles(projectId, { signal: controller.signal }, query ? '?' + query : '');
++    if (!response.ok) throw new Error('File request failed: ' + response.status);
++    const files = await response.json();
++    if (!Array.isArray(files)) throw new Error('Invalid file listing');
++    const next = decodeURIComponent(response.headers.get('X-File-After') || '');
++    if (next && next === params.after) throw new Error('File cursor did not advance');
++    return { files: files as FileTreeNode[], next };
++  } finally {
++    clearTimeout(timer);
++    parent?.removeEventListener('abort', cancel);
++  }
++}
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index b6a1a4e..4e5b9ff 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -10,6 +10,86 @@ let browser;
+ before(async () => { browser = await chromium.launch({ executablePath: process.env.IGEMINI_TEST_CHROMIUM, headless: true }); });
+ after(async () => { await browser?.close(); });
+ 
++test('Files: no preload, upload during a slow read, retry, lazy folders, search, ZIP and mentions', async context => {
++  const shared = await browser.newContext({ serviceWorkers: 'block' });
++  context.after(() => shared.close());
++  const requests = [];
++  shared.on('request', request => {
++    const url = new URL(request.url());
++    if (url.pathname === '/api/projects/p1/files') requests.push(url.search);
++  });
++  const { page } = await openApp(context, { shared });
++  const tab = name => page.locator('button:visible').filter({ hasText: name }).last().click();
++  const file = name => page.getByText(name, { exact: true }).first();
++  const directory = { name: 'folder', path: '/fixtures/project/folder', type: 'directory' };
++  const child = { name: 'needle.txt', path: directory.path + '/needle.txt', type: 'file' };
++  const extra = { name: 'extra.bin', path: directory.path + '/extra.bin', type: 'file' };
++  const bytes = Buffer.from([0, 245, 10, 255]);
++  let release;
++  const delayFirst = new Promise(resolve => { release = resolve; });
++  let roots = 0;
++  await page.route(/\/api\/projects\/p1\/files(?:[/?]|$)/, async route => {
++    const url = new URL(route.request().url());
++    const params = url.searchParams;
++    if (url.pathname.endsWith('/upload')) {
++      assert(route.request().postDataBuffer().includes(bytes));
++      return route.fulfill({ json: { uploadedCount: 1 } });
++    }
++    if (url.pathname.endsWith('/content')) return route.fulfill({ body: bytes });
++    if (params.has('dir')) {
++      assert.equal(params.get('dir'), directory.path);
++      return params.has('after') && params.get('after')
++        ? route.fulfill({ json: [extra] })
++        : route.fulfill({ headers: { 'X-File-After': 'needle.txt' }, json: [child] });
++    }
++    if (params.has('search')) return route.fulfill({ json: [{ ...directory, children: [child] }] });
++    if (params.has('mention')) return route.fulfill({ json: [{ ...child, relativePath: 'folder/needle.txt' }] });
++    roots++;
++    if (roots === 1) {
++      await delayFirst;
++      return route.fulfill({ json: [extra] }).catch(() => {});
++    }
++    if (roots === 2) return route.fulfill({ status: 504, json: {} });
++    return route.fulfill({ json: [directory] });
++  });
++  assert.equal(requests.length, 0);
++  await tab(/^Files$/);
++  await file('Loading files...').waitFor();
++  await page.locator('input[type=file][multiple]').last().setInputFiles({
++    name: extra.name, mimeType: 'application/octet-stream', buffer: bytes,
++  });
++  await file('Retry').click();
++  await file('folder').waitFor();
++  release();
++  assert.equal(requests.length, 3);
++  await file('folder').click();
++  await file('needle.txt').waitFor();
++  await file('Next').click();
++  await file('extra.bin').waitFor();
++  const filter = page.locator('input[placeholder="Search files and folders..."]:visible');
++  await filter.fill('needle');
++  await until(() => requests.includes('?search=needle'));
++  await file('needle.txt').waitFor();
++  assert.equal(await file('extra.bin').count(), 0);
++  await file('folder').click({ button: 'right' });
++  const [download] = await Promise.all([
++    page.waitForEvent('download'),
++    page.getByRole('menuitem', { name: 'Download', exact: true }).click(),
++  ]);
++  const { default: JSZip } = await import('jszip');
++  const zip = await JSZip.loadAsync(await readFile(await download.path()));
++  for (const name of ['extra.bin', 'needle.txt']) {
++    assert.deepEqual(await zip.file(name).async('nodebuffer'), bytes);
++  }
++  await tab(/^Chat$/);
++  const composer = page.locator('[data-round-chat] textarea:visible');
++  await composer.fill('@needle');
++  await file('needle.txt').waitFor();
++  await composer.press('Enter');
++  await until(async () => await composer.inputValue() === 'folder/needle.txt ');
++  assert.equal(requests.filter(url => url.includes('mention=')).length, 1);
++});
++
+ async function until(fn) {
+   for (let tries = 0; tries < 100; tries++) {
+     const result = await fn();
