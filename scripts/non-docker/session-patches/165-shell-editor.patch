@@ -1,5 +1,5 @@
 diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
-index a05b550..4b7583f 100644
+index a05b550..e2df4d3 100644
 --- a/server/modules/websocket/services/round-shell.js
 +++ b/server/modules/websocket/services/round-shell.js
 @@ -23,7 +23,7 @@ import { followShell } from './shell-follow.js';
@@ -21,15 +21,58 @@ index a05b550..4b7583f 100644
          !term.proc.submissions && !term.releaseTimer && pause <= 1600) {
        term.releaseTimer = setTimeout(() => retryRelease(term,pause*4),pause).unref();
      }
-@@ -152,6 +153,7 @@ function clearInterrupt(job) {
+@@ -149,10 +150,14 @@ function clearInterrupt(job) {
+   job.interruptWatch?.close();
+   job.interruptWatch = null;
+   job.checkInterrupt = null;
++  if (!job.idleAfterEscape) job.escapeOutput = '';
  }
  
  function observeEscape(term,proc,job) {
 +  noteInterruption(proc,term.replayFailed ? undefined : term.replay);
    if (job.interruptTimer || job.finishing || job.restarting) return;
++  job.escapeOutput = '';
++  job.interruptedReply = false;
    const pressed = Date.now();
    const previous = nativeStatus(proc);
-@@ -817,7 +819,7 @@ export async function attachConsole(ws,principal,data) {
+   job.checkInterrupt = () => {
+@@ -262,6 +267,7 @@ async function finish(job) {
+     }
+     const result = await syncTranscript(job.scope,{
+       expectUser: Date.now() < flushUntil,
++      requireStopBoundary: interrupted && job.idleAfterEscape && job.interruptedReply && !job.writerClosed,
+       expectAssistant: job.outcome === 'completed' && !run.stopped && !!term.proc && !term.proc.exited,
+       lastAssistant:job.lastAssistant, afterPromptId:job.nativePromptId,
+       stopAtInterruption:interrupted, idleAfterEscape:job.idleAfterEscape
+@@ -572,6 +578,15 @@ function launch(term,scope,{job}={}) {
+     if (proc !== term.proc || term.disposed) return;
+     record(term,{type:'output',data});
+     const job = term.job;
++    if (job && !job.interruptedReply && (job.checkInterrupt || job.idleAfterEscape)) {
++      const output = (job.escapeOutput ?? '') + data;
++      const marker = output.lastIndexOf('⎿');
++      if (marker !== -1) {
++        const tail = output.slice(marker);
++        job.interruptedReply = /⎿\s*Interrupted\s*·/.test(stripVTControlCharacters(output));
++        job.escapeOutput = job.interruptedReply || tail.length > 192 ? '' : tail;
++      }
++    }
+     if (term.shared && job && !proc.restart && !job.restarting && term.displayed !== job.run.token &&
+         stripVTControlCharacters(data).trim()) {
+       term.displayed = job.run.token;
+@@ -610,7 +625,10 @@ async function afterExit(term,proc,code) {
+       return;
+     }
+   }
+-  if (job) await finish(job);
++  if (job) {
++    job.writerClosed = true;
++    await finish(job);
++  }
+   if (term.disposed || shuttingDown) { term.dispose(); return; }
+   if (proc.restart || job?.run.stopped) {
+     if (!currentRound(term.id)) launch(term,runnable(term.id));
+@@ -817,7 +835,7 @@ export async function attachConsole(ws,principal,data) {
        proc.pty.resize(term.cols,term.rows);
        record(term,{type:'round_terminal_size',sessionId:id,cols:term.cols,rows:term.rows});
      } else if (typeof msg.data === 'string') {
@@ -39,12 +82,14 @@ index a05b550..4b7583f 100644
        proc.pty.write(msg.data);
      }
 diff --git a/server/modules/websocket/services/shell-idle.js b/server/modules/websocket/services/shell-idle.js
-index 08da5cc..9b913ba 100644
+index 08da5cc..5205fef 100644
 --- a/server/modules/websocket/services/shell-idle.js
 +++ b/server/modules/websocket/services/shell-idle.js
-@@ -1,13 +1,72 @@
+@@ -1,13 +1,94 @@
  export const shellIdleMs = 30 * 60 * 1000;
 +const localHelp = '/help';
++const commandSymbols = localHelp+' ';
++const maxTrackedPositions = 256;
 +const movement = new Map([
 +  ['\x1b[D',-1],['\x1bOD',-1],['\x1b[C',1],['\x1bOC',1],
 +  ['\x1b[H',-Infinity],['\x1bOH',-Infinity],['\x1b[F',Infinity],['\x1bOF',Infinity]
@@ -55,13 +100,23 @@ index 08da5cc..9b913ba 100644
 +  proc.editorEpoch = (proc.editorEpoch ?? 0)+1;
 +  proc.unsent = true;
 +  proc.linear = proc.cursor = undefined;
-+  proc.helpPrefix = false;
++  proc.helpPositions = undefined;
 +  proc.helpOpen = false;
 +  proc.checkFrom = replay?.bytes;
 +}
 +
-+function noteEdit(proc, data, replay) {
-+  const erasing = /^[\x08\x7f\x15]+$/.test(data);
++function matchesHelp(proc, completion = false) {
++  const positions = proc.helpPositions;
++  if (!positions || proc.linear !== positions.length) return false;
++  if (completion) {
++    if (proc.cursor !== proc.linear || proc.linear < localHelp.length-1 || proc.linear > localHelp.length) return false;
++  } else if (proc.linear < localHelp.length) return false;
++  return positions.every((match,index) => match === Math.min(index,localHelp.length));
++}
++
++function noteEdit(proc, data, replay, canOpenHelp) {
++  const forward = data === '\x1b[3~';
++  const erasing = forward || /^[\x08\x7f\x15]+$/.test(data);
 +  const length = proc.unsent ? proc.linear : 0;
 +  const cursor = proc.unsent ? proc.cursor ?? length : 0;
 +  if (!proc.unsent && erasing) return;
@@ -69,25 +124,32 @@ index 08da5cc..9b913ba 100644
 +    proc.cursor = Math.max(0,Math.min(length,cursor+movement.get(data)));
 +    return;
 +  }
-+  const prefix = length === 0 || proc.helpPrefix;
-+  proc.helpPrefix = false;
++  const completing = data === '\t' && canOpenHelp && !proc.helpOpen && matchesHelp(proc,true);
++  const text = completing ? commandSymbols.slice(length)
++    : data.startsWith('\x1b[200~') && data.endsWith('\x1b[201~') ? data.slice(6,-6) : data;
 +  if (data === '\x15' && length === undefined) {
 +    proc.linear = proc.cursor = 0;
 +  } else if (length !== undefined && erasing) {
-+    const removed = data.includes('\x15') ? cursor : Math.min(cursor,data.length);
++    const backward = data.includes('\x15') ? cursor : Math.min(cursor,data.length);
++    const removed = forward ? Math.min(1,length-cursor) : backward;
 +    proc.linear = length-removed;
-+    proc.cursor = cursor-removed;
-+  } else if (length !== undefined && data.length <= 256 && /^[\p{L}\p{N}\p{P}\p{S} ]+$/u.test(data)) {
-+    const count = Array.from(data).length;
-+    proc.helpPrefix = cursor === length && prefix && localHelp.startsWith(data,length);
-+    proc.linear = length+count;
-+    proc.cursor = cursor+count;
-+  } else if (length === 0 && data === '\x1b[200~'+localHelp+'\x1b[201~') {
-+    proc.helpPrefix = true;
-+    proc.linear = proc.cursor = localHelp.length;
++    proc.cursor = forward ? cursor : cursor-removed;
++    proc.helpPositions?.splice(proc.cursor,removed);
++  } else if (length !== undefined && text.length <= maxTrackedPositions && /^[\p{L}\p{N}\p{P}\p{S} ]+$/u.test(text)) {
++    const chars = Array.from(text);
++    if (!length) proc.helpPositions = [];
++    const positions = proc.helpPositions;
++    if (positions && cursor <= positions.length && cursor < maxTrackedPositions) {
++      const matches = chars.slice(0,maxTrackedPositions-cursor).map(char => commandSymbols.indexOf(char));
++      positions.splice(cursor,0,...matches);
++      positions.length = Math.min(positions.length,maxTrackedPositions);
++    }
++    proc.linear = length+chars.length;
++    proc.cursor = cursor+chars.length;
 +  } else {
 +    proc.linear = proc.cursor = undefined;
 +  }
++  if (!proc.linear) proc.helpPositions = undefined;
 +  proc.checkFrom = erasing && !proc.linear ? (proc.checkFrom ?? replay?.bytes) : undefined;
 +  proc.unsent = true;
 +}
@@ -99,14 +161,17 @@ index 08da5cc..9b913ba 100644
 +  proc.editorEpoch = (proc.editorEpoch ?? 0)+1;
 +  if (proc.helpOpen && data === '\x1b') {
 +    proc.helpOpen = false;
++    proc.helpPositions = undefined;
++    proc.linear = proc.cursor = 0;
 +    proc.checkFrom = replay?.bytes;
      return;
    }
-+  if (data !== '\r') return noteEdit(proc,data,replay);
++  if (data !== '\r') return noteEdit(proc,data,replay,canOpenHelp);
    if (!proc.unsent) return;
-+  if (canOpenHelp && proc.helpPrefix && proc.linear === localHelp.length) {
++  const openHelp = canOpenHelp && !proc.helpOpen && matchesHelp(proc);
++  proc.helpPositions = undefined;
++  if (openHelp) {
 +    proc.helpOpen = true;
-+    proc.helpPrefix = false;
 +    proc.linear = proc.cursor = 0;
 +    proc.checkFrom = undefined;
 +    return;
@@ -118,7 +183,7 @@ index 08da5cc..9b913ba 100644
    proc.submissions = (proc.submissions ?? 0) + 1;
  }
  
-@@ -20,14 +79,20 @@ export function confirmInput(proc, event) {
+@@ -20,14 +101,20 @@ export function confirmInput(proc, event) {
  async function confirmedIdle(term, status, idle, queued, eligible, minimumAge) {
    const proc = term.proc;
    if (!proc) return false;
@@ -330,7 +395,7 @@ index 1c29916..2a8a4c6 100644
    const pressure = [];
    const replay = await fixture(context,paused => pressure.push(paused));
 diff --git a/server/modules/websocket/tests/shell-release.test.js b/server/modules/websocket/tests/shell-release.test.js
-index 8743b15..2cb56ec 100644
+index 8743b15..f552a01 100644
 --- a/server/modules/websocket/tests/shell-release.test.js
 +++ b/server/modules/websocket/tests/shell-release.test.js
 @@ -1,6 +1,6 @@
@@ -341,7 +406,7 @@ index 8743b15..2cb56ec 100644
  
  function fixture() {
    const proc = {scope:{},started:true,launchedAt:Date.now()-100};
-@@ -72,6 +72,183 @@ test('empty Enter cannot settle a queue or let a late receipt clear a newer draf
+@@ -72,6 +72,289 @@ test('empty Enter cannot settle a queue or let a late receipt clear a newer draf
    assert(await check());
  });
  
@@ -441,6 +506,112 @@ index 8743b15..2cb56ec 100644
 +  }
 +});
 +
++test('editing local help needs no receipt, but still requires a fresh, empty, unqueued editor',async () => {
++  for (const keys of [
++    [...'/helpx','\x7f'],['/helpx','\x08'],['/heLX','\x7f\x7f','lp'],
++    ['/he','x','\x7f','lp'],['/hepl','\x7f\x7f','lp'],
++    ['/helxp','\x1b[D','\x7f','\x1b[C'],['/hlp','\x1bOD','\x1bOD','e','\x1bOF'],
++    ['/he','\x1b[200~lpx\x1b[201~','\x7f'],['/helpx','\x1b[D','\x1b[3~'],
++    ['/help','x'.repeat(128),'\x7f'.repeat(128)],['/help','\x1b[H','\x7f','\x1b[F'],
++    ['/help','\x1b[H','x'.repeat(48),'\x15','\x1b[F'],
++    ['xhelp','\x1b[H','\x1b[3~','/','\x1b[F'],['x/help','\x1b[H','\x1b[3~','\x1b[F'],
++    ['/hel','\t'],['/help','\t'],['/help','\t','\x7f'],['/help  ']
++  ]) {
++    const {term,proc,state,check} = fixture();
++    term.peers.clear();
++    state.statusUpdatedAt -= shellIdleMs+1000;
++    proc.launchedAt = state.statusUpdatedAt-100;
++    const retire = () => safeToRetire(term,undefined,() => state,() => true,async()=>false);
++    const replay = term.replay = {bytes:5,editorPaintEnd:5,editorEmpty:async()=>true};
++    const send = data => noteInput(proc,data,replay);
++    for (const input of [...keys,'\r']) send(input);
++    assert.equal(proc.submissions ?? 0,0,JSON.stringify(keys));
++    assert(proc.helpOpen);
++    assert(!await check());
++    send('\x1b');
++    assert(!await check());
++    replay.editorPaintEnd = ++replay.bytes;
++    assert(!await check(async()=>true));
++    assert(await check());
++    assert(await retire());
++    send('next');
++    send('\r');
++    assert.equal(proc.submissions,1);
++    assert(!await check());
++    confirmInput(proc,{prompt_id:'one',prompt:'next'});
++    assert(await check());
++    assert(await retire());
++  }
++});
++
++test('only the exact edited command is local, across all insertion and deletion positions',() => {
++  const command = '/help';
++  const left = '\x1b[D';
++  for (let insertion=0;insertion<=command.length;insertion++) {
++    for (const symbol of ['x',...command]) {
++      const text = command.slice(0,insertion)+symbol+command.slice(insertion);
++      for (let deletion=0;deletion<text.length;deletion++) {
++        const expected = text.slice(0,deletion)+text.slice(deletion+1);
++        const {proc} = fixture();
++        noteInput(proc,text);
++        for (let step=deletion+1;step<text.length;step++) noteInput(proc,left);
++        noteInput(proc,'\x7f');
++        noteInput(proc,'\r');
++        assert.equal(proc.submissions ?? 0,Number(expected !== command),expected);
++      }
++    }
++  }
++});
++
++test('corrections never forgive older submissions or erase a newer draft',async () => {
++  const {term,proc,check} = fixture();
++  const replay = term.replay = {bytes:7,editorPaintEnd:7,editorEmpty:async()=>true};
++  for (const key of ['pending','\r','/helpx','\x7f','\r','\x1b']) noteInput(proc,key,replay);
++  replay.editorPaintEnd = ++replay.bytes;
++  assert.equal(proc.submissions,1);
++  assert(!await check());
++  noteInput(proc,'private draft',replay);
++  confirmInput(proc,{prompt_id:'one',prompt:'pending'});
++  assert(!await check());
++  assert(!JSON.stringify(proc).includes('private draft'));
++  noteInput(proc,'\r',replay);
++  confirmInput(proc,{prompt_id:'two',prompt:'private draft'});
++  for (const key of ['/helpx','\x7f','\r']) noteInput(proc,key,replay,false);
++  assert.equal(proc.submissions,1);
++  assert(!await check());
++});
++
++test('unknown completions, nonempty arguments and active turns require a real submission receipt',() => {
++  for (const keys of [['/he','\t'],['/helx','\t'],['/hel','\t','arg'],['/help','\t','arg'],
++    ['/help x '],['/hel','\x1b[D','\t'],['/help','\x1b[A','\t'],['/help','\t','\x7f','\x7f']]) {
++    const {proc} = fixture();
++    for (const key of [...keys,'\r']) noteInput(proc,key);
++    assert.equal(proc.submissions,1,JSON.stringify(keys));
++    assert(!proc.helpOpen);
++  }
++  const {proc} = fixture();
++  for (const key of ['/hel','\t']) noteInput(proc,key,undefined,false);
++  noteInput(proc,'\r');
++  assert.equal(proc.submissions,1);
++});
++
++test('command matching is bounded and discarded for uncertain edits or interruption',() => {
++  const {proc} = fixture();
++  noteInput(proc,'/help');
++  for (let index=0;index<1000;index++) noteInput(proc,'private');
++  assert(proc.helpPositions.length <= 256);
++  assert(!JSON.stringify(proc).includes('private'));
++  noteInterruption(proc,{bytes:0});
++  assert.equal(proc.helpPositions,undefined);
++  for (const keys of [['/helpx','\x1b[A','\x7f'],['/helpx','\x7f','\x1b[B'],['/help','\x1b[200~\n\x1b[201~'],
++    ['/help','\x1b[H','x'.repeat(256),'\x15','\x1b[F']]) {
++    const current = fixture();
++    for (const key of [...keys,'\r']) noteInput(current.proc,key);
++    assert.equal(current.proc.submissions,1);
++    assert(!current.proc.helpOpen);
++  }
++});
++
 +test('local actions never pay for an earlier prompt or expose a later draft',async () => {
 +  const {term,proc,check} = fixture();
 +  const replay = term.replay = {bytes:1,editorPaintEnd:1,editorEmpty:async()=>true};
@@ -526,10 +697,28 @@ index 8743b15..2cb56ec 100644
    for (const change of [
      ({proc}) => proc.started = false, ({proc}) => proc.submissions = 1,
 diff --git a/tests/session-round-ui/live.mjs b/tests/session-round-ui/live.mjs
-index 0ef8089..caf79f8 100644
+index 0ef8089..58ea75a 100644
 --- a/tests/session-round-ui/live.mjs
 +++ b/tests/session-round-ui/live.mjs
-@@ -271,7 +271,7 @@ async function selectSession(page, sessionId) {
+@@ -20,6 +20,17 @@ const controlCases = ['menu','form','stop','exit','race'];
+ assert(!selectedCase || [...controlCases,'native','claude','codex','menu-sync','queue','long-shell'].includes(selectedCase),'Unknown --case');
+ const entryOnly = process.argv.includes('--entry-only');
+ const shared = process.argv.includes('--shared');
++const editorCases = ['erase','fast','enter','menu','draft','stop','escape',
++  'cursor','cursor-enter','cursor-follow','help','help-follow','help-edit','help-edit-follow',
++  'help-first','help-middle','help-tab','help-space'];
++const editorBatchSize = 3;
++const editorOffset = process.argv.find(arg => arg.startsWith('--editor-offset='))?.split('=')[1];
++if (shared && !selectedCase && !entryOnly && process.argv.includes('--editor') && editorOffset === undefined) {
++  for (let start=0;start<editorCases.length;start+=editorBatchSize) {
++    execFileSync(process.execPath,[...process.argv.slice(1),'--editor-offset='+start],{stdio:'inherit'});
++  }
++  process.exit(0);
++}
+ const root = await fs.realpath(process.argv[2]);
+ const cli = await fs.realpath(process.argv[3]);
+ const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'ig-live-round-ui-')));
+@@ -271,7 +282,7 @@ async function selectSession(page, sessionId) {
    await link.click();
    await page.waitForURL(url => url.pathname === '/session/' + sessionId);
  }
@@ -538,7 +727,7 @@ index 0ef8089..caf79f8 100644
    const create = async () => (await request('/api/providers/sessions',{provider:'claude',projectPath:project})).data.sessionId;
    const first = await create(), second = await create();
    const operator = await windowFor(first,false,true);
-@@ -313,8 +313,56 @@ async function testSessionFocus(mobileOwner) {
+@@ -313,8 +324,72 @@ async function testSessionFocus(mobileOwner) {
      await submit(peer,other);
      const otherPid = activePid(second,state(peer,second).roundId);
      assert(otherPid && otherPid!==pid);
@@ -561,14 +750,30 @@ index 0ef8089..caf79f8 100644
 +      },'round and terminal ready for editor test');
 +      const editor = tty(peer.page);
 +      const help = editorCase.startsWith('help');
-+      const text = help ? '/help' : editorCase==='menu' ? '/hel' : 'abcXYZ';
++      const text = editorCase==='help-first' ? 'xhelp' : editorCase==='help-middle' ? '/hlp'
++        : ['menu','help-tab'].includes(editorCase) ? '/hel' : help ? '/help' : 'abcXYZ';
 +      await editor.pressSequentially(text,{delay:35});
 +      await until(async()=>(await screen(peer.page)).includes(text),'synthetic editor text');
 +      if (help) {
++        const requestsBeforeHelp = messageRequests;
++        if (editorCase.startsWith('help-edit')) {
++          await editor.press('x');
++          await until(async()=>(await screen(peer.page)).includes('/helpx'),'help typo visible');
++          await editor.press('Backspace');
++        } else if (editorCase==='help-first') {
++          for (const key of ['Home','Delete','/','End']) await editor.press(key);
++        } else if (editorCase==='help-middle') {
++          for (const key of ['ArrowLeft','ArrowLeft','e','End']) await editor.press(key);
++        } else if (editorCase==='help-tab') {
++          await until(async()=>/\/help\s+\S/.test(await screen(peer.page)),'help completion offered');
++          await editor.press('Tab');
++        } else if (editorCase==='help-space') await editor.press('Space');
++        await until(async()=>/❯\s*\/help\s/.test(await screen(peer.page)),'complete local command visible');
 +        await editor.press('Enter');
 +        await until(async()=>/Shortcuts[\s\S]*Esc to cancel/.test(await screen(peer.page)),'local help panel');
 +        await editor.press('Escape');
 +        await until(async()=>!(await screen(peer.page)).includes('Esc to cancel'),'local help closed');
++        assert.equal(messageRequests,requestsBeforeHelp);
 +      } else if (editorCase==='menu') {
 +        await until(async()=>/\/help\s+\S/.test(await screen(peer.page)),'native completion visible');
 +        await editor.press('Escape');
@@ -583,7 +788,7 @@ index 0ef8089..caf79f8 100644
 +      }
 +      if (['fast','menu','cursor-enter'].includes(editorCase)) await editor.press('Enter');
 +      await until(async()=>(await screen(peer.page)).split('\n').some(line=>line.trim()==='❯'),'native prompt cleared');
-+      if (['enter','cursor-follow','help-follow'].includes(editorCase)) {
++      if (['enter','cursor-follow','help-follow','help-edit-follow'].includes(editorCase)) {
 +        if (!help) await editor.press('Enter');
 +        const follow = marker();
 +        await submit(peer,follow);
@@ -595,7 +800,7 @@ index 0ef8089..caf79f8 100644
      await selectSession(operator.page,first);
      await until(()=>operator.frames.filter(frame=>frame.type==='init' && frame.sessionId===first).length>=2,
        'remembered native entry');
-@@ -334,10 +382,21 @@ async function testSessionFocus(mobileOwner) {
+@@ -334,10 +409,21 @@ async function testSessionFocus(mobileOwner) {
        await link.locator('xpath=../..').locator('div[class="md:hidden"] > div:visible').first().click();
        await peer.page.waitForURL(url=>url.pathname==='/session/'+first);
      } else await selectSession(peer.page,first);
@@ -619,16 +824,431 @@ index 0ef8089..caf79f8 100644
    } finally {
      finishOriginal();
      finishOther();
-@@ -1093,7 +1152,11 @@ try {
+@@ -369,7 +455,9 @@ async function testSharedShell(mobileOwner) {
+   };
+   const marker = () => 'NATIVE-HOLD-'+randomUUID().slice(0,8);
+   const prompt = marker(), next = marker(), final = marker();
+-  const release = hold(prompt);
++  const partialStop = process.argv.includes('--partial-stop');
++  const release = hold(partialStop ? 'stream-'+prompt : prompt);
++  if (partialStop) resumeChecks.set(next,[prompt]);
+   const late = process.argv.includes('--late');
+   const resume = late ? hold(next) : () => {};
+   const complete = hold('stream-'+final);
+@@ -393,6 +481,8 @@ async function testSharedShell(mobileOwner) {
+     await tty(second.page).pressSequentially(prompt.slice(-2));
+     await tty(second.page).press('Enter');
+     await until(()=>reached.has(prompt),'shared native submit');
++    if (partialStop) await until(async()=>await visible(first,'CONFIRMED'+prompt) &&
++      await visible(second,'CONFIRMED'+prompt),'streamed text before interruption');
+     const token = state(second).roundId;
+     assert.ok(token);
+     const boundaries = [first,second].map(view=>view.received.length);
+@@ -420,8 +510,12 @@ async function testSharedShell(mobileOwner) {
+       assert.equal(activePid(id,state(second).roundId),pid);
+       resume();
+     }
+-    release();
++    if (!partialStop) release();
+     await until(()=>reached.has(next),'queued successor starts');
++    if (partialStop) {
++      release();
++      assert(!resumeChecks.has(next));
++    }
+     await until(()=>state(second)?.phase==='idle' && state(first)?.phase==='idle','native queue committed');
+     for (const [index,view] of [first,second].entries()) {
+       const frames = view.received.slice(boundaries[index]).filter(frame=>frame.sessionId===id);
+@@ -498,7 +592,7 @@ async function testSharedShell(mobileOwner) {
+     const renewed = first.received.findLast(frame=>frame.type==='round_terminal_control');
+     assert(renewed.instanceId && renewed.instanceId!==prior);
+     const afterExit = marker();
+-    resumeChecks.set(afterExit,[next,final]);
++    resumeChecks.set(afterExit,partialStop ? [prompt,next,final] : [next,final]);
+     await tty(first.page).pressSequentially(afterExit);
+     await tty(first.page).press('Enter');
+     await until(()=>state(first)?.phase==='idle' && visible(first,'CONFIRMED'+afterExit),'resumed on the other device');
+@@ -1093,7 +1187,12 @@ try {
      throw error;
    } finally { await empty.context.close(); }
    if(shared && !selectedCase && !entryOnly){
 -    if (process.argv.includes('--session-focus')) await testSessionFocus(process.argv.includes('--phone-owner'));
 +    if (process.argv.includes('--editor')) {
-+      for (const editorCase of ['erase','fast','enter','menu','draft','stop','escape',
-+        'cursor','cursor-enter','cursor-follow','help','help-follow'])
++      const start = Number(editorOffset);
++      assert(Number.isInteger(start) && start >= 0 && start < editorCases.length);
++      for (const editorCase of editorCases.slice(start,start+editorBatchSize))
 +        await testSessionFocus(process.argv.includes('--phone-owner'),editorCase);
 +    } else if (process.argv.includes('--session-focus')) await testSessionFocus(process.argv.includes('--phone-owner'));
      else await testSharedShell(process.argv.includes('--phone-owner'));
      assert.deepEqual(await sourceManifest(),originals);
      assert.deepEqual(failures,[]);
+diff --git a/server/modules/websocket/services/round-transcript.js b/server/modules/websocket/services/round-transcript.js
+index b289eb0..6749609 100644
+--- a/server/modules/websocket/services/round-transcript.js
++++ b/server/modules/websocket/services/round-transcript.js
+@@ -195,8 +195,8 @@ function promptVisitor(matches,early,visit,requireParent = false) {
+   let active = false;
+   let seen = false;
+   return record => {
+-    const receipt = early?.(record);
+     const parentId = record.parentUuid ?? record.logicalParentUuid;
++    const receipt = early?.(record,branches.get(parentId));
+     if (startsPrompt(record)) {
+       pendingInterruptions.clear();
+     } else if (parentId && !branches.has(parentId)) {
+@@ -240,16 +240,31 @@ function isNativeInterruption(record,linked,messages) {
+   return linked !== false && referenced !== false && (linked === true || referenced === true);
+ }
+ 
+-function earlyInterruptReceipt(promptId) {
++function idleInterruptReceipt(promptId) {
+   let parent = null;
+   let started = false;
+-  return record => {
++  let responseId = null;
++  let queued = 0;
++  let dispatched = false;
++  return (record,parentLinked) => {
++    if (started && record.type === 'queue-operation') {
++      if (record.operation === 'enqueue') queued++;
++      else if (record.operation === 'dequeue' && queued > 0) {
++        queued--;
++        dispatched = true;
++      } else if (record.operation === 'remove' && queued > 0) queued--;
++      else { queued = 0; dispatched = false; }
++      return false;
++    }
+     const follows = parent !== null && record.parentUuid === parent;
+     const content = record.message?.content;
+     const validId = typeof record.uuid === 'string' && uuid.test(record.uuid);
+-    const receipt = follows && record.type === 'user' && record.promptId === promptId &&
++    const referenceMatches = responseId === null ? !Object.hasOwn(record,'interruptedMessageId') :
++      dispatched && record.interruptedMessageId === responseId;
++    const receipt = follows && referenceMatches && record.type === 'user' && (record.promptId === promptId ||
++      (dispatched && typeof record.promptId === 'string' && uuid.test(record.promptId))) &&
+       record.session_id === record.sessionId && record.entrypoint === 'cli' && record.isSidechain === false &&
+-      validId && record.message?.role === 'user' && !Object.hasOwn(record,'interruptedMessageId') &&
++      validId && record.message?.role === 'user' &&
+       !record.isMeta && !Object.hasOwn(record,'origin') && !Object.hasOwn(record,'promptSource') && !Object.hasOwn(record,'permissionMode') &&
+       Array.isArray(content) && content.length === 1 && content[0]?.type === 'text' &&
+       content[0].text === '[Request interrupted by user]';
+@@ -257,8 +272,14 @@ function earlyInterruptReceipt(promptId) {
+         record.promptSource === 'typed' && record.message?.role === 'user' && validId) {
+       started = true;
+       parent = record.uuid;
++    } else if (started && parentLinked === true && record.type === 'assistant' && validId &&
++        (!record.promptId || record.promptId === promptId) && record.message?.role === 'assistant' &&
++        typeof record.message.id === 'string' && record.message.id.trim()) {
++      parent = record.uuid;
++      responseId = record.message.id;
+     } else {
+-      parent = follows && record.type === 'attachment' && (!record.promptId || record.promptId === promptId) &&
++      if (startsPrompt(record)) { queued = 0; dispatched = false; }
++      parent = responseId === null && follows && record.type === 'attachment' && (!record.promptId || record.promptId === promptId) &&
+         validId ? record.uuid : null;
+     }
+     return receipt;
+@@ -270,7 +291,7 @@ export async function hasNativeInterruption(scope,promptId,idleAfterEscape=false
+   const file = transcriptFile(scope);
+   if (!file) return false;
+   const messages = new Map();
+-  const early = idleAfterEscape ? earlyInterruptReceipt(promptId) : null;
++  const early = idleAfterEscape ? idleInterruptReceipt(promptId) : null;
+   let found = false;
+   await scanPrompt(file,scope,promptId,early,(record,leg,receipt) => {
+     found = isNativeInterruption(record,leg.linked,messages) || !!receipt;
+@@ -281,10 +302,11 @@ export async function hasNativeInterruption(scope,promptId,idleAfterEscape=false
+ 
+ const terminalReasons = new Set(['end_turn','stop_sequence','max_tokens','refusal']);
+ 
+-export async function syncTranscript(scope, {expectAssistant=false,expectUser=false,lastAssistant,afterPromptId,stopAtInterruption=false,idleAfterEscape=false}={}) {
++export async function syncTranscript(scope, {expectAssistant=false,expectUser=false,lastAssistant,afterPromptId,
++  stopAtInterruption=false,idleAfterEscape=false,requireStopBoundary=false}={}) {
+   const file = transcriptFile(scope);
+   if (!file) {
+-    if (expectAssistant || expectUser) throw Error('Waiting for the native transcript');
++    if (expectAssistant || expectUser || (requireStopBoundary && afterPromptId)) throw Error('Waiting for the native transcript');
+     // A failed spawn/early stop did not create a transcript. Keep the app
+     // row usable as a new session on its next intentional send.
+     if (!scope.resume) getConnection().prepare('UPDATE sessions SET provider_session_id=NULL WHERE session_id=? AND provider_session_id=? AND jsonl_path IS NULL')
+@@ -292,7 +314,7 @@ export async function syncTranscript(scope, {expectAssistant=false,expectUser=fa
+     return { hasConversation:false, text:'' };
+   }
+   const messages = stopAtInterruption && typeof afterPromptId === 'string' && afterPromptId ? new Map() : null;
+-  const early = messages && idleAfterEscape ? earlyInterruptReceipt(afterPromptId) : null;
++  const early = messages && idleAfterEscape ? idleInterruptReceipt(afterPromptId) : null;
+   let interrupted = false;
+   let user = false, assistant = false, userRecorded = false, finalMessage, anchor;
+   const parts = [];
+@@ -329,6 +351,8 @@ export async function syncTranscript(scope, {expectAssistant=false,expectUser=fa
+       throw Error('Waiting for the final native message');
+   }
+   if (expectUser && !user) throw Error('Waiting for the interrupted native turn');
++  if (requireStopBoundary && messages && !interrupted && (!user || !terminalReasons.has(finalMessage?.stop_reason)))
++    throw Error('Waiting for the native interruption boundary');
+   registerOwnedFile(scope.id,file);
+   getConnection().prepare('UPDATE sessions SET jsonl_path=?, updated_at=CURRENT_TIMESTAMP WHERE session_id=? AND provider_session_id=?')
+     .run(file,scope.id,scope.nativeId);
+diff --git a/server/modules/websocket/tests/fixtures/mock-round-cli.js b/server/modules/websocket/tests/fixtures/mock-round-cli.js
+index 8812ca4..36881c4 100644
+--- a/server/modules/websocket/tests/fixtures/mock-round-cli.js
++++ b/server/modules/websocket/tests/fixtures/mock-round-cli.js
+@@ -45,7 +45,7 @@ if (fs.existsSync(path.join(cwd,'fixture-startup-menu'))) {
+ }
+ await hook('SessionStart',{source:args.includes('--resume')?'resume':'startup'});
+ async function escapeFollowup(prompt) {
+-  const earlyIdle=prompt==='idle-before-flush', interrupted=earlyIdle || prompt==='delayed-esc';
++  const earlyIdle=prompt==='idle-before-flush' || prompt==='slow-interruption', interrupted=earlyIdle || prompt==='delayed-esc';
+   const first=randomUUID(), second=randomUUID();
+   const firstUser=randomUUID(), partial=randomUUID(), messageId=randomUUID();
+   if ((await hook('UserPromptSubmit',{prompt_id:first,prompt})).decision==='block') throw Error('first submit blocked');
+@@ -59,7 +59,12 @@ async function escapeFollowup(prompt) {
+   process.stdout.write(interrupted?'fixture answer in progress\r\n':'fixture menu open\r\n');
+   if ((await input.next()).value!=='\x1b') throw Error('expected native Escape');
+   if (earlyIdle) status('idle');
+-  const flushAt=Date.now()+300;
++  if (prompt==='slow-interruption') {
++    process.stdout.write('  ⎿ \x1b[90mInter');
++    await delay(35);
++    process.stdout.write('rupted · What should Claude do instead?\x1b[0m\r\n');
++  }
++  const flushAt=Date.now()+(prompt==='slow-interruption'?3200:300);
+   process.stdout.write(interrupted?'fixture interrupt requested\r\n':'fixture menu dismissed\r\n');
+   let line='';
+   while (!line.endsWith('\r')) {
+@@ -92,7 +97,7 @@ async function escapeFollowup(prompt) {
+   await hook('Stop',{prompt_id:second,last_assistant_message:answer});
+ }
+ async function turn(prompt) {
+-  if (prompt==='delayed-esc' || prompt==='menu-esc' || prompt==='idle-before-flush') return escapeFollowup(prompt);
++  if (prompt==='delayed-esc' || prompt==='menu-esc' || prompt==='idle-before-flush' || prompt==='slow-interruption') return escapeFollowup(prompt);
+   if (prompt==='withdraw-fixture') {
+     const socket=net.connect(process.env.IG_ROUND_PIPE);
+     await new Promise((resolve,reject)=>socket.once('error',reject).once('connect',resolve));
+diff --git a/server/modules/websocket/tests/session-rounds.test.js b/server/modules/websocket/tests/session-rounds.test.js
+index c4a0b3c..1e22972 100644
+--- a/server/modules/websocket/tests/session-rounds.test.js
++++ b/server/modules/websocket/tests/session-rounds.test.js
+@@ -674,7 +674,7 @@ test('Escape waits for this native process to return idle even when no transcrip
+   tty.close(); origin.ws.close();
+ });
+ 
+-for (const [prompt,expected] of [['delayed-esc',['stopped','completed']],['menu-esc',['completed']],['idle-before-flush',['stopped','completed']]]) {
++for (const [prompt,expected] of [['delayed-esc',['stopped','completed']],['menu-esc',['completed']],['idle-before-flush',['stopped','completed']],['slow-interruption',['stopped','completed']]]) {
+   test('fast Escape and owner follow-up: '+prompt,async () => {
+     const interrupted=prompt!=='menu-esc', followup='next owner submission';
+     const id=makeSession(), origin=chat(id,'shell'), tty=shell(id,origin.client);
+@@ -691,15 +691,21 @@ for (const [prompt,expected] of [['delayed-esc',['stopped','completed']],['menu-
+       assert.ok(first);
+       tty.sendFrame({type:'input',data:'\x1b'});
+       await until(()=>tty.output().includes(interrupted?'fixture interrupt requested':'fixture menu dismissed'),'native Escape consumed');
+-      if (prompt==='idle-before-flush') {
++      if (prompt==='idle-before-flush' || prompt==='slow-interruption') {
+         await until(()=>origin.ws.frames.some(frame=>frame.kind==='round_state' && frame.roundId===first && frame.phase==='syncing'),
+           'native idle started publication before the follow-up hook');
+       }
+       tty.sendFrame({type:'input',data:followup+'\r'});
++      if (prompt==='slow-interruption') {
++        await delay(2400);
++        assert.equal(commits.length,0,'an idle process is not a durable interruption boundary');
++        assert.equal(origin.state().phase,'syncing');
++        assert.equal(origin.state().roundId,first);
++      }
+       await until(()=>origin.state()?.phase==='idle' && origin.state().outcome==='completed','owner follow-up committed');
+ 
+       assert.deepEqual(commits.map(row=>row.outcome),expected);
+-      if (prompt==='idle-before-flush') assert.ok(commits[0].text.split('\n').includes('assistant> partial'),
++      if (prompt==='idle-before-flush' || prompt==='slow-interruption') assert.ok(commits[0].text.split('\n').includes('assistant> partial'),
+         'stopped commit must already publish the partial assistant reply');
+       assert.equal(commits[0].token,first);
+       const journal=db.prepare('SELECT revision,token,outcome FROM ig_session_rounds WHERE session=? ORDER BY revision').all(id);
+diff --git a/server/modules/websocket/tests/round-native.test.js b/server/modules/websocket/tests/round-native.test.js
+index f0d13c8..0e8dedd 100644
+--- a/server/modules/websocket/tests/round-native.test.js
++++ b/server/modules/websocket/tests/round-native.test.js
+@@ -73,7 +73,7 @@ test('pinned interactive CLI preserves its native editor across a competing comm
+   const {initializeDatabase,sessionsDb,projectsDb,getConnection} = await import('../../database/index.js');
+   const {initializeSessionCopies} = await import('../../session-copies/index.js');
+   const {attachConsole,shutdownRoundTerminals} = await import('../services/round-shell.js');
+-  const {currentRound,isSessionRunning,observe} = await import('../services/session-rounds.js');
++  const {currentRound,isSessionRunning,observe,roundEvents} = await import('../services/session-rounds.js');
+   const {runnable,bindNative,syncTranscript} = await import('../services/round-transcript.js');
+   const {handleChatConnection} = await import('../services/chat-websocket.service.js');
+   const {queryClaudeSDK,resolveToolApproval,getPendingApprovalsForSession} = await import('../../../claude-sdk.js');
+@@ -110,6 +110,11 @@ test('pinned interactive CLI preserves its native editor across a competing comm
+       const chatRequest=(type,fields={})=>chatSocket.emit('message',Buffer.from(JSON.stringify({type,sessionId:id,clientId:chat,requestId:randomUUID(),...fields})));
+       chatRequest('round.observe',{side:'chat'});
+       const states=[];
++      const stops=[];
++      const captureStop=(session,result,outcome)=>{
++        if (session===id && outcome==='stopped') stops.push(result);
++      };
++      roundEvents.on('commit',captureStop);
+       const detach=observe(id,owner,chat,s=>states.push(s));
+       try {
+         const input=await attachConsole(ws,owner,{sessionId:id,clientId:client,cols:100,rows:32,delivery:1});
+@@ -159,13 +164,23 @@ test('pinned interactive CLI preserves its native editor across a competing comm
+         assert.equal(resets(),consoleBefore);
+         assert(statusFiles().some(entry=>entry.pid===pid));
+         assert(records().some(entry=>entry.type==='user' && JSON.stringify(entry.message?.content).includes(halted.prompt)));
+-        if (halted.partial) assert(records().some(entry=>entry.type==='assistant' && JSON.stringify(entry.message?.content).includes(halted.partial)));
++        if (halted.partial) {
++          assert.equal(stops.length,1);
++          assert(stops[0].text.includes(halted.partial));
++          assert(fs.readFileSync(file).subarray(0,stops[0].offset).toString().includes(halted.partial));
++          assert.equal(records().filter(entry=>entry.type==='assistant' && JSON.stringify(entry.message?.content).includes(halted.partial)).length,1);
++        }
+         stalled = null;
+         if (!halted.partial) { type('\x15'); await delay(150); }
+         const before=ws.frames.filter(f=>f.type==='output' && f.data==='\x1bc').length;
+         if (!seeded) { type(second); await delay(150); type('\r'); }
+         await until(()=>calls.some(messages=>JSON.stringify(messages).includes(second)),'second native turn');
+         await until(()=>!currentRound(id),'second commit');
++        if (halted.partial) {
++          const requests=calls.filter(messages=>JSON.stringify(messages).includes(second));
++          assert.equal(requests.length,1);
++          assert(requests[0].some(message=>message.role==='assistant' && JSON.stringify(message.content).includes(halted.partial)));
++        }
+         assert.equal(ws.frames.filter(f=>f.type==='output' && f.data==='\x1bc').length,before,'ordinary consecutive turns share the PTY');
+         const display = new Headless.Terminal({cols:100,rows:32,allowProposedApi:true});
+         try {
+@@ -185,7 +200,7 @@ test('pinned interactive CLI preserves its native editor across a competing comm
+         } finally { display.dispose(); }
+       } catch (e) {
+         throw Error(e.message+'\nTerminal tail: '+ws.output().slice(-2400)+'\nLast state: '+JSON.stringify(states.at(-1)),{cause:e});
+-      } finally { ws.close(); chatSocket.close(); detach(); }
++      } finally { roundEvents.off('commit',captureStop); ws.close(); chatSocket.close(); detach(); }
+     }
+   } finally { await shutdownRoundTerminals(); }
+ });
+diff --git a/server/modules/websocket/tests/round-transcript-boundary.test.js b/server/modules/websocket/tests/round-transcript-boundary.test.js
+index a7610b2..b915efd 100644
+--- a/server/modules/websocket/tests/round-transcript-boundary.test.js
++++ b/server/modules/websocket/tests/round-transcript-boundary.test.js
+@@ -239,6 +239,91 @@ test('unreferenced text is not evidence for another branch, a typed lookalike, o
+   }
+ });
+ 
++test('pre-output stop after a native dequeue still belongs to the parent prompt, not its successor',async () => {
++  for (const variant of ['paired','dequeue-only','enqueue-only','removed','cleared','other-parent','typed','other-session','invalid-id']) {
++    const {scope,append,promptId,prompt,attachment,receipt}=earlyFixture();
++    receipt.promptId=randomUUID();
++    append(prompt,attachment);
++    if (variant!=='dequeue-only') append({type:'queue-operation',operation:'enqueue',content:'next'});
++    if (variant==='removed') append({type:'queue-operation',operation:'remove'});
++    if (variant==='cleared') append({type:'queue-operation',operation:'clear'});
++    if (variant!=='enqueue-only') append({type:'queue-operation',operation:'dequeue'});
++    if (variant==='other-parent') receipt.parentUuid=randomUUID();
++    if (variant==='typed') receipt.promptSource='typed';
++    if (variant==='other-session') receipt.session_id=randomUUID();
++    if (variant==='invalid-id') receipt.promptId='invalid';
++    append(receipt,user(randomUUID(),receipt.promptId,receipt.uuid,'next prompt'));
++    assert.equal(await hasNativeInterruption(scope,promptId),false);
++    assert.equal(await hasNativeInterruption(scope,promptId,true),variant==='paired',variant);
++    if (variant==='paired') {
++      const result=await syncTranscript(scope,{afterPromptId:promptId,stopAtInterruption:true,idleAfterEscape:true,requireStopBoundary:true});
++      assert(!result.text.includes('next prompt'));
++    }
++  }
++});
++
++test('a dequeued partial answer requires both its parent and its own response ID',async () => {
++  for (const variant of ['paired','queued-later','different-response','wrong-parent','wrong-prompt','missing-reference',
++      'empty-id','no-queue','unpaired','next-turn','other-session','side','typed','no-partial']) {
++    const {scope,file,append,promptId,prompt,attachment,receipt}=earlyFixture();
++    const partial = answer(randomUUID(),attachment.uuid,'partial',null);
++    partial.message.id='msg_'+randomUUID();
++    receipt.promptId=randomUUID();
++    receipt.parentUuid=partial.uuid;
++    receipt.interruptedMessageId=partial.message.id;
++    append(prompt,attachment);
++    if (variant==='wrong-prompt') partial.promptId=randomUUID();
++    if (variant==='queued-later') append(partial);
++    if (variant!=='no-queue') {
++      if (variant!=='unpaired') append({type:'queue-operation',operation:'enqueue',content:'next'});
++      append({type:'queue-operation',operation:'dequeue'});
++    }
++    if (variant==='different-response') receipt.interruptedMessageId='other';
++    if (variant==='empty-id') receipt.interruptedMessageId=partial.message.id='';
++    if (variant==='wrong-parent') receipt.parentUuid=attachment.uuid;
++    if (variant==='missing-reference') delete receipt.interruptedMessageId;
++    if (variant==='other-session') receipt.session_id=randomUUID();
++    if (variant==='typed') receipt.promptSource='typed';
++    if (variant==='side') receipt.isSidechain=true;
++    if (variant==='next-turn') append(user(randomUUID(),receipt.promptId,attachment.uuid,'next prompt'));
++    if (variant!=='no-partial' && variant!=='queued-later') append(partial);
++    append(receipt);
++    const boundary=fs.statSync(file).size;
++    append(user(randomUUID(),receipt.promptId,receipt.uuid,'next prompt'));
++    const expected=variant==='paired' || variant==='queued-later';
++    assert.equal(await hasNativeInterruption(scope,promptId),false,variant);
++    assert.equal(await hasNativeInterruption(scope,promptId,true),expected,variant);
++    const result=syncTranscript(scope,{afterPromptId:promptId,stopAtInterruption:true,idleAfterEscape:true,requireStopBoundary:true});
++    if (!expected) {
++      await assert.rejects(result,/interruption boundary/,variant);
++      continue;
++    }
++    const stopped=await result;
++    assert.equal(stopped.offset,boundary);
++    assert.equal(stopped.text,'user> prompt\nassistant> partial\nuser> [Request interrupted by user]');
++  }
++});
++
++test('a live writer must finish the interrupted prompt before publishing its boundary',async () => {
++  const pending={afterPromptId:'B',stopAtInterruption:true,idleAfterEscape:true,requireStopBoundary:true};
++  const {scope,append}=fixture();
++  append(user('old','A',null),answer('prior','old','previous'));
++  await assert.rejects(syncTranscript(scope,pending),/interruption boundary/);
++  append(user('new','B','prior'));
++  await assert.rejects(syncTranscript(scope,pending),/interruption boundary/);
++  append({...answer('reply','new','partial',null),message:{id:'api-id',role:'assistant',content:'partial'}});
++  await assert.rejects(syncTranscript(scope,pending),/interruption boundary/);
++  append(marker('reply','api-id','B'));
++  const result=await syncTranscript(scope,pending);
++  assert.match(result.text,/assistant> partial/);
++  const complete=fixture();
++  complete.append(user('prompt','B',null),answer('full','prompt','response'));
++  assert((await syncTranscript(complete.scope,pending)).hasConversation);
++  const exited=fixture();
++  exited.append(user('prompt','B',null));
++  assert((await syncTranscript(exited.scope,{...pending,requireStopBoundary:false})).userRecorded);
++});
++
+ test('both expectations wait for the target prompt, not a previous turn or sidechain',async () => {
+   const {scope,append} = fixture();
+   append(user('old','A',null),answer('old-answer','old','final'),
+diff --git a/server/modules/websocket/services/native-queue.js b/server/modules/websocket/services/native-queue.js
+index 723cd73..a1fe40b 100644
+--- a/server/modules/websocket/services/native-queue.js
++++ b/server/modules/websocket/services/native-queue.js
+@@ -30,4 +30,8 @@ function receipt(record) {
+   const blocks = record.message.content;
+   if (Array.isArray(blocks) && blocks.some(block => block?.type === 'tool_result')) return;
++  if (record.entrypoint === 'cli' && record.session_id === record.sessionId && record.isSidechain === false &&
++      !record.origin && !record.promptSource && !record.permissionMode &&
++      Array.isArray(blocks) && blocks.length === 1 && blocks[0]?.type === 'text' &&
++      blocks[0].text === '[Request interrupted by user]') return;
+   return 'prompt:'+record.promptId;
+ }
+diff --git a/server/modules/websocket/tests/native-queue.test.js b/server/modules/websocket/tests/native-queue.test.js
+index 9741e93..6661bb8 100644
+--- a/server/modules/websocket/tests/native-queue.test.js
++++ b/server/modules/websocket/tests/native-queue.test.js
+@@ -64,6 +64,18 @@ test('only fresh main-session submissions settle dispatches',async () => {
+   assert.equal(await queuedNative(scope),false);
+ });
+ 
++test('an interruption bearing the next prompt ID does not settle a pending dispatch',async () => {
++  const {scope,append} = fixture();
++  const next = prompt(randomUUID());
++  const receipt = {...next,uuid:randomUUID(),session_id:scope.nativeId,entrypoint:'cli',isSidechain:false,
++    message:{role:'user',content:[{type:'text',text:'[Request interrupted by user]'}]}};
++  append(prompt('initial'),enqueue,dequeue,receipt);
++  for (const strict of [false,true]) assert.equal(await queuedNative(scope,strict),true);
++  append({...next,message:receipt.message,entrypoint:'cli',session_id:scope.nativeId,isSidechain:false,
++    origin:{kind:'human'},promptSource:'typed'});
++  for (const strict of [false,true]) assert.equal(await queuedNative(scope,strict),false);
++});
++
+ test('a queued tool addendum is a structured receipt, not an arbitrary attachment',async () => {
+   const {scope,append} = fixture();
+   append(enqueue,dequeue,{type:'attachment',uuid:'one',attachment:{type:'file',content:'queued_command'}});
