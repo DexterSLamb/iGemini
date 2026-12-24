@@ -673,7 +673,7 @@ index 0000000..a13cd52
 +  assert.deepEqual(names, rows.map(row => row.name).sort(new Intl.Collator().compare));
 +});
 diff --git a/src/components/chat/hooks/useFileMentions.tsx b/src/components/chat/hooks/useFileMentions.tsx
-index 4061605..9d1cabe 100644
+index 4061605..d1e9dd2 100644
 --- a/src/components/chat/hooks/useFileMentions.tsx
 +++ b/src/components/chat/hooks/useFileMentions.tsx
 @@ -1,16 +1,9 @@
@@ -831,10 +831,46 @@ index 4061605..9d1cabe 100644
  
    const activeFileMentions = useMemo(() => {
      if (!input || fileMentions.length === 0) {
-@@ -217,6 +157,11 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef
+@@ -177,13 +117,12 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef
+ 
+   const selectFile = useCallback(
+     (file: MentionableFile) => {
+-      const textBeforeAt = input.slice(0, atSymbolPosition);
+-      const textAfterAtQuery = input.slice(atSymbolPosition);
+-      const spaceIndex = textAfterAtQuery.indexOf(' ');
+-      const textAfterQuery = spaceIndex !== -1 ? textAfterAtQuery.slice(spaceIndex) : '';
+-
+-      const newInput = `${textBeforeAt}${file.path} ${textAfterQuery}`;
+-      const newCursorPosition = textBeforeAt.length + file.path.length + 1;
++      if (query === null || atSymbolPosition !== start || textareaRef.current?.value !== input) return;
++      const suffix = input.slice(cursorPosition);
++      const prefix = input.slice(0, start) + file.path;
++      const separator = /^\s/.test(suffix) ? '' : ' ';
++      const newInput = prefix + separator + suffix;
++      const newCursorPosition = prefix.length + (suffix.startsWith(' ') ? 1 : separator.length);
+ 
+       if (textareaRef.current && !textareaRef.current.matches(':focus')) {
+         textareaRef.current.focus();
+@@ -203,7 +142,7 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef
+       }
+ 
+       requestAnimationFrame(() => {
+-        if (!textareaRef.current) {
++        if (!textareaRef.current || textareaRef.current.value !== newInput) {
+           return;
+         }
+         textareaRef.current.setSelectionRange(newCursorPosition, newCursorPosition);
+@@ -212,11 +151,17 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef
+         }
+       });
+     },
+-    [input, atSymbolPosition, textareaRef, setInput],
++    [input, query, start, cursorPosition, atSymbolPosition, textareaRef, setInput],
+   );
  
    const handleFileMentionsKeyDown = useCallback(
      (event: KeyboardEvent<HTMLTextAreaElement>): boolean => {
++      if (event.key === 'Enter' && event.shiftKey) return false;
 +      if (showFileDropdown && pending && ['Enter', 'Tab', 'Escape'].includes(event.key)) {
 +        event.preventDefault();
 +        if (event.key === 'Escape') setShowFileDropdown(false);
@@ -935,15 +971,15 @@ index e96b511..a2f4b4f 100644
 +  return items;
  }
 diff --git a/src/components/file-tree/hooks/useFileTreeData.ts b/src/components/file-tree/hooks/useFileTreeData.ts
-index 0a7a9b8..b8f69d9 100644
+index 0a7a9b8..f72aa32 100644
 --- a/src/components/file-tree/hooks/useFileTreeData.ts
 +++ b/src/components/file-tree/hooks/useFileTreeData.ts
-@@ -1,91 +1,67 @@
+@@ -1,91 +1,69 @@
 -import { useCallback, useEffect, useRef, useState } from 'react';
 -import { api } from '../../../utils/api';
 -import type { Project } from '../../../types/app';
 +import { createContext, useCallback, useEffect, useRef, useState } from 'react';
-+import { readFiles } from '../../../utils/projectFiles';
++import { readFiles, StaleFileCursor } from '../../../utils/projectFiles';
  import type { FileTreeNode } from '../types/types';
  
 -type UseFileTreeDataResult = {
@@ -1007,7 +1043,7 @@ index 0a7a9b8..b8f69d9 100644
 +    active.current = controller;
 +    const { signal } = controller;
 +    const params = search ? { search } : dir ? { dir } : {};
-+    setPage(previous => ({ ...(previous.key === key && after ? previous : empty), key, loading: true }));
++    setPage(previous => ({ ...(previous.key === key && after ? previous : empty), key, loading: true, failed: false }));
 +    try {
 +      const result = await readFiles(projectId, after ? { ...params, after } : params, signal);
 +      if (signal.aborted) return;
@@ -1015,8 +1051,10 @@ index 0a7a9b8..b8f69d9 100644
 +        key, loading: false, failed: false, next: result.next,
 +        files: after && previous.key === key ? mergePages(previous.files, result.files) : result.files,
 +      }));
-+    } catch {
-+      if (!signal.aborted) setPage(previous => ({ ...previous, key, loading: false, failed: true }));
++    } catch (error) {
++      if (!signal.aborted) setPage(previous => ({
++        ...previous, key, loading: false, failed: true, next: error instanceof StaleFileCursor ? '' : after,
++      }));
      }
 -    abortControllerRef.current = new AbortController();
 -
@@ -1078,7 +1116,7 @@ index 0a7a9b8..b8f69d9 100644
 -    loading,
 -    refreshFiles,
 +    ...current,
-+    advance: () => void load(current.failed ? '' : current.next),
++    advance: () => void load(current.next),
    };
  }
 diff --git a/src/components/file-tree/hooks/useFileTreeOperations.ts b/src/components/file-tree/hooks/useFileTreeOperations.ts
@@ -1706,14 +1744,16 @@ index 14d0ce7..539e836 100644
    createFile: (projectId, { path, type, name }) =>
 diff --git a/src/utils/projectFiles.ts b/src/utils/projectFiles.ts
 new file mode 100644
-index 0000000..2e35d3b
+index 0000000..94c52e8
 --- /dev/null
 +++ b/src/utils/projectFiles.ts
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,29 @@
 +import { api } from './api';
 +import type { FileTreeNode } from '../components/file-tree/types/types';
 +
 +type Parameters = { dir?: string; search?: string; mention?: string; palette?: string; resolve?: string; after?: string };
++
++export class StaleFileCursor extends Error {}
 +
 +export async function readFiles(projectId: string, params: Parameters, parent?: AbortSignal) {
 +  const query = new URLSearchParams(params).toString();
@@ -1725,6 +1765,7 @@ index 0000000..2e35d3b
 +  const timer = setTimeout(cancel, scanning ? 35000 : 15000);
 +  try {
 +    const response = await api.getFiles(projectId, { signal: controller.signal }, query ? '?' + query : '');
++    if (params.after && response.status === 409) throw new StaleFileCursor('File cursor expired');
 +    if (!response.ok) throw new Error('File request failed: ' + response.status);
 +    const files = await response.json();
 +    if (!Array.isArray(files)) throw new Error('Invalid file listing');
@@ -1737,10 +1778,10 @@ index 0000000..2e35d3b
 +  }
 +}
 diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
-index b6a1a4e..4e5b9ff 100644
+index b6a1a4e..ddc98d4 100644
 --- a/tests/session-round-ui/browser.test.mjs
 +++ b/tests/session-round-ui/browser.test.mjs
-@@ -10,6 +10,86 @@ let browser;
+@@ -10,6 +10,159 @@ let browser;
  before(async () => { browser = await chromium.launch({ executablePath: process.env.IGEMINI_TEST_CHROMIUM, headless: true }); });
  after(async () => { await browser?.close(); });
  
@@ -1822,6 +1863,79 @@ index b6a1a4e..4e5b9ff 100644
 +  await composer.press('Enter');
 +  await until(async () => await composer.inputValue() === 'folder/needle.txt ');
 +  assert.equal(requests.filter(url => url.includes('mention=')).length, 1);
++});
++
++test('Files: mentions preserve draft suffix and allow newlines while loading and after selection opens', async context => {
++  const { page } = await openApp(context);
++  const box = page.locator('[data-round-chat] textarea:visible');
++  const row = page.getByText('needle.txt', { exact: true }).filter({ visible: true }).first();
++  let release;
++  const hold = new Promise(resolve => { release = resolve; });
++  let pending = false;
++  await page.route(/\/api\/projects\/p1\/files(?:\?|$)/, async route => {
++    const query = new URL(route.request().url()).searchParams.get('mention');
++    if (query === 'wait') {
++      pending = true;
++      await hold;
++    }
++    await route.fulfill({ json: [
++      { name: 'needle.txt', path: '/fixtures/folder/needle.txt', relativePath: 'folder/needle.txt', type: 'file' },
++    ] }).catch(() => {});
++  });
++  await box.fill('@wait');
++  await until(() => pending);
++  try {
++    await box.press('Enter');
++    assert.equal(await box.inputValue(), '@wait');
++    await box.press('Shift+Enter');
++    assert.equal(await box.inputValue(), '@wait\n');
++  } finally {
++    release();
++  }
++  await box.fill('@ready');
++  await row.waitFor();
++  await box.press('Shift+Enter');
++  assert.equal(await box.inputValue(), '@ready\n');
++  await row.waitFor({ state: 'hidden' });
++  for (const [suffix, action] of [['\n第二行\n第三行', 'Enter'], ['\tkeep', 'Tab'], [' tail', 'click'], ['，继续', 'Enter']]) {
++    await box.fill('前文 ' + suffix);
++    await box.evaluate(element => element.setSelectionRange(3, 3));
++    await page.keyboard.insertText('@needle');
++    await row.waitFor();
++    if (action === 'click') await row.click();
++    else await box.press(action);
++    await row.waitFor({ state: 'hidden' });
++    assert.equal(await box.inputValue(), '前文 folder/needle.txt' + (/^\s/.test(suffix) ? '' : ' ') + suffix);
++  }
++});
++
++test('Files: later pages retry in place, only a stale cursor restarts the list', async context => {
++  const { page } = await openApp(context);
++  const cursors = [];
++  await page.route(/\/api\/projects\/p1\/files(?:\?|$)/, async route => {
++    const after = new URL(route.request().url()).searchParams.get('after');
++    cursors.push(after);
++    if (cursors.length === 3) return route.fulfill({ status: 503, json: {} });
++    if (cursors.length === 5) return route.fulfill({ status: 409, json: {} });
++    const name = ['one', 'two', '', 'three', '', 'new'][cursors.length - 1];
++    return route.fulfill({ headers: { 'X-File-After': name }, json: [
++      { type: 'file', name: name + '.txt', path: '/fixtures/' + name + '.txt' },
++    ] });
++  });
++  const text = name => page.getByText(name, { exact: true }).filter({ visible: true });
++  await page.locator('button:visible').filter({ hasText: /^Files$/ }).last().click();
++  await text('one.txt').waitFor();
++  await text('Next').click();
++  await text('two.txt').waitFor();
++  await text('Next').click();
++  await text('Retry').click();
++  await text('three.txt').waitFor();
++  for (const name of ['one', 'two', 'three']) assert.equal(await text(name + '.txt').count(), 1);
++  await text('Next').click();
++  await text('Retry').click();
++  await text('new.txt').waitFor();
++  assert.equal(await text('one.txt').count(), 0);
++  assert.deepEqual(cursors, [null, 'one', 'two', 'two', 'three', null]);
 +});
 +
  async function until(fn) {
