@@ -9,7 +9,7 @@
 ; 版本号单一真源 = 同目录 VERSION 文件；build-installer.ps1 读它、以 /DAppVersion=<ver> 传进来。
 ; 直接 iscc（不经 build 脚本）时用下面 fallback（与 VERSION 保持一致）。
 #ifndef AppVersion
-  #define AppVersion "1.4.13"
+  #define AppVersion "1.4.15"
 #endif
 #define StageDir   "staging"
 

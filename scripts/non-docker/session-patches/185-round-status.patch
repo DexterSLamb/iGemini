@@ -1,0 +1,255 @@
+diff --git a/src/components/chat/view/ChatInterface.tsx b/src/components/chat/view/ChatInterface.tsx
+index 3f675d5..dab66d0 100644
+--- a/src/components/chat/view/ChatInterface.tsx
++++ b/src/components/chat/view/ChatInterface.tsx
+@@ -478,7 +478,7 @@ function ChatInterface({
+           onTextareaInput={handleTextareaInput}
+           isInputFocused={isInputFocused}
+           onInputFocusChange={handleInputFocusChange}
+-          placeholder={!round.canEditDraft() ? t(round.shared && roundView.state?.hasOwner && !roundView.state.isOwner
++          placeholder={!round.canEditDraft() ? t(round.canTakeOver() || (round.shared && roundView.state?.hasOwner && !roundView.state.isOwner)
+             ? 'round.readOnly' : roundView.synced && roundView.state?.roundId ? 'round.lockedInput' : 'round.unavailableInput') : t('input.placeholder', {
+             provider:
+               provider === 'cursor'
+diff --git a/src/components/session-rounds/RoundControls.tsx b/src/components/session-rounds/RoundControls.tsx
+index 2683d42..b909b7a 100644
+--- a/src/components/session-rounds/RoundControls.tsx
++++ b/src/components/session-rounds/RoundControls.tsx
+@@ -57,6 +57,10 @@ export default function RoundControls({ round, project, session, showStop = true
+   const opener = useRef<HTMLButtonElement>(null);
+   const focusScope = useRef<HTMLElement | null>(null);
+   const active = Boolean(state?.roundId && state.phase !== 'idle');
++  const crossSide = active && state?.side != null && state.side !== round.side;
++  const showReadOnly = active && (state?.phase === 'waiting'
++    ? !state.isOwner || crossSide
++    : state?.phase === 'running' && !state.isOwner && !crossSide);
+   const question = state?.phase === 'waiting' && state.isOwner && synced &&
+     (!round.shared || state.side === round.side) ? state.question : null;
+   const queuedId = question && round.side === 'chat' && state?.queued?.automatic ? state.queued.requestId : null;
+@@ -85,6 +89,7 @@ export default function RoundControls({ round, project, session, showStop = true
+     : state.phase === 'stopping' ? t('stopping')
+     : state.phase === 'idle' ? state.outcome === 'stopped' ? t('stopped') : state.outcome === 'error' ? t('error') : ''
+     : state.phase === 'waiting' ? t('waiting')
++    : crossSide ? t(round.side === 'chat' ? 'chatDuringShell' : 'shellDuringChat')
+     : t(state.side === 'chat' ? 'chatRunning' : 'shellRunning');
+   if (!phaseLabel && !error && !offer && !takeover) return null;
+   return <section ref={controls} data-round-controls
+@@ -94,9 +99,8 @@ export default function RoundControls({ round, project, session, showStop = true
+     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 py-1">
+       <span role="status" className="inline-flex flex-wrap items-baseline gap-x-2">
+         <span className="font-medium text-foreground/80">{phaseLabel || (offer && t('terminalAvailable'))}</span>
+-        {active && !state?.isOwner && <span>{t('readOnly')}</span>}
+-        {synced && active && !state?.isOwner && !state?.ownerConnected && <span>{t('disconnected')}</span>}
+-        {phaseLabel && offer && <span>{t('terminalAvailable')}</span>}
++        {showReadOnly && <span> · {t('readOnly')}</span>}
++        {phaseLabel && offer && <span> · {t('terminalAvailable')}</span>}
+       </span>
+       {showStop && active && state && ['waiting', 'running'].includes(state.phase) &&
+         <Button type="button" size="sm" variant="ghost" className="h-6 px-2" disabled={pending} {...stop}>{t('stop')}</Button>}
+diff --git a/src/components/session-rounds/ShellHistory.tsx b/src/components/session-rounds/ShellHistory.tsx
+index 5ab22da..cb6f5e1 100644
+--- a/src/components/session-rounds/ShellHistory.tsx
++++ b/src/components/session-rounds/ShellHistory.tsx
+@@ -192,7 +192,7 @@ export function ShellFeedReader({ sessionId, store, feed }: {
+       <div className="border-t border-border pt-2 text-xs font-medium text-primary">{translate('round.shellFeed')}</div>
+       {!feed.length && <p role="status" className="text-muted-foreground">{translate('round.awaitingFeed')}</p>}
+       {feed.map(entry => <div key={entry.id} data-message-kind={entry.kind}>
+-        <strong className="text-xs text-primary">{translate(entry.kind === 'user' ? 'round.peerUser'
++        <strong className="text-xs text-primary">{translate(entry.kind === 'user' ? 'round.user'
+           : entry.kind === 'tool' ? 'round.tool' : 'messageTypes.claude')}</strong>
+         {entry.kind === 'assistant' ? <ShellAnswer text={entry.text} /> : <div className="whitespace-pre-wrap">{entry.text}</div>}
+       </div>)}
+diff --git a/src/i18n/locales/en/chat.json b/src/i18n/locales/en/chat.json
+index b1a53e5..c1dc47b 100644
+--- a/src/i18n/locales/en/chat.json
++++ b/src/i18n/locales/en/chat.json
+@@ -13,7 +13,8 @@
+     "waiting": "Waiting for an answer",
+     "chatRunning": "Chat is working",
+     "shellRunning": "Shell is working",
+-    "disconnected": "The other window disconnected",
++    "chatDuringShell": "Chat is read-only while Shell is running.",
++    "shellDuringChat": "Shell is read-only while Chat is running.",
+     "lockedInput": "Read only until this turn is synced",
+     "unavailableInput": "Waiting for the conversation to be ready…",
+     "otherDrafts": "Other drafts for this conversation",
+@@ -44,9 +45,8 @@
+     "history": "Session history",
+     "tool": "Tool",
+     "peerTurn": "Latest Chat turn",
+-    "peerShellTurn": "Latest Shell turn from another window",
+-    "shellFeed": "Shell in another window · Read only",
+-    "peerUser": "Sent from another window",
++    "peerShellTurn": "Latest Shell turn",
++    "shellFeed": "Live Shell output",
+     "awaitingFeed": "Waiting for this turn’s first message…",
+     "followLatest": "Jump to latest",
+     "retryOlder": "Couldn’t load older messages · Retry",
+diff --git a/src/i18n/locales/en/settings.json b/src/i18n/locales/en/settings.json
+index 6b7ae36..3111651 100644
+--- a/src/i18n/locales/en/settings.json
++++ b/src/i18n/locales/en/settings.json
+@@ -150,10 +150,10 @@
+   "appearanceSettings": {
+     "shell": {
+       "theme": "Theme",
+-      "app": "Follow app",
++      "app": "Follow App",
+       "light": "Light",
+       "dark": "Dark",
+-      "size": "Text size",
++      "size": "Text Size",
+       "smaller": "Smaller text",
+       "larger": "Larger text",
+       "reset": "{{size}} px · Reset to default",
+diff --git a/src/i18n/locales/zh-CN/chat.json b/src/i18n/locales/zh-CN/chat.json
+index d019d6e..1c1b0ad 100644
+--- a/src/i18n/locales/zh-CN/chat.json
++++ b/src/i18n/locales/zh-CN/chat.json
+@@ -13,7 +13,8 @@
+     "waiting": "本轮正在等待作答",
+     "chatRunning": "聊天正在处理",
+     "shellRunning": "Shell 正在处理",
+-    "disconnected": "另一窗口已断开",
++    "chatDuringShell": "Shell 正在处理，聊天暂时只读。",
++    "shellDuringChat": "聊天正在处理，Shell 暂时只读。",
+     "lockedInput": "本轮同步后可继续输入",
+     "unavailableInput": "正在等待会话就绪…",
+     "otherDrafts": "此会话的其他草稿",
+@@ -44,9 +45,8 @@
+     "history": "会话记录",
+     "tool": "工具",
+     "peerTurn": "聊天的最新一轮",
+-    "peerShellTurn": "另一端 Shell 的最新一轮",
+-    "shellFeed": "另一端的 Shell · 只读",
+-    "peerUser": "另一端发送",
++    "peerShellTurn": "Shell 的最新一轮",
++    "shellFeed": "Shell 实时输出",
+     "awaitingFeed": "正在等待本轮的首条消息…",
+     "followLatest": "回到最新",
+     "retryOlder": "未能加载更早的消息，点击重试",
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index 1aecc49..4f7cd12 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -230,7 +230,7 @@ async function until(fn) {
+   assert.fail('Timed out waiting for fixture condition: ' + fn.toString());
+ }
+ 
+-async function openApp(t, { shared, storageState, account = 1, home = false, projects = 1, holdTerminal = false, waitForChat = false, mirrorFirst = false, retain = false, secondSession = false } = {}) {
++async function openApp(t, { shared, storageState, account = 1, home = false, projects = 1, holdTerminal = false, waitForChat = false, mirrorFirst = false, retain = false, secondSession = false, language = 'en' } = {}) {
+   const context = shared || await browser.newContext({ viewport: { width: 1366, height: 900 }, storageState, serviceWorkers: 'block' });
+   if (!shared) t.after(() => context.close());
+   const page = await context.newPage();
+@@ -255,11 +255,11 @@ async function openApp(t, { shared, storageState, account = 1, home = false, pro
+     current = { ...idle, ...change };
+     for (const peer of sockets.filter(p => !p.closed)) for (const binding of peer.bindings.values()) state(peer, binding);
+   }
+-  await page.addInitScript(() => {
++  await page.addInitScript(locale => {
+     localStorage.setItem('auth-token', 'fixture.mock.token');
+-    localStorage.setItem('userLanguage', 'en');
++    localStorage.setItem('userLanguage', locale);
+     localStorage.setItem('activeTab', 'shell');
+-  });
++  }, language);
+   await page.routeWebSocket('**/*', ws => {
+     const peer = { ws, bindings: new Map(), closed: false };
+     sockets.push(peer);
+@@ -379,6 +379,69 @@ async function shellSettings(page) {
+ const shellSize = page => page.locator('[data-shell-theme]:visible').first()
+   .evaluate(element => getComputedStyle(element).getPropertyValue('--shell-font-size').trim());
+ 
++for (const [language, running, syncing, waiting, takeover] of [
++  ['en', 'Chat is read-only while Shell is running.', 'Syncing this turn…', 'Waiting for an answer', 'Take over turn'],
++  ['zh-CN', 'Shell 正在处理，聊天暂时只读。', '正在同步本轮记录…', '本轮正在等待作答', '接手本轮'],
++]) test('Status: one window switching views does not imply a disconnect: ' + language, async context => {
++  const {page, publish, requests} = await openApp(context, {language});
++  const editor = page.locator('[data-round-chat] textarea:visible');
++  const controls = page.locator('[data-round-chat] [data-round-controls]:visible');
++  const status = controls.locator('span[role=status]');
++  const take = controls.getByRole('button', {name:takeover, exact:true});
++  await until(() => editor.isEditable());
++  await editor.fill('draft');
++  const active = {phase:'running', side:'shell', roundId:'active', ownerConnected:true};
++  publish(active);
++  await until(async () => !await editor.isEditable());
++  assert.equal(await status.textContent(), running);
++  publish({...active,ownerConnected:false});
++  await page.setViewportSize({width:320,height:740});
++  await page.waitForFunction(() => document.documentElement.clientWidth === 320);
++  assert.equal(await status.textContent(), running);
++  assert.equal(await take.count(), 0);
++  publish({...active,phase:'waiting',ownerConnected:false});
++  await take.waitFor();
++  assert.ok((await status.textContent()).startsWith(waiting));
++  assert.doesNotMatch(await status.textContent(), /disconnected|另一窗口/);
++  publish({...active,phase:'waiting'});
++  await take.waitFor({state:'hidden'});
++  publish({...active,phase:'syncing',ownerConnected:false});
++  await controls.getByText(syncing,{exact:true}).waitFor();
++  assert.equal(await status.textContent(), syncing);
++  publish({phase:'idle'});
++  await until(() => editor.isEditable());
++  assert.equal(await editor.inputValue(), 'draft');
++  assert.ok(!requests.some(({frame}) => ['round.takeover','round.stop','chat.send','chat.queue'].includes(frame.type)));
++});
++
++test('Status: a shared owner cannot type on the opposite side, and queueing stays available in chat', async context => {
++  const {page, publish} = await openApp(context);
++  await page.addInitScript(() => document.addEventListener('readystatechange', () => {
++    if (document.readyState !== 'interactive') return;
++    const meta = document.createElement('meta');
++    meta.name = 'igemini-shared-shell';
++    document.head.appendChild(meta);
++  }));
++  const owner = {shared:true,controlEpoch:1,hasOwner:true,isOwner:true,ownerConnected:true};
++  publish({...owner,phase:'running',side:'shell',roundId:'shell'});
++  await page.reload();
++  const editor=page.locator('[data-round-chat] textarea:visible');
++  const controls=page.locator('[data-round-chat] [data-round-controls]:visible');
++  await controls.getByText('Chat is read-only while Shell is running.',{exact:true}).waitFor();
++  assert.equal(await editor.isEditable(),false);
++  publish({...owner,phase:'running',side:'chat',roundId:'chat'});
++  await until(() => editor.isEditable());
++  assert.equal(await controls.locator('span[role=status]').textContent(),'Chat is working');
++  publish({...owner,phase:'running',side:'chat',roundId:'chat',isOwner:false,ownerConnected:false});
++  await controls.getByRole('button',{name:'Take over',exact:true}).waitFor();
++  assert.equal(await controls.locator('span[role=status]').textContent(),'Chat is working · Read only');
++  assert.equal(await editor.isEditable(),false);
++  publish({...owner,phase:'idle',isOwner:false,hasOwner:false,needsTakeover:true});
++  await until(async () => await editor.getAttribute('placeholder') === 'Read only');
++  publish({...owner,controlEpoch:2,phase:'idle'});
++  await until(() => editor.isEditable());
++});
++
+ test('Switch: a chat lease without a terminal is not a stalled replay', async context => {
+   const { page, requests, publish, send, sessionId } = await openApp(context, { holdTerminal: true, waitForChat: true });
+   publish({ phase:'running', side:'chat', roundId:'busy', ownerConnected:true });
+@@ -414,7 +477,7 @@ test('Switch: an existing terminal replays immediately while chat owns the turn'
+   await page.getByText('Restoring terminal…', {exact:true}).waitFor();
+   send(peer, {type:'round_terminal_ready', sessionId, roundId:null, truncated:false});
+   await page.getByText('Restoring terminal…', {exact:true}).waitFor({state:'hidden'});
+-  await page.getByText('Chat is working', {exact:true}).filter({visible:true}).first().waitFor();
++  await page.getByText('Shell is read-only while Chat is running.', {exact:true}).filter({visible:true}).first().waitFor();
+   assert.equal(await page.getByText('Shell will connect automatically after this turn.').count(), 0);
+   assert.equal(requests.filter(entry => entry.frame.type === 'init').length, 1);
+ });
+@@ -427,7 +490,7 @@ test('Switch: first Shell turn without chat history is read-only, not loading',
+   const running = { phase:'running', side:'shell', roundId:'first', ownerConnected:true };
+   publish(running);
+   await page.getByRole('button', { name:'Chat', exact:true }).click();
+-  await page.getByText('Shell is working', {exact:true}).first().waitFor();
++  await page.getByText('Chat is read-only while Shell is running.', {exact:true}).first().waitFor();
+   const pane = page.locator('.chat-messages-pane:visible');
+   await until(async () => !/Loading session messages|Continue your conversation/.test(await pane.innerText()));
+   assert.equal(await editor.isEditable(), false);
+@@ -516,6 +579,8 @@ test('Shell appearance: independent theme, step, restore and reload without reco
+   assert.equal(await background(), 'rgb(247, 246, 243)');
+   const dialog = await shellSettings(page);
+   const theme = dialog.getByRole('combobox', { name: 'Theme', exact: true });
++  assert.equal(await theme.locator('option:checked').textContent(), 'Follow App');
++  await dialog.getByText('Text Size', {exact:true}).waitFor();
+   await theme.selectOption('dark');
+   assert.equal(await page.evaluate(() => document.documentElement.classList.contains('dark')), false);
+   await page.locator('[data-shell-theme=dark] .xterm').waitFor();

@@ -1,0 +1,639 @@
+diff --git a/server/modules/websocket/services/round-transcript.js b/server/modules/websocket/services/round-transcript.js
+index 6749609..0e28be2 100644
+--- a/server/modules/websocket/services/round-transcript.js
++++ b/server/modules/websocket/services/round-transcript.js
+@@ -347,8 +347,12 @@ export async function syncTranscript(scope, {expectAssistant=false,expectUser=fa
+     const expected = typeof lastAssistant === 'string' ? lastAssistant.trim() : '';
+     const terminal = terminalReasons.has(finalMessage?.stop_reason);
+     const confirmed = expected ? actual.trim() === expected && (terminal || finalMessage?.stop_reason == null) : terminal;
+-    if (!user || !finalMessage || !confirmed)
+-      throw Error('Waiting for the final native message');
++    if (!user || !finalMessage || !confirmed) {
++      const error = Error('Waiting for the final native message');
++      if (fs.lstatSync(file).size - scope.offset <= 1024 * 1024)
++        throw Object.assign(error, {code:'NATIVE_FINAL_PENDING'});
++      throw error;
++    }
+   }
+   if (expectUser && !user) throw Error('Waiting for the interrupted native turn');
+   if (requireStopBoundary && messages && !interrupted && (!user || !terminalReasons.has(finalMessage?.stop_reason)))
+diff --git a/server/modules/websocket/services/session-rounds.js b/server/modules/websocket/services/session-rounds.js
+index d0de286..7f800c4 100644
+--- a/server/modules/websocket/services/session-rounds.js
++++ b/server/modules/websocket/services/session-rounds.js
+@@ -548,6 +548,8 @@ export async function finishRound(run, outcome, sync, onCommit) {
+   run.questions = [];
+   publish(run.id);
+   let status;
++  let firstAttempt = true;
++  let fallbackAt = 0;
+   for (;;) {
+     try {
+       const result = await sync();
+@@ -565,8 +567,14 @@ export async function finishRound(run, outcome, sync, onCommit) {
+       roundEvents.emit('commit', run.id, result, status, run);
+       break;
+     } catch (e) {
+-      console.warn('[Rounds] Transcript publication pending:', e.message);
+-      await new Promise(resolve => setTimeout(resolve, 1500));
++      const now = performance.now();
++      const early = firstAttempt && run.side === 'shell' && outcome === 'completed' &&
++        !run.stopped && e?.code === 'NATIVE_FINAL_PENDING';
++      const pause = early ? 100 : fallbackAt ? Math.max(0, fallbackAt - now) : 1500;
++      firstAttempt = false;
++      fallbackAt = early ? now + 1500 : 0;
++      if (!early) console.warn('[Rounds] Transcript publication pending:', e.message);
++      await new Promise(resolve => setTimeout(resolve, pause));
+     }
+   }
+   try {
+diff --git a/server/modules/websocket/tests/round-restart.test.js b/server/modules/websocket/tests/round-restart.test.js
+index e198169..866e65b 100644
+--- a/server/modules/websocket/tests/round-restart.test.js
++++ b/server/modules/websocket/tests/round-restart.test.js
+@@ -38,6 +38,48 @@ async function failedStart(side, draft = true) {
+   return id;
+ }
+ 
++test('Switch: only a small pending Shell final message gets one early retry, without unlocking', async context => {
++  const {currentRound} = await import('../services/session-rounds.js');
++  const timers = [];
++  let clock = 0;
++  context.mock.method(performance, 'now', () => clock);
++  context.mock.method(globalThis, 'setTimeout', (callback, pause) => {
++    if (timers.length >= 3) throw Error('Unexpected publication retry');
++    timers.push(pause);
++    clock += pause;
++    queueMicrotask(callback);
++  });
++  for (const scenario of ['fast', 'late', 'large', 'storage', 'chat', 'stopped']) {
++    const id = sessionsDb.createAppSession(randomUUID(), 'claude', project);
++    const scope = runnable(id);
++    const side = scenario === 'chat' ? 'chat' : 'shell';
++    const run = startRound(id, 'test', randomUUID(), side, randomUUID(), scope);
++    bindNative(scope);
++    const file = path.join(library,scope.nativeId+'.jsonl');
++    const line = (role,content) => JSON.stringify({sessionId:scope.nativeId,type:role,
++      message:{role,content,stop_reason:role === 'assistant' ? 'end_turn' : undefined}})+'\n';
++    fs.writeFileSync(file,line('user',scenario === 'large' ? 'a'.repeat(1200000) : 'question'));
++    let reads = 0;
++    let commits = 0;
++    const leases = [];
++    timers.length = 0;
++    await finishRound(run,scenario === 'stopped' ? 'stopped' : 'completed',async () => {
++      leases.push(currentRound(id) === run && run.phase === 'syncing');
++      reads++;
++      if (scenario === 'storage' && reads === 1) throw Error('store unavailable');
++      if (reads === (scenario === 'late' ? 3 : 2)) fs.appendFileSync(file,line('assistant','done'));
++      return syncTranscript(scope,{expectAssistant:true,lastAssistant:'done'});
++    }, () => commits++);
++    assert.equal(commits,1);
++    assert.ok(leases.every(Boolean));
++    assert.ok(!currentRound(id));
++    if (scenario === 'fast') assert.deepEqual(timers,[100]);
++    else if (scenario === 'late') {
++      assert.deepEqual(timers,[100,1400]);
++    } else assert.deepEqual(timers,[1500],scenario);
++  }
++});
++
+ test('retry a proven empty first turn without modifying its mapping on inspection', async () => {
+   for (const [side,draft] of [['chat',true],['shell',true],['chat',false]]) {
+     const id = await failedStart(side, draft);
+diff --git a/src/components/chat/hooks/useChatComposerState.ts b/src/components/chat/hooks/useChatComposerState.ts
+index 1731d41..c7b4116 100644
+--- a/src/components/chat/hooks/useChatComposerState.ts
++++ b/src/components/chat/hooks/useChatComposerState.ts
+@@ -203,8 +203,17 @@ export function useChatComposerState({
+     activeDraft.current = draftKey;
+     return () => { activeDraft.current = null; };
+   }, [draftKey]);
+-  const preparing = useRef(new Set<string>());
+-  const [preparingKey, setPreparingKey] = useState<string | null>(null);
++  type Preparation = 'send' | 'queue' | 'restore';
++  const preparing = useRef(new Map<string, Preparation>());
++  const [preparations, setPreparations] = useState(preparing.current);
++  const preparation = preparations.get(draftKey);
++  const prepare = useCallback((key: string, intent?: Preparation) => {
++    const next = new Map(preparing.current);
++    if (intent) next.set(key, intent);
++    else next.delete(key);
++    preparing.current = next;
++    setPreparations(next);
++  }, []);
+   const [uploadingImages, setUploadingImages] = useState<Map<string, number>>(new Map());
+   const [imageErrors, setImageErrors] = useState<Map<string, string>>(new Map());
+   const [isTextareaExpanded, setIsTextareaExpanded] = useState(false);
+@@ -604,7 +613,7 @@ export function useChatComposerState({
+     },
+     maxSize: 5 * 1024 * 1024,
+     maxFiles: 5,
+-    disabled: !round.canEditDraft() || preparingKey === draftKey,
++    disabled: !round.canEditDraft() || Boolean(preparation),
+     onDrop: handleImageFiles,
+     noClick: true,
+     noKeyboard: true,
+@@ -722,8 +731,7 @@ export function useChatComposerState({
+         }
+       }
+ 
+-      preparing.current.add(draftKey);
+-      setPreparingKey(draftKey);
++      prepare(draftKey, afterRound ? 'queue' : 'send');
+       try {
+         const messageContent = currentInput;
+ 
+@@ -749,6 +757,7 @@ export function useChatComposerState({
+             uploadedImages = result.images;
+           } catch (error) {
+             const message = error instanceof Error ? error.message : 'Unknown error';
++            if (activeDraft.current !== draftKey) return;
+             console.error('Image upload failed:', error);
+             addMessage({
+               type: 'error',
+@@ -759,6 +768,7 @@ export function useChatComposerState({
+           }
+         }
+ 
++        if (activeDraft.current !== draftKey) return;
+         const sessionSummary = getNotificationSessionSummary(selectedSession, currentInput);
+ 
+         // The conversation always has a stable backend-allocated session id
+@@ -772,6 +782,7 @@ export function useChatComposerState({
+             targetSessionId = await reserveShellDraft(selectedProject);
+           } catch (error) {
+             const message = error instanceof Error ? error.message : 'Unknown error';
++            if (activeDraft.current !== draftKey) return;
+             console.error('Session creation failed:', error);
+             addMessage({
+               type: 'error',
+@@ -844,13 +855,12 @@ export function useChatComposerState({
+           textareaRef.current.style.height = 'auto';
+         }
+       } finally {
+-        preparing.current.delete(draftKey);
+-        setPreparingKey(current => current === draftKey ? null : current);
++        prepare(draftKey);
+       }
+     },
+     [
+       selectedSession,
+-      round, draftKey, receiptKey, setInput, setAttachedImages, restoringUploads, missingUpload,
++      prepare, round, draftKey, receiptKey, setInput, setAttachedImages, restoringUploads, missingUpload,
+       attachedImages,
+       buildSendOptions,
+       currentSessionId,
+@@ -881,8 +891,7 @@ export function useChatComposerState({
+ 
+   const editQueuedDraft = useCallback(async () => {
+     if (!queuedDraft || inputValueRef.current || attachedImages.length || preparing.current.has(draftKey)) return;
+-    preparing.current.add(draftKey);
+-    setPreparingKey(draftKey);
++    prepare(draftKey, 'restore');
+     try {
+       if (queuedDraft.automatic && queuedDraft.requestId &&
+           !(await round.changeQueued('round.pauseQueued', queuedDraft.requestId))) return;
+@@ -899,10 +908,9 @@ export function useChatComposerState({
+     } catch {
+       if (activeDraft.current === draftKey) setQueueNotice('imageError');
+     } finally {
+-      preparing.current.delete(draftKey);
+-      setPreparingKey(current => current === draftKey ? null : current);
++      prepare(draftKey);
+     }
+-  }, [queuedDraft, draftKey, attachedImages, deleteQueuedDraft, round, adoptQueued]);
++  }, [prepare, queuedDraft, draftKey, attachedImages, deleteQueuedDraft, round, adoptQueued]);
+ 
+   // A voice transcript either fills the input (to edit before sending) or, when the
+   // user tapped "stop and send", is submitted straight away. Mirror the value into
+@@ -1069,7 +1077,8 @@ export function useChatComposerState({
+       saveSelection(node);
+       trackSelection(node);
+     },
+-    preparingSend: preparingKey === draftKey || restoringUploads,
++    submission: preparation === 'restore' ? undefined : preparation,
++    preparingSend: Boolean(preparation) || restoringUploads,
+     alternatives, selectRevision, saveFailed,
+     input,
+     setInput,
+diff --git a/src/components/chat/view/ChatInterface.tsx b/src/components/chat/view/ChatInterface.tsx
+index 1d2785c..3f675d5 100644
+--- a/src/components/chat/view/ChatInterface.tsx
++++ b/src/components/chat/view/ChatInterface.tsx
+@@ -159,7 +159,7 @@ function ChatInterface({
+   }, [phase, roundId, scopedId, onSessionIdle, onSessionProcessing]);
+ 
+   const {
+-    preparingSend,
++    preparingSend, submission,
+     alternatives, selectRevision, saveFailed,
+     saveSelection,
+     input,
+@@ -336,7 +336,7 @@ function ChatInterface({
+           onWheel={handleScroll}
+           onTouchMove={handleScroll}
+           isLoadingSessionMessages={isLoadingSessionMessages}
+-          isProcessing={isProcessing}
++          isProcessing={isProcessing || Boolean(roundId) || submission === 'send' || Boolean(scopedId && !roundView.synced)}
+           hasActivityIndicator={hasActivityIndicator}
+           chatMessages={chatMessages}
+           selectedSession={selectedSession}
+@@ -396,7 +396,11 @@ function ChatInterface({
+ 
+           <div className="px-2 sm:px-4">
+             <div className="mx-auto max-w-[54.25rem]">
+-              <RoundControls showStop={Boolean(answeringForm || (phase === 'running' && round.canEditDraft() && input.trim()))} round={round} project={selectedProject} session={selectedSession} />
++              {submission === 'send' && !roundId && !roundView.error
++                ? <p role="status" className="py-1 text-xs text-muted-foreground">{t('round.sending')}</p>
++                : <RoundControls showStop={Boolean(answeringForm || (phase === 'running' && round.canEditDraft() && input.trim()))} round={round} project={selectedProject} session={selectedSession} />}
++              {submission === 'queue' && phase === 'running' && !queuedId && !roundView.error &&
++                <p role="status" className="text-xs text-muted-foreground">{t('round.queueing')}</p>}
+               {queueNotice && <p role="status" className="text-xs text-muted-foreground">{t(`input.queue.${queueNotice}`)}</p>}
+               {saveFailed && <p role="alert" className="text-xs text-muted-foreground">{t('round.draftNotSaved')}</p>}
+               {alternatives.length > 0 && !answeringForm && <select
+diff --git a/src/components/chat/view/subcomponents/ChatMessagesPane.tsx b/src/components/chat/view/subcomponents/ChatMessagesPane.tsx
+index 3049c8d..796ae32 100644
+--- a/src/components/chat/view/subcomponents/ChatMessagesPane.tsx
++++ b/src/components/chat/view/subcomponents/ChatMessagesPane.tsx
+@@ -165,7 +165,7 @@ function ChatMessagesPane({
+       }`}
+     >
+       <div className="mx-auto w-full max-w-[54.25rem] space-y-3 px-4 sm:space-y-4">
+-      {(isLoadingSessionMessages || isProcessing) && chatMessages.length === 0 ? (
++      {isLoadingSessionMessages && chatMessages.length === 0 && showLoadAllOverlay !== 'retry' ? (
+         <div className="mt-8 text-center text-gray-500 dark:text-gray-400">
+           <div className="flex items-center justify-center space-x-2">
+             <div className="h-4 w-4 animate-spin rounded-full border-b-2 border-gray-400" />
+@@ -180,7 +180,7 @@ function ChatMessagesPane({
+           totalMessages={totalMessages}
+           onLoadAllMessages={loadAllMessages}
+         />
+-      ) : chatMessages.length === 0 ? (
++      ) : chatMessages.length === 0 && isProcessing ? null : chatMessages.length === 0 ? (
+         <ProviderSelectionEmptyState
+           selectedSession={selectedSession}
+           currentSessionId={currentSessionId}
+diff --git a/src/components/shell/hooks/useShellConnection.ts b/src/components/shell/hooks/useShellConnection.ts
+index 6ce23fd..44776f4 100644
+--- a/src/components/shell/hooks/useShellConnection.ts
++++ b/src/components/shell/hooks/useShellConnection.ts
+@@ -36,6 +36,7 @@ type UseShellConnectionOptions = {
+ type UseShellConnectionResult = {
+   control: TerminalControl | null;
+   inputReady: boolean;
++  waitingForChat: boolean;
+   isConnected: boolean;
+   attached: boolean;
+   replayTruncated: boolean;
+@@ -69,6 +70,7 @@ export function useShellConnection({
+   const [attached, setAttached] = useState(false);
+   const [isConnected, setIsConnected] = useState(false);
+   const [inputReady, setInputReady] = useState(false);
++  const [waitingForChat, setWaitingForChat] = useState(false);
+   const [isConnecting, setIsConnecting] = useState(false);
+   const connectingRef = useRef(false);
+   const forceRestartOnInitRef = useRef(false);
+@@ -148,10 +150,13 @@ export function useShellConnection({
+         setReplayTruncated(false);
+         setReplayError('');
+         let replay: ReturnType<typeof terminalReplay> | undefined;
++        let awaitingMode = false;
++        let waiting = false;
++        setWaitingForChat(false);
+         let progress = Date.now();
+         const guard = window.setInterval(() => {
+           if (socket !== wsRef.current) window.clearInterval(guard);
+-          else if (Date.now()-progress >= 30000) {
++          else if (!waiting && Date.now()-progress >= 30000) {
+             window.clearInterval(guard);
+             socket.close(4000, 'Terminal connection stalled');
+           }
+@@ -167,7 +172,10 @@ export function useShellConnection({
+           setIsConnecting(false);
+           connectingRef.current = false;
+ 
+-          window.setTimeout(() => {
++          let initialized = false;
++          const initialize = () => {
++            if (initialized) return;
++            initialized = true;
+             const currentTerminal = terminalRef.current;
+             const currentFitAddon = fitAddonRef.current;
+             const currentProject = selectedProjectRef.current;
+@@ -186,6 +194,7 @@ export function useShellConnection({
+             if (!isPlainShellRef.current && id && clientId) {
+               const isCurrentReplay = () => Boolean(replay) && socket === wsRef.current && socket.readyState === WebSocket.OPEN &&
+                 terminalRef.current === currentTerminal && selectedSessionRef.current?.id === id;
++              awaitingMode = true;
+               replay = terminalReplay(id, attachRoundId || null, currentTerminal, isCurrentReplay,
+                 () => {
+                   suppressAutoConnectRef.current = true;
+@@ -262,7 +271,19 @@ export function useShellConnection({
+               initializedSocket.current = socket;
+               setInputReady(true);
+             }
+-          }, TERMINAL_INIT_DELAY_MS);
++          };
++          const fallback = window.setTimeout(initialize, TERMINAL_INIT_DELAY_MS);
++          if (clientId && !attachRoundId && !isPlainShellRef.current) {
++            window.requestAnimationFrame(() => {
++              if (initialized || socket !== wsRef.current || document.fonts?.status === 'loading') return;
++              const container = terminalRef.current?.element?.parentElement;
++              if (!container?.clientWidth || !container.clientHeight) return;
++              const size = fitAddonRef.current?.proposeDimensions();
++              if (!size || !(size.cols > 1 && size.rows > 1)) return;
++              window.clearTimeout(fallback);
++              initialize();
++            });
++          }
+         };
+ 
+         socket.onmessage = (event) => {
+@@ -277,17 +298,26 @@ export function useShellConnection({
+           }
+           if (shared && !replay) return;
+           if (frame?.type === 'round_terminal_wait' && replay) {
+-            window.clearInterval(guard);
++            if (!awaitingMode || attachRoundId || frame.sessionId !== selectedSessionRef.current?.id) return;
++            waiting = true;
++            setWaitingForChat(true);
+             initializedSocket.current = null;
+             setInputReady(false);
+             return;
+           }
++          if (awaitingMode && (frame?.type === 'round_terminal_mode' || frame?.type === 'round_terminal_ready') &&
++              frame.sessionId === selectedSessionRef.current?.id) {
++            awaitingMode = false;
++            waiting = false;
++            setWaitingForChat(false);
++          }
+           if (frame?.type === 'output') replay?.(frame);
+           if (frame?.type.startsWith('round_')) {
+             replay?.(frame);
+             return;
+           }
+           if (frame?.type === 'error' && replay) {
++            setWaitingForChat(false);
+             window.clearInterval(guard);
+             replay = undefined;
+             initializedSocket.current = null;
+@@ -300,6 +330,7 @@ export function useShellConnection({
+         socket.onclose = event => {
+           window.clearInterval(guard);
+           if (socket !== wsRef.current) return;
++          setWaitingForChat(false);
+           if (event.code === 1000 && (shared || event.reason === 'Claude exited')) {
+             suppressAutoConnectRef.current = true;
+             clearTerminalScreen();
+@@ -318,6 +349,7 @@ export function useShellConnection({
+ 
+         socket.onerror = () => {
+           if (socket !== wsRef.current) return;
++          setWaitingForChat(false);
+           initializedSocket.current = null;
+           setInputReady(false);
+         };
+@@ -364,6 +396,7 @@ export function useShellConnection({
+     }
+ 
+     closeSocket();
++    setWaitingForChat(false);
+     setInputReady(false);
+     setAttached(false);
+     clearTerminalScreen();
+@@ -393,6 +426,7 @@ export function useShellConnection({
+   return {
+     control,
+     inputReady,
++    waitingForChat,
+     attached,
+     replayTruncated,
+     replayError,
+diff --git a/src/components/shell/hooks/useShellRuntime.ts b/src/components/shell/hooks/useShellRuntime.ts
+index 60b2dc3..671660c 100644
+--- a/src/components/shell/hooks/useShellRuntime.ts
++++ b/src/components/shell/hooks/useShellRuntime.ts
+@@ -105,7 +105,7 @@ export function useShellRuntime({
+     closeSocket,
+   });
+ 
+-  const { isConnected, inputReady, isConnecting, attached, replayTruncated, replayError, connectToShell, disconnectFromShell, control } = useShellConnection({
++  const { isConnected, inputReady, waitingForChat, isConnecting, attached, replayTruncated, replayError, connectToShell, disconnectFromShell, control } = useShellConnection({
+     wsRef,
+     terminalRef,
+     fitAddonRef,
+@@ -161,6 +161,7 @@ export function useShellRuntime({
+     control,
+     pasteClipboard,
+     inputReady,
++    waitingForChat,
+     sendInput,
+     attached,
+     replayTruncated,
+diff --git a/src/components/shell/types/types.ts b/src/components/shell/types/types.ts
+index c0b717c..f63630f 100644
+--- a/src/components/shell/types/types.ts
++++ b/src/components/shell/types/types.ts
+@@ -77,6 +77,7 @@ export type UseShellRuntimeResult = {
+   control: TerminalControl | null;
+   pasteClipboard: () => Promise<void>;
+   inputReady: boolean;
++  waitingForChat: boolean;
+   sendInput: (data: string) => void;
+   attached: boolean;
+   replayTruncated: boolean;
+diff --git a/src/components/shell/view/Shell.tsx b/src/components/shell/view/Shell.tsx
+index 200fc28..aac2cd3 100644
+--- a/src/components/shell/view/Shell.tsx
++++ b/src/components/shell/view/Shell.tsx
+@@ -81,6 +81,7 @@ export default function Shell({
+     replayTruncated,
+     replayError,
+     inputReady,
++    waitingForChat,
+     isConnected,
+     isInitialized,
+     isConnecting,
+@@ -395,7 +396,11 @@ export default function Shell({
+           ? <ShellFeedReader key={view.state?.roundId} sessionId={sessionId} store={store} feed={feed} />
+           : reading && terminalRef.current && <TerminalReader terminal={terminalRef.current} />}
+ 
+-        {!following && overlayMode && (
++        {!following && restoring && waitingForChat ? (
++          <div role="status" className="absolute inset-0 flex items-center justify-center px-4 text-center text-sm text-muted-foreground">
++            {t('round.terminalAfterChat')}
++          </div>
++        ) : !following && overlayMode && (
+           <ShellConnectionOverlay
+             mode={overlayMode}
+             description={overlayDescription}
+diff --git a/src/i18n/locales/en/chat.json b/src/i18n/locales/en/chat.json
+index 3a3dfbb..b1a53e5 100644
+--- a/src/i18n/locales/en/chat.json
++++ b/src/i18n/locales/en/chat.json
+@@ -28,6 +28,9 @@
+     "terminal": "Original terminal",
+     "terminalReady": "Connected to original terminal",
+     "terminalConnecting": "Connecting to original terminal…",
++    "sending": "Sending…",
++    "queueing": "Queueing…",
++    "terminalAfterChat": "Shell will connect automatically after this turn.",
+     "terminalRestoring": "Restoring terminal…",
+     "terminalRecent": "Only the most recent terminal output was restored.",
+     "terminalAvailable": "Original terminal available",
+diff --git a/src/i18n/locales/zh-CN/chat.json b/src/i18n/locales/zh-CN/chat.json
+index a3f2000..d019d6e 100644
+--- a/src/i18n/locales/zh-CN/chat.json
++++ b/src/i18n/locales/zh-CN/chat.json
+@@ -28,6 +28,9 @@
+     "terminal": "原终端",
+     "terminalReady": "已连接原终端",
+     "terminalConnecting": "正在连接原终端…",
++    "sending": "发送中…",
++    "queueing": "正在加入队列…",
++    "terminalAfterChat": "本轮结束后，Shell 将自动连接。",
+     "terminalRestoring": "正在恢复终端…",
+     "terminalRecent": "仅恢复了最近的终端滚动记录。",
+     "terminalAvailable": "原终端可用",
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index ac8f52e..1aecc49 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -230,7 +230,7 @@ async function until(fn) {
+   assert.fail('Timed out waiting for fixture condition: ' + fn.toString());
+ }
+ 
+-async function openApp(t, { shared, storageState, account = 1, home = false, projects = 1, holdTerminal = false, mirrorFirst = false, retain = false, secondSession = false } = {}) {
++async function openApp(t, { shared, storageState, account = 1, home = false, projects = 1, holdTerminal = false, waitForChat = false, mirrorFirst = false, retain = false, secondSession = false } = {}) {
+   const context = shared || await browser.newContext({ viewport: { width: 1366, height: 900 }, storageState, serviceWorkers: 'block' });
+   if (!shared) t.after(() => context.close());
+   const page = await context.newPage();
+@@ -273,6 +273,7 @@ async function openApp(t, { shared, storageState, account = 1, home = false, pro
+       } else if (frame.type === 'round.unobserve') {
+         peer.bindings.delete(frame.clientId);
+       } else if (frame.type === 'init' && !frame.attach) {
++        if (waitForChat) return send(peer, {type:'round_terminal_wait', sessionId});
+         send(peer, { type: 'round_terminal_mode', mode: 'claude', sessionId, mirror: mirrorFirst, retained: retain && Boolean(frame.resume) });
+         mirrorFirst = false;
+         if (!holdTerminal) send(peer, { type: 'round_terminal_ready', sessionId, roundId: null, truncated: false });
+@@ -378,6 +379,120 @@ async function shellSettings(page) {
+ const shellSize = page => page.locator('[data-shell-theme]:visible').first()
+   .evaluate(element => getComputedStyle(element).getPropertyValue('--shell-font-size').trim());
+ 
++test('Switch: a chat lease without a terminal is not a stalled replay', async context => {
++  const { page, requests, publish, send, sessionId } = await openApp(context, { holdTerminal: true, waitForChat: true });
++  publish({ phase:'running', side:'chat', roundId:'busy', ownerConnected:true });
++  await page.getByRole('button', { name:'Shell', exact:true }).click();
++  const { peer } = await until(() => requests.find(entry => entry.frame.type === 'init'));
++  const waiting = page.getByText('Shell will connect automatically after this turn.', { exact:true });
++  const restoring = page.getByText('Restoring terminal…', { exact:true });
++  await waiting.waitFor();
++  assert.equal(await restoring.count(), 0);
++  await page.getByRole('button', {name:'Stop turn', exact:true}).waitFor();
++  await page.keyboard.type('not sent');
++  await page.keyboard.press('Enter');
++  assert.equal(requests.filter(entry => entry.frame.type === 'input').length, 0);
++  send(peer, { type:'round_terminal_mode', mode:'claude', sessionId });
++  await restoring.waitFor();
++  assert.equal(await waiting.count(), 0);
++  send(peer, { type:'round_terminal_ready', sessionId, roundId:null, truncated:false });
++  await restoring.waitFor({state:'hidden'});
++  assert.equal(await waiting.count(), 0);
++  await page.keyboard.press('Enter');
++  assert.equal(requests.filter(entry => entry.frame.type === 'input').length, 0);
++  publish({ phase:'idle' });
++  await until(() => page.locator('.xterm textarea').isEditable());
++  assert.equal(requests.filter(entry => entry.frame.type === 'init').length, 1);
++});
++
++test('Switch: an existing terminal replays immediately while chat owns the turn', async context => {
++  const { page, publish, requests, send, sessionId } = await openApp(context, { holdTerminal:true });
++  publish({ phase:'running', side:'chat', roundId:'busy', ownerConnected:true });
++  await page.getByRole('button', { name:'Shell', exact:true }).click();
++  const { peer } = await until(() => requests.find(entry => entry.frame.type === 'init'));
++  send(peer, {type:'round_terminal_wait', sessionId:'other-session'});
++  await page.getByText('Restoring terminal…', {exact:true}).waitFor();
++  send(peer, {type:'round_terminal_ready', sessionId, roundId:null, truncated:false});
++  await page.getByText('Restoring terminal…', {exact:true}).waitFor({state:'hidden'});
++  await page.getByText('Chat is working', {exact:true}).filter({visible:true}).first().waitFor();
++  assert.equal(await page.getByText('Shell will connect automatically after this turn.').count(), 0);
++  assert.equal(requests.filter(entry => entry.frame.type === 'init').length, 1);
++});
++
++test('Switch: first Shell turn without chat history is read-only, not loading', async context => {
++  const { page, publish, messages, body, holdReads } = await openApp(context);
++  const editor = page.locator('[data-round-chat] textarea:visible');
++  await until(() => editor.isEditable());
++  await page.getByRole('button', { name:'Shell', exact:true }).click();
++  const running = { phase:'running', side:'shell', roundId:'first', ownerConnected:true };
++  publish(running);
++  await page.getByRole('button', { name:'Chat', exact:true }).click();
++  await page.getByText('Shell is working', {exact:true}).first().waitFor();
++  const pane = page.locator('.chat-messages-pane:visible');
++  await until(async () => !/Loading session messages|Continue your conversation/.test(await pane.innerText()));
++  assert.equal(await editor.isEditable(), false);
++  publish({...running, phase:'syncing'});
++  await page.getByText('Syncing this turn…', {exact:true}).first().waitFor();
++  assert.doesNotMatch(await pane.innerText(), /Loading session messages|Continue your conversation/);
++  const release = holdReads();
++  messages.push(body('committed history'));
++  publish({revision:1,committedSide:'shell'});
++  assert.equal(await editor.isEditable(), false);
++  release();
++  await pane.getByText('committed history', {exact:true}).waitFor();
++  await until(() => editor.isEditable());
++});
++
++test('Switch: pending send and queue are distinct from confirmed turns and failures retain input', async context => {
++  const { page, requests, publish, send, sessionId } = await openApp(context);
++  const editor = page.locator('[data-round-chat] textarea:visible');
++  await until(() => editor.isEditable());
++  await editor.fill('pending draft');
++  await editor.press('Enter');
++  const first = await until(() => requests.find(entry => entry.frame.type === 'chat.send'));
++  await page.getByText('Sending…', {exact:true}).waitFor();
++  assert.equal(await page.getByText('Chat is working', {exact:true}).count(), 0);
++  publish({phase:'running',side:'chat',roundId:'owner',isOwner:true,ownerConnected:true});
++  send(first.peer, {kind:'round_ack',sessionId,requestId:first.frame.requestId,accepted:true,roundId:'owner'});
++  await until(async () => await editor.isEditable() && !(await editor.inputValue()));
++  await editor.fill('next draft');
++  await editor.press('Enter');
++  const queued = await until(() => requests.find(entry => entry.frame.type === 'chat.queue'));
++  await page.getByText('Queueing…', {exact:true}).waitFor();
++  await page.getByText('Chat is working', {exact:true}).waitFor();
++  send(queued.peer, {kind:'round_ack',sessionId,requestId:queued.frame.requestId,accepted:false,error:'QUEUE_FULL'});
++  await page.getByText('Queueing…', {exact:true}).waitFor({state:'hidden'});
++  assert.equal(await editor.inputValue(), 'next draft');
++  assert.equal(requests.filter(entry => entry.frame.type === 'chat.queue').length, 1);
++});
++
++test('Switch mobile: shared wait keeps stop available and clears on a real connection failure', async context => {
++  const { page, tab, requests, sessionId, send, publish } = await openAndroid(context, {holdTerminal:true,waitForChat:true});
++  await page.addInitScript(() => document.addEventListener('readystatechange', () => {
++    if (document.readyState !== 'interactive') return;
++    const meta = document.createElement('meta');
++    meta.name = 'igemini-shared-shell';
++    document.head.appendChild(meta);
++  }));
++  await page.reload();
++  const state = {shared:true,controlEpoch:3,phase:'running',side:'chat',roundId:'active-chat',
++    hasOwner:true,isOwner:true,ownerConnected:true};
++  publish(state);
++  await tab('Shell');
++  const {peer} = await until(() => requests.find(({frame}) => frame.type === 'init' && frame.shared === 1));
++  send(peer,{type:'round_terminal_control',sessionId,instanceId:'shared-test',controlEpoch:3,mirror:false,roundId:state.roundId,questionId:null});
++  const waiting = page.getByText('Shell will connect automatically after this turn.', {exact:true});
++  await waiting.waitFor();
++  await page.getByRole('button', {name:'Stop turn', exact:true}).click();
++  const stop = await until(() => requests.find(({frame}) => frame.type === 'round.stop'));
++  assert.equal(stop.frame.roundId,state.roundId);
++  assert.equal(stop.frame.controlEpoch,3);
++  assert.equal(requests.filter(({frame}) => frame.type === 'input').length,0);
++  send(peer,{type:'error',message:'fixture disconnect'});
++  await waiting.waitFor({state:'hidden'});
++  await page.getByRole('alert').filter({hasText:'fixture disconnect'}).waitFor();
++});
++
+ test('Shell appearance: desktop follows the app at 14px and ignores invalid preferences', async context => {
+   const { page } = await openApp(context);
+   await page.evaluate(() => {

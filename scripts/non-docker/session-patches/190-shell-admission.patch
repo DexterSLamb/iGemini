@@ -1,0 +1,259 @@
+diff --git a/server/modules/websocket/services/round-shell-input.js b/server/modules/websocket/services/round-shell-input.js
+index d9f649a..161aa43 100644
+--- a/server/modules/websocket/services/round-shell-input.js
++++ b/server/modules/websocket/services/round-shell-input.js
+@@ -1,3 +1,44 @@
++const pending = new Map();
++const submitGraceMs = 2000;
++const maxSubmitChecks = 15;
++
++export function pendingShellInput(id) {
++  return pending.get(id);
++}
++
++export function claimShellInput(id,proc,status) {
++  const prior = pending.get(id);
++  if (prior && prior !== proc.submission) return false;
++  prior?.release();
++  const claim = {
++    superseded:false,
++    release() {
++      clearTimeout(expiry);
++      if (pending.get(id) === claim) pending.delete(id);
++    }
++  };
++  let checks = 0;
++  const expire = () => {
++    if (pending.get(id) !== claim) return;
++    if (++checks < maxSubmitChecks && !proc.killing && !proc.exited && status(proc)?.status === 'busy') {
++      expiry = setTimeout(expire,submitGraceMs).unref();
++    } else claim.release();
++  };
++  let expiry = setTimeout(expire,submitGraceMs).unref();
++  proc.submission = claim;
++  pending.set(id,claim);
++  return true;
++}
++
++export function consumeShellInput(proc) {
++  const claim = proc?.submission;
++  if (claim) {
++    claim.release();
++    delete proc.submission;
++  }
++  return claim;
++}
++
+ const end = '</task-notification>';
+ const header = /^<task-notification>\s*<task-id>([^<>\s]+)<\/task-id>\s*<tool-use-id>([^<>\s]+)<\/tool-use-id>/;
+ 
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+index e2df4d3..38d6174 100644
+--- a/server/modules/websocket/services/round-shell.js
++++ b/server/modules/websocket/services/round-shell.js
+@@ -18,7 +18,7 @@ import { terminalDelivery } from './terminal-delivery.js';
+ import { TurnTerminalReplay } from './round-terminal-replay.js';
+ import { claudeArgs, mainSessionEvent, shellToolHook } from './round-shell-hooks.js';
+ import { privateConfigRoot } from '../../session-copies/ownership.js';
+-import { consumeBackgroundWake } from './round-shell-input.js';
++import { claimShellInput, consumeBackgroundWake, consumeShellInput, pendingShellInput } from './round-shell-input.js';
+ import { followShell } from './shell-follow.js';
+ import { sharedShell } from './shared-control.js';
+ import { createShellRelay } from './shell-relay.js';
+@@ -366,6 +366,13 @@ async function promptHook(term,proc,event,reply,connected,ticket) {
+     reply({});
+     return;
+   }
++  if (!job && !term.shared) {
++    const submission = consumeShellInput(proc);
++    if (currentRound(term.id) || pendingShellInput(term.id) || submission?.superseded) {
++      confirmInput(proc,event);
++      return reply({decision:'block',reason:'Not sent. Press ↑ to recall your draft.'});
++    }
++  }
+   if (!job && currentRound(term.id) && currentRound(term.id) !== ticket?.run) return retirePrompt(proc,reply);
+   if (job) throw Error('RUN_IN_PROGRESS');
+   // Recheck ownership, archive, migration and the private transcript at the
+@@ -401,6 +408,7 @@ async function promptHook(term,proc,event,reply,connected,ticket) {
+ function handleHook(term,proc,event,reply,connected) {
+   const name = event.hook_event_name;
+   if (!mainSessionEvent(proc.scope,event)) {
++    if (name === 'UserPromptSubmit' && !event.agent_id && !event.agent_type) consumeShellInput(proc);
+     reply(name === 'UserPromptSubmit' ? {decision:'block',reason:'Open this session from iGemini to continue.'} : {});
+     return;
+   }
+@@ -595,6 +603,7 @@ function launch(term,scope,{job}={}) {
+   });
+   proc.pty.onExit(({exitCode}) => {
+     proc.exited = true;
++    consumeShellInput(proc);
+     forgetInput(proc);
+     clearTimeout(proc.killTimer);
+     if (term.proc === proc) term.proc = null;
+@@ -683,6 +692,7 @@ async function createConsole(key,id,principal,client,cols,rows) {
+   term.dispose = (exited = false) => {
+     if (term.disposed) return;
+     term.disposed = true;
++    consumeShellInput(term.proc);
+     clearTimeout(term.timer);
+     consoles.delete(term.key);
+     roundEvents.off('control',onControl);
+@@ -712,6 +722,7 @@ async function createConsole(key,id,principal,client,cols,rows) {
+       } else if (result.offset !== undefined) {
+         if (run?.scope && result.offset > 0) term.proc.required = {nativeId:run.scope.nativeId,offset:result.offset,
+           anchor:run.scope.anchor ?? (term.proc.required?.nativeId === run.scope.nativeId ? term.proc.required.anchor : undefined)};
++        if (term.proc.submission) term.proc.submission.superseded = true;
+         term.proc.stale = true;
+         // Even an untouched console can have a real startup/menu screen.
+         // Leave it live, with its cursor and draft intact. Observers see the
+@@ -835,9 +846,16 @@ export async function attachConsole(ws,principal,data) {
+       proc.pty.resize(term.cols,term.rows);
+       record(term,{type:'round_terminal_size',sessionId:id,cols:term.cols,rows:term.rows});
+     } else if (typeof msg.data === 'string') {
++      const entering = !term.shared && !run && !term.job && proc.started && msg.data.endsWith('\r') &&
++        msg.data !== '\x1b\r';
++      const pending = entering && pendingShellInput(id);
++      if (pending && pending !== proc.submission) return;
++      const before = proc.submissions;
+       noteInput(proc,msg.data,term.replayFailed ? undefined : term.replay,!run && !term.job);
++      if (entering && (proc.submissions !== before || msg.data.length > 1)) claimShellInput(id,proc,nativeStatus);
+       if (run && (msg.data === '\x1b' || msg.data === '\x03')) observeEscape(term,proc,term.job);
+-      proc.pty.write(msg.data);
++      try { proc.pty.write(msg.data); }
++      catch (error) { consumeShellInput(proc); throw error; }
+     }
+   };
+ }
+diff --git a/server/modules/websocket/services/session-rounds.js b/server/modules/websocket/services/session-rounds.js
+index 7f800c4..b16dc2b 100644
+--- a/server/modules/websocket/services/session-rounds.js
++++ b/server/modules/websocket/services/session-rounds.js
+@@ -2,6 +2,7 @@
+ // before yielding are synchronous (including the delete/update guard).
+ import { createHash, randomUUID } from 'node:crypto';
+ import { EventEmitter } from 'node:events';
++import { pendingShellInput } from './round-shell-input.js';
+ import { getConnection } from '../../database/connection.js';
+ import { checkPresence, grantControl, sessionControl, sharedShell, shellControl, windowSelection } from './shared-control.js';
+ 
+@@ -114,7 +115,7 @@ export function committedBoundary(id) {
+ }
+ 
+ export function isSessionRunning(id) {
+-  return live.has(id) || Boolean(orphan(id));
++  return live.has(id) || Boolean(pendingShellInput(id)) || Boolean(orphan(id));
+ }
+ export function publishedRevision(id) {
+   return journal().prepare('SELECT revision FROM ig_session_rounds WHERE session=? AND outcome IS NOT NULL ORDER BY revision DESC LIMIT 1').get(id)?.revision ?? 0;
+diff --git a/server/modules/websocket/tests/round-native.test.js b/server/modules/websocket/tests/round-native.test.js
+index 0e8dedd..9efa645 100644
+--- a/server/modules/websocket/tests/round-native.test.js
++++ b/server/modules/websocket/tests/round-native.test.js
+@@ -122,6 +122,7 @@ test('pinned interactive CLI preserves its native editor across a competing comm
+         await until(()=>/v2\.1\.220/.test(ws.output()),'native welcome');
+         await delay(400);
+         if (/Yes, I trust this folder/.test(ws.output())) { type('\r'); await delay(600); }
++        type('\r');
+         assert.equal(isSessionRunning(id),false);
+         if (!seeded) assert.equal(getConnection().prepare('SELECT 1 FROM sessions WHERE session_id=?').get(id),undefined);
+         type('\x1b[200~'+prompt+'\x1b[201~');
+@@ -133,10 +134,20 @@ test('pinned interactive CLI preserves its native editor across a competing comm
+         assert.equal(states.at(-1).committedSide,'chat');
+         assert(!calls.some(messages=>JSON.stringify(messages).includes('NATIVE-TEST-')), 'unsent draft reached the model');
+         type('\r');
++        assert.equal(isSessionRunning(id),true,'Enter must protect the editor before the submit hook');
++        assert(!currentRound(id),'Enter alone is not a committed round');
++        const collision = randomUUID();
++        chatRequest('chat.send',{content:'RACING-CHAT',requestId:collision});
++        await until(()=>chatSocket.frames.some(frame=>frame.kind==='round_ack' && frame.requestId===collision),'competing ack');
++        const rejected = chatSocket.frames.find(frame=>frame.kind==='round_ack' && frame.requestId===collision);
++        assert.equal(rejected.accepted,false);
++        assert.equal(rejected.error,'RUN_IN_PROGRESS');
+         await until(()=>states.some(s=>s.side==='shell'),'native submit hook admitted');
+         await until(()=>!currentRound(id),'published shell turn');
+         const sent=calls.filter(messages=>messages.some(m=>m.role==='user' && (m.content===prompt || Array.isArray(m.content) && m.content.some(b=>b.text===prompt))));
+         assert.equal(sent.length,1,'submitted exactly once');
++        assert(!calls.some(messages=>JSON.stringify(messages).includes('RACING-CHAT')));
++        assert.equal(isSessionRunning(id),false);
+         assert(sent[0].some(m=>m.role==='assistant' && JSON.stringify(m.content).includes(marker)), 'peer assistant role absent in resumed model context');
+         const records=()=>fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line));
+         assert.equal(records().filter(r=>r.type==='user' && JSON.stringify(r.message?.content).includes('NATIVE-TEST-')).length,1);
+diff --git a/server/modules/websocket/tests/shell-idle.test.js b/server/modules/websocket/tests/shell-idle.test.js
+index a684caf..cd54f08 100644
+--- a/server/modules/websocket/tests/shell-idle.test.js
++++ b/server/modules/websocket/tests/shell-idle.test.js
+@@ -2,6 +2,47 @@ import assert from 'node:assert/strict';
+ import { test } from 'node:test';
+ import { noteInput, confirmInput, safeToRetire, shellIdleMs } from '../services/shell-idle.js';
+ 
++import { claimShellInput, consumeShellInput, pendingShellInput } from '../services/round-shell-input.js';
++
++test('only the same pending editor may renew or release its admission',context=>{
++  context.mock.timers.enable({apis:['setTimeout']});
++  const first = {}, second = {};
++  const idle = () => ({status:'idle'});
++  assert(claimShellInput('one',first,idle));
++  const old = pendingShellInput('one');
++  assert(!claimShellInput('one',second,idle));
++  assert(claimShellInput('two',second,idle));
++  context.mock.timers.tick(1500);
++  assert(claimShellInput('one',first,idle));
++  old.release();
++  context.mock.timers.tick(600);
++  assert.equal(pendingShellInput('one'),first.submission);
++  assert.equal(pendingShellInput('two'),undefined);
++  assert.equal(consumeShellInput(first).superseded,false);
++  assert.equal(consumeShellInput(first),undefined);
++  assert.equal(pendingShellInput('one'),undefined);
++});
++
++test('slow native hook stays protected; no hook, exit and stale expiry do not strand a session',context=>{
++  context.mock.timers.enable({apis:['setTimeout']});
++  const editor = {}, other = {};
++  const busy = () => ({status:'busy'});
++  assert(claimShellInput('slow',editor,busy));
++  context.mock.timers.tick(2200);
++  assert.ok(pendingShellInput('slow'));
++  editor.exited = true;
++  context.mock.timers.tick(2200);
++  assert.equal(pendingShellInput('slow'),undefined);
++  assert(claimShellInput('slow',other,()=>null));
++  consumeShellInput(editor);
++  assert.equal(pendingShellInput('slow'),other.submission);
++  context.mock.timers.tick(2200);
++  assert.equal(pendingShellInput('slow'),undefined);
++  assert(claimShellInput('slow',other,busy));
++  for (let check=0;check<15;check++) context.mock.timers.tick(2000);
++  assert.equal(pendingShellInput('slow'),undefined);
++});
++
+ function candidate() {
+   const timer = {};
+   const proc = {scope:{}, started:true, launchedAt:Date.now()-shellIdleMs-10000};
+diff --git a/tests/session-round-ui/handoff.mjs b/tests/session-round-ui/handoff.mjs
+index 5b41e8b..520ab39 100644
+--- a/tests/session-round-ui/handoff.mjs
++++ b/tests/session-round-ui/handoff.mjs
+@@ -130,6 +130,7 @@ export async function verifyHandoff({request,project,windowFor,until,hold,reache
+   try {
+     await button(shell.page,'Shell').click(); await nativeReady(shell.page,until);
+     await tty(shell.page).focus(); await shell.page.keyboard.type(b);
++    await until(async()=> (await screen(shell.page)).includes(b),'Shell editor echoed the racing draft');
+     const input=composer(chat.page); await input.fill(a);
+     await Promise.all([input.press('Enter'),tty(shell.page).press('Enter')]);
+     await until(()=>reached.has(a)||reached.has(b),'simultaneous first admission');
+@@ -140,8 +141,12 @@ export async function verifyHandoff({request,project,windowFor,until,hold,reache
+     await until(()=>state(chat,race)?.phase==='idle' && state(chat,race)?.revision>0,'race winner committed',35000);
+     const history=await messages(race);
+     assert.equal(history.filter(m=>m.role==='assistant' && m.content==='CONFIRMED '+winner).length,1);
+-    if (winner===b) assert.equal(await input.inputValue(),a);
+-    else assert((await screen(shell.page)).includes(b),'losing Shell draft lost');
++    if (winner===b) {
++      await until(async()=>await input.isEditable() && await input.inputValue()===a,'losing Chat draft restored');
++    } else {
++      await tty(shell.page).pressSequentially('X');
++      await until(async()=> (await screen(shell.page)).includes(b+'X'),'losing Shell draft remains editable');
++    }
+     assert(!reached.has(loser));
+     assert(!history.some(m=>m.role==='user' && m.content===loser));
+   } finally {freeA();freeB();await Promise.all([chat.context.close(),shell.context.close()]);}

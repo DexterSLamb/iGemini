@@ -1,0 +1,1570 @@
+diff --git a/src/components/session-rounds/OriginalTerminal.tsx b/src/components/session-rounds/OriginalTerminal.tsx
+index 0a0ad25..8e67c23 100644
+--- a/src/components/session-rounds/OriginalTerminal.tsx
++++ b/src/components/session-rounds/OriginalTerminal.tsx
+@@ -1,3 +1,4 @@
++import { useShellAppearance } from '../shell/hooks/useShellAppearance';
+ import { useEffect, type RefObject } from 'react';
+ import { useTranslation } from 'react-i18next';
+ import type { Project, ProjectSession } from '../../types/app';
+@@ -8,6 +9,7 @@ export default function OriginalTerminal({ round, id, project, session, opener }
+   round: RoundObserver; id: string; project: Project; session: ProjectSession; opener: RefObject<HTMLButtonElement>;
+ }) {
+   const { t } = useTranslation('chat');
++  const { mode } = useShellAppearance();
+   const terminal = useShellRuntime({
+     selectedProject: project, selectedSession: session, clientId: round.clientId, attachRoundId: id,
+     initialCommand: null, isPlainShell: false, minimal: false, autoConnect: true, isRestarting: false,
+@@ -23,6 +25,6 @@ export default function OriginalTerminal({ round, id, project, session, opener }
+     {replayError
+       ? <p role="alert">{t(replayError, { defaultValue: replayError })}</p>
+       : <span role="status" className={attached ? 'sr-only' : undefined}>{t(attached ? 'round.terminalReady' : 'round.terminalConnecting')}</span>}
+-    <div ref={terminalContainerRef} className="h-[min(16rem,38vh)] w-full bg-gray-900" />
++    <div data-shell-theme={mode} ref={terminalContainerRef} className="h-[min(16rem,38vh)] w-full bg-background" />
+   </section>;
+ }
+diff --git a/src/components/session-rounds/ShellAnswer.tsx b/src/components/session-rounds/ShellAnswer.tsx
+index eab8051..d846cda 100644
+--- a/src/components/session-rounds/ShellAnswer.tsx
++++ b/src/components/session-rounds/ShellAnswer.tsx
+@@ -7,7 +7,7 @@ import { normalizeInlineCodeFences } from '../chat/utils/chatFormatting';
+ 
+ const components: Components = {
+   a: ({ href, children }) => href && /^(https?:\/\/|mailto:)/i.test(href)
+-    ? <a href={href} target="_blank" rel="noopener noreferrer" className="text-blue-600 dark:text-blue-400">{children}</a>
++    ? <a href={href} target="_blank" rel="noopener noreferrer" className="text-primary">{children}</a>
+     : <>{children}</>,
+   img: ({ alt }) => <>{alt}</>,
+   table: ({ children }) => <div className="max-w-full overflow-x-auto"><table className="my-1">{children}</table></div>,
+@@ -15,7 +15,7 @@ const components: Components = {
+ };
+ 
+ export const ShellAnswer = memo(function ShellAnswer({ text }: { text?: string }) {
+-  return <div dir="auto" className="prose prose-sm prose-gray min-w-0 max-w-none dark:prose-invert [overflow-wrap:anywhere] [&_.katex-display]:overflow-x-auto"
++  return <div dir="auto" className="prose prose-sm prose-gray min-w-0 max-w-none [[data-shell-theme=dark]_&]:prose-invert [overflow-wrap:anywhere] [&_.katex-display]:overflow-x-auto"
+     style={{ fontSize: 'inherit', lineHeight: 'inherit' }}>
+     <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={components}>
+       {normalizeInlineCodeFences(text ?? '')}
+diff --git a/src/components/session-rounds/ShellHistory.tsx b/src/components/session-rounds/ShellHistory.tsx
+index be163bd..5ab22da 100644
+--- a/src/components/session-rounds/ShellHistory.tsx
++++ b/src/components/session-rounds/ShellHistory.tsx
+@@ -38,7 +38,7 @@ export function ShellTranscript({ messages, compact = false, label }: {
+     else if (atEnd.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+   }, [compact, messages]);
+   return <div ref={scroller} role="region" tabIndex={0} aria-label={label ?? t(compact ? 'round.peerTurn' : 'round.history')}
+-    className={compact ? "min-h-0 select-text space-y-1 overflow-auto overscroll-contain text-xs" : "min-h-0 select-text space-y-2 overflow-y-auto text-sm"} onScroll={event => {
++    className={compact ? "min-h-0 select-text space-y-1 overflow-auto overscroll-contain text-xs" : "min-h-0 select-text space-y-2 overflow-y-auto text-[length:var(--shell-font-size,0.875rem)]"} onScroll={event => {
+       const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+       atEnd.current = scrollHeight - scrollTop - clientHeight < 16;
+     }}>
+@@ -56,7 +56,8 @@ export function ShellTranscript({ messages, compact = false, label }: {
+ 
+ type ReaderAnchor = { element: HTMLElement; offset: number };
+ 
+-function readingPosition(reader: HTMLDivElement): ReaderAnchor | null {
++export function readingPosition(reader: HTMLDivElement): ReaderAnchor | null {
++  if (!reader.childElementCount) return null;
+   if (reader.scrollHeight - reader.clientHeight - reader.scrollTop <= 4) return null;
+   const middle = reader.scrollTop + reader.clientHeight / 2;
+   let first = 0;
+@@ -107,8 +108,8 @@ export function ShellFeedReader({ sessionId, store, feed }: {
+   const hasMore = slot?.hasMore;
+   const historyRows = useMemo(() => history?.map(message => {
+     const entry = row(message, translate);
+-    return entry && <div key={message.id} data-message-kind={message.kind} className="text-gray-300">
+-      <strong className="text-xs text-gray-400">{entry[0]}</strong>
++    return entry && <div key={message.id} data-message-kind={message.kind} className="text-foreground">
++      <strong className="text-xs text-muted-foreground">{entry[0]}</strong>
+       {isAnswer(message) ? <ShellAnswer text={entry[1]} /> : <div className="whitespace-pre-wrap">{entry[1]}</div>}
+     </div>;
+   }), [history, translate]);
+@@ -163,7 +164,7 @@ export function ShellFeedReader({ sessionId, store, feed }: {
+ 
+   return <>
+     <FeedViewport scroller={scroller} anchor={anchor} data-terminal-reader="" role="region" tabIndex={0} aria-label={translate('round.shellFeed')}
+-      className="absolute inset-0 select-text space-y-3 overflow-y-auto overscroll-y-none bg-gray-900 px-3 py-2 text-sm leading-relaxed text-gray-100 [overflow-wrap:anywhere]"
++      className="absolute inset-0 select-text space-y-3 overflow-y-auto overscroll-y-none bg-background px-3 py-2 text-[length:var(--shell-font-size,0.875rem)] leading-relaxed text-foreground [overflow-wrap:anywhere]"
+       style={{ overflowAnchor: 'none' }}
+       onScroll={event => {
+         const reader = event.currentTarget;
+@@ -183,15 +184,15 @@ export function ShellFeedReader({ sessionId, store, feed }: {
+         }
+       }}>
+       {hasMore && <button type="button" disabled={paging === 'loading'}
+-        className="block min-h-9 w-full text-center text-sm text-sky-300 disabled:text-gray-400"
++        className="block min-h-9 w-full text-center text-sm text-primary disabled:text-muted-foreground"
+         onClick={() => void loadOlder()}>
+         {translate(paging === 'loading' ? 'session.loading.olderMessages' : paging === 'failed' ? 'round.retryOlder' : 'round.older')}
+       </button>}
+       {historyRows}
+-      <div className="border-t border-gray-700 pt-2 text-xs font-medium text-sky-300">{translate('round.shellFeed')}</div>
+-      {!feed.length && <p role="status" className="text-gray-400">{translate('round.awaitingFeed')}</p>}
++      <div className="border-t border-border pt-2 text-xs font-medium text-primary">{translate('round.shellFeed')}</div>
++      {!feed.length && <p role="status" className="text-muted-foreground">{translate('round.awaitingFeed')}</p>}
+       {feed.map(entry => <div key={entry.id} data-message-kind={entry.kind}>
+-        <strong className="text-xs text-sky-200">{translate(entry.kind === 'user' ? 'round.peerUser'
++        <strong className="text-xs text-primary">{translate(entry.kind === 'user' ? 'round.peerUser'
+           : entry.kind === 'tool' ? 'round.tool' : 'messageTypes.claude')}</strong>
+         {entry.kind === 'assistant' ? <ShellAnswer text={entry.text} /> : <div className="whitespace-pre-wrap">{entry.text}</div>}
+       </div>)}
+@@ -203,7 +204,8 @@ export function ShellFeedReader({ sessionId, store, feed }: {
+   </>;
+ }
+ 
+-export default function ShellHistory({ messages, older }: { messages: NormalizedMessage[]; older?: () => Promise<unknown> }) {
++export default function ShellHistory({ messages, older, mode, fontSize }: {
++  mode?: 'dark' | 'light'; fontSize?: number; messages: NormalizedMessage[]; older?: () => Promise<unknown> }) {
+   const { t } = useTranslation(['chat', 'common']);
+   const [open, setOpen] = useState(false);
+   const titleId = useId();
+@@ -213,12 +215,13 @@ export default function ShellHistory({ messages, older }: { messages: Normalized
+   return <Dialog open={open} onOpenChange={setOpen}>
+     <DialogTrigger asChild>
+       <Button type="button" size="icon" variant="ghost"
+-        className="h-8 w-8 shrink-0 text-gray-200 hover:bg-gray-700 hover:text-white"
++        className="h-8 w-8 shrink-0 text-foreground hover:bg-accent hover:text-accent-foreground"
+         aria-label={title} aria-haspopup="dialog" aria-expanded={open} title={title}>
+         <History aria-hidden="true" />
+       </Button>
+     </DialogTrigger>
+-    <DialogContent aria-labelledby={titleId} className="flex max-h-[85vh] max-w-2xl flex-col gap-3 p-4">
++    <DialogContent data-shell-theme={mode} style={{ '--shell-font-size': (fontSize ?? 14) + 'px' } as React.CSSProperties}
++      aria-labelledby={titleId} className="flex max-h-[85vh] text-foreground max-w-2xl flex-col gap-3 p-4">
+       <header className="flex items-center justify-between">
+         <h2 id={titleId} className="text-sm font-semibold">{title}</h2>
+         <Button type="button" size="icon" variant="ghost" className="h-8 w-8" onClick={() => setOpen(false)}
+@@ -294,7 +297,7 @@ export function ShellPeerTurn({ round, messages }: { round: RoundObserver; messa
+   const label = t(state.committedSide === 'shell' ? 'round.peerShellTurn' : 'round.peerTurn');
+   const expanded = turn.revision !== collapsed;
+   return <section data-shell-peer-turn={turn.revision}
+-    className="flex min-h-0 max-h-[35%] shrink-0 flex-col border-b border-gray-700 bg-gray-900 px-3 text-gray-200">
++    className="flex min-h-0 max-h-[35%] shrink-0 flex-col border-b border-border bg-background px-3 text-foreground">
+     <button type="button" aria-expanded={expanded} aria-controls={bodyId}
+       onClick={() => setCollapsed(expanded ? turn.revision : null)}
+       className="flex min-h-7 items-center gap-1 self-start rounded text-xs font-medium focus-visible:outline">
+diff --git a/src/components/settings/view/tabs/AppearanceSettingsTab.tsx b/src/components/settings/view/tabs/AppearanceSettingsTab.tsx
+index 7b11645..5a4ce7e 100644
+--- a/src/components/settings/view/tabs/AppearanceSettingsTab.tsx
++++ b/src/components/settings/view/tabs/AppearanceSettingsTab.tsx
+@@ -1,3 +1,5 @@
++import { Minus, Plus } from 'lucide-react';
++import { MAX_FONT, MIN_FONT, updateAppearance, useShellAppearance, type ShellTheme } from '../../../shell/hooks/useShellAppearance';
+ import { useTranslation } from 'react-i18next';
+ import { DarkModeToggle } from '../../../../shared/view/ui';
+ import type { CodeEditorSettingsState, ProjectSortOrder } from '../../types/types';
+@@ -27,6 +29,8 @@ export default function AppearanceSettingsTab({
+   onCodeEditorFontSizeChange,
+ }: AppearanceSettingsTabProps) {
+   const { t } = useTranslation('settings');
++  const { theme, fontSize, isDefault } = useShellAppearance();
++  const fontButton = 'flex h-10 min-w-10 items-center justify-center rounded-md px-2 text-sm hover:bg-accent disabled:opacity-40';
+ 
+   return (
+     <div className="space-y-8">
+@@ -47,6 +51,41 @@ export default function AppearanceSettingsTab({
+         </SettingsCard>
+       </SettingsSection>
+ 
++      <SettingsSection title={t('common:tabs.shell')}>
++        <SettingsCard divided>
++          <SettingsRow label={t('appearanceSettings.shell.theme')}>
++            <select
++              aria-label={t('appearanceSettings.shell.theme')}
++              value={theme}
++              onChange={event => updateAppearance({ theme: event.target.value as ShellTheme })}
++              className="w-44 rounded-lg border border-input bg-card p-2.5 text-sm text-foreground touch-manipulation focus:border-primary focus:ring-1 focus:ring-primary"
++            >
++              {(['app', 'light', 'dark'] as const).map(mode => (
++                <option key={mode} value={mode}>{t(`appearanceSettings.shell.${mode}`)}</option>
++              ))}
++            </select>
++          </SettingsRow>
++          <SettingsRow label={t('appearanceSettings.shell.size')}>
++            <div role="group" aria-label={t('appearanceSettings.shell.size')}
++              className="flex w-44 items-center justify-between rounded-lg border border-input bg-card text-foreground touch-manipulation">
++              <button type="button" className={fontButton} disabled={fontSize <= MIN_FONT}
++                aria-label={t('appearanceSettings.shell.smaller')} onClick={() => updateAppearance({ size: fontSize - 1 })}>
++                <Minus size={16} />
++              </button>
++              <button type="button" className={fontButton} aria-live="polite"
++                aria-label={t('appearanceSettings.shell.reset', { size: fontSize })}
++                title={t('appearanceSettings.shell.reset', { size: fontSize })} onClick={() => updateAppearance({ size: null })}>
++                {isDefault ? t('appearanceSettings.shell.default') : fontSize}
++              </button>
++              <button type="button" className={fontButton} disabled={fontSize >= MAX_FONT}
++                aria-label={t('appearanceSettings.shell.larger')} onClick={() => updateAppearance({ size: fontSize + 1 })}>
++                <Plus size={16} />
++              </button>
++            </div>
++          </SettingsRow>
++        </SettingsCard>
++      </SettingsSection>
++
+       <SettingsSection title={t('appearanceSettings.projectSorting.label')}>
+         <SettingsCard>
+           <SettingsRow
+diff --git a/src/components/shell/constants/constants.ts b/src/components/shell/constants/constants.ts
+index 6880b68..58592f8 100644
+--- a/src/components/shell/constants/constants.ts
++++ b/src/components/shell/constants/constants.ts
+@@ -13,7 +13,7 @@ export const PROMPT_MIN_OPTIONS = 2;
+ 
+ export const TERMINAL_OPTIONS: ITerminalOptions = {
+   cursorBlink: true,
+-  fontSize: 14,
++  minimumContrastRatio: 4.5,
+   fontFamily: 'Menlo, Monaco, "Courier New", monospace',
+   allowProposedApi: true,
+   allowTransparency: false,
+@@ -23,47 +23,23 @@ export const TERMINAL_OPTIONS: ITerminalOptions = {
+   windowsMode: false,
+   macOptionIsMeta: true,
+   macOptionClickForcesSelection: true,
+-  // Keep the runtime theme keys used by the previous JSX implementation.
+-  theme: {
+-    background: '#1e1e1e',
+-    foreground: '#d4d4d4',
+-    cursor: '#ffffff',
+-    cursorAccent: '#1e1e1e',
+-    selectionBackground: '#264f78',
+-    selectionForeground: '#ffffff',
+-    black: '#000000',
+-    red: '#cd3131',
+-    green: '#0dbc79',
+-    yellow: '#e5e510',
+-    blue: '#2472c8',
+-    magenta: '#bc3fbc',
+-    cyan: '#11a8cd',
+-    white: '#e5e5e5',
+-    brightBlack: '#666666',
+-    brightRed: '#f14c4c',
+-    brightGreen: '#23d18b',
+-    brightYellow: '#f5f543',
+-    brightBlue: '#3b8eea',
+-    brightMagenta: '#d670d6',
+-    brightCyan: '#29b8db',
+-    brightWhite: '#ffffff',
+-    extendedAnsi: [
+-      '#000000',
+-      '#800000',
+-      '#008000',
+-      '#808000',
+-      '#000080',
+-      '#800080',
+-      '#008080',
+-      '#c0c0c0',
+-      '#808080',
+-      '#ff0000',
+-      '#00ff00',
+-      '#ffff00',
+-      '#0000ff',
+-      '#ff00ff',
+-      '#00ffff',
+-      '#ffffff',
+-    ],
++};
++
++export const SHELL_THEMES = {
++  light: {
++    background: '#f7f6f3', foreground: '#242320', cursor: '#242320', cursorAccent: '#f7f6f3',
++    selectionBackground: '#bbd8fe', selectionForeground: '#101828',
++    black: '#212121', red: '#b42318', green: '#066444', yellow: '#885500',
++    blue: '#1756ac', magenta: '#963796', cyan: '#006677', white: '#e5e5e5',
++    brightBlack: '#696861', brightRed: '#be2e24', brightGreen: '#04744c', brightYellow: '#895d00',
++    brightBlue: '#1d5fc2', brightMagenta: '#a22da2', brightCyan: '#006f87', brightWhite: '#ffffff',
++  },
++  dark: {
++    background: '#141414', foreground: '#e5e5e5', cursor: '#ffffff', cursorAccent: '#141414',
++    selectionBackground: '#264f78', selectionForeground: '#ffffff',
++    black: '#000000', red: '#ef6464', green: '#0dbc79', yellow: '#e5e510',
++    blue: '#5b9bef', magenta: '#d670d6', cyan: '#11a8cd', white: '#e5e5e5',
++    brightBlack: '#929292', brightRed: '#ff7979', brightGreen: '#23d18b', brightYellow: '#f5f543',
++    brightBlue: '#76baff', brightMagenta: '#ee8aee', brightCyan: '#29b8db', brightWhite: '#ffffff',
+   },
+ };
+diff --git a/src/components/shell/hooks/useShellAppearance.ts b/src/components/shell/hooks/useShellAppearance.ts
+new file mode 100644
+index 0000000..eba0b26
+--- /dev/null
++++ b/src/components/shell/hooks/useShellAppearance.ts
+@@ -0,0 +1,54 @@
++import { useSyncExternalStore } from 'react';
++import { useTheme } from '../../../contexts/ThemeContext';
++import { SHELL_THEMES } from '../constants/constants';
++
++export type ShellTheme = 'app' | keyof typeof SHELL_THEMES;
++type Appearance = { theme: ShellTheme; size: number | null };
++
++const key = 'igemini.shell.appearance.v1';
++const listeners = new Set<() => void>();
++export const MIN_FONT = 8;
++export const MAX_FONT = 48;
++const mobile = typeof window !== 'undefined' && (/Android|iPhone|iPad|iPod/.test(navigator.userAgent) || window.matchMedia?.('(pointer: coarse)').matches);
++const defaultSize = mobile ? 16 : 14;
++
++export function clampFont(size: number) {
++  return Math.min(MAX_FONT, Math.max(MIN_FONT, Math.round(size)));
++}
++
++function read(): Appearance {
++  try {
++    const value = JSON.parse(localStorage.getItem(key) || '{}');
++    return {
++      theme: value?.theme === 'light' || value?.theme === 'dark' ? value.theme : 'app',
++      size: Number.isInteger(value?.size) && clampFont(value.size) === value.size ? value.size : null,
++    };
++  } catch {
++    return { theme: 'app', size: null };
++  }
++}
++
++let snapshot = read();
++const getSnapshot = () => snapshot;
++
++function subscribe(listener: () => void) {
++  listeners.add(listener);
++  return () => listeners.delete(listener);
++}
++
++export function updateAppearance(change: Partial<Appearance>) {
++  const next = { ...snapshot, ...change };
++  if (next.theme === snapshot.theme && next.size === snapshot.size) return;
++  snapshot = next;
++  try {
++    localStorage.setItem(key, JSON.stringify({ ...read(), ...change }));
++  } catch {}
++  listeners.forEach(listener => listener());
++}
++
++export function useShellAppearance() {
++  const { isDarkMode } = useTheme();
++  const { theme, size } = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
++  const mode = theme === 'app' ? (isDarkMode ? 'dark' : 'light') : theme;
++  return { theme, mode, palette: SHELL_THEMES[mode], fontSize: size ?? defaultSize, isDefault: size === null };
++}
+diff --git a/src/components/shell/hooks/useShellTerminal.ts b/src/components/shell/hooks/useShellTerminal.ts
+index 27274a4..9fc65f0 100644
+--- a/src/components/shell/hooks/useShellTerminal.ts
++++ b/src/components/shell/hooks/useShellTerminal.ts
+@@ -1,4 +1,4 @@
+-import { useCallback, useEffect, useRef, useState } from 'react';
++import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+ import type { MutableRefObject, RefObject } from 'react';
+ import { ClipboardAddon, type IClipboardProvider } from '@xterm/addon-clipboard';
+ import { FitAddon } from '@xterm/addon-fit';
+@@ -20,6 +20,7 @@ import {
+ } from '../utils/mobileTerminalSelection';
+ import { sendSocketMessage } from '../utils/socket';
+ import { ensureXtermFocusStyles } from '../utils/terminalStyles';
++import { updateAppearance, useShellAppearance } from './useShellAppearance';
+ import { installHistoryWheel } from '../utils/historyWheel';
+ 
+ // CLIs running inside the pty (e.g. `claude auth login`'s "press c to copy"
+@@ -111,6 +112,21 @@ export function useShellTerminal({
+   const [isInitialized, setIsInitialized] = useState(false);
+   const resizeTimeoutRef = useRef<number | null>(null);
+   const mobileSelectionRef = useRef<MobileTerminalSelectionManager | null>(null);
++  const { fontSize, palette } = useShellAppearance();
++  const appearanceRef = useRef({ fontSize, theme: palette });
++  const fitRef = useRef<(() => void) | null>(null);
++
++  useLayoutEffect(() => {
++    appearanceRef.current = { fontSize, theme: palette };
++    const terminal = terminalRef.current;
++    if (!terminal) return;
++    if (terminal.options.theme !== palette) terminal.options.theme = palette;
++    if (terminal.options.fontSize !== fontSize) {
++      terminal.options.fontSize = fontSize;
++      fitRef.current?.();
++    }
++  }, [fontSize, palette, terminalRef]);
++
+   const selectedProjectKey = selectedProject?.fullPath || selectedProject?.path || '';
+   const hasSelectedProject = Boolean(selectedProject);
+ 
+@@ -149,7 +165,7 @@ export function useShellTerminal({
+       return;
+     }
+ 
+-    const nextTerminal = new Terminal(TERMINAL_OPTIONS);
++    const nextTerminal = new Terminal({ ...TERMINAL_OPTIONS, ...appearanceRef.current });
+     installHistoryWheel(nextTerminal);
+     terminalRef.current = nextTerminal;
+ 
+@@ -176,18 +192,28 @@ export function useShellTerminal({
+       const socket = initializedSocket.current;
+       if (!socket || socket.readyState !== WebSocket.OPEN || viewing(nextTerminal) ||
+           terminalRef.current !== nextTerminal || fitAddonRef.current !== nextFitAddon) return;
++      if (!terminalContainer.clientWidth || !terminalContainer.clientHeight || controlRef.current?.mirror) return;
++      const { cols, rows } = nextTerminal;
+       nextFitAddon.fit();
++      if (cols === nextTerminal.cols && rows === nextTerminal.rows) return;
+       sendSocketMessage(socket, { type: 'resize', cols: nextTerminal.cols, rows: nextTerminal.rows,
+         ...terminalStamp(controlRef.current) });
+     };
++    fitRef.current = fitInteractive;
+     mobileSelectionRef.current = installMobileTerminalSelection(
+       nextTerminal,
+       terminalContainer,
+       {
+-        onFontSizeChange: (fontSize) => {
+-          nextTerminal.options.fontSize = fontSize;
+-
+-          fitInteractive();
++        beginZoom: () => {
++          const socket = initializedSocket.current;
++          const control = controlRef.current;
++          const mirror = viewing(nextTerminal);
++          return size => {
++            if (terminalRef.current !== nextTerminal || socket !== initializedSocket.current ||
++                control?.instanceId !== controlRef.current?.instanceId || control?.controlEpoch !== controlRef.current?.controlEpoch ||
++                mirror !== viewing(nextTerminal)) return;
++            updateAppearance({ size });
++          };
+         },
+       },
+     );
+@@ -273,6 +299,7 @@ export function useShellTerminal({
+     visibilityObserver.observe(terminalContainer, { attributes: true, attributeFilter: ['inert', 'aria-hidden'] });
+ 
+     return () => {
++      fitRef.current = null;
+       window.clearTimeout(initialFitTimer);
+       terminalContainer.removeEventListener('copy', handleTerminalCopy);
+       resizeObserver.disconnect();
+diff --git a/src/components/shell/utils/mobileTerminalSelection.ts b/src/components/shell/utils/mobileTerminalSelection.ts
+index ef20e06..41fc15b 100644
+--- a/src/components/shell/utils/mobileTerminalSelection.ts
++++ b/src/components/shell/utils/mobileTerminalSelection.ts
+@@ -1,3 +1,4 @@
++import { clampFont } from '../hooks/useShellAppearance';
+ import type { IDisposable, Terminal } from '@xterm/xterm';
+ 
+ import { copyTextToClipboard } from '../../../utils/clipboard';
+@@ -45,9 +46,6 @@ const HANDLE_SIZE_PX = 22;
+ const FINGER_OFFSET_PX = 40;
+ const CONTEXT_MENU_GAP_PX = 12;
+ const CONTEXT_MENU_EDGE_PADDING_PX = 8;
+-const ZOOM_THROTTLE_MS = 50;
+-const DEFAULT_MIN_FONT_SIZE = 8;
+-const DEFAULT_MAX_FONT_SIZE = 48;
+ // xterm scrolls the viewport 1:1 with the finger and never coasts, so we add
+ // our own inertial (fling) scrolling: track finger velocity during the drag and
+ // keep scrolling with friction after release.
+@@ -62,9 +60,7 @@ type ContextMenuItem = {
+ };
+ 
+ export type MobileTerminalSelectionOptions = {
+-  minFontSize?: number;
+-  maxFontSize?: number;
+-  onFontSizeChange?: (fontSize: number) => void;
++  beginZoom: () => (size: number) => void;
+ };
+ 
+ function isTouchSelectionEnvironment(): boolean {
+@@ -110,13 +106,15 @@ class ShellMobileSelectionCore implements MobileTerminalSelectionManager {
+   private cellDimensions: CellDimensions = { width: 0, height: 0 };
+   private isContextMenuVisible = false;
+ 
+-  private readonly minFontSize: number;
+-  private readonly maxFontSize: number;
+-  private readonly onFontSizeChange: (fontSize: number) => void;
+-  private isPinching = false;
+-  private pinchStartDistance = 0;
+-  private initialFontSize = 0;
+-  private lastZoomTime = 0;
++  private readonly zoomEvents = new AbortController();
++  private zoom: {
++    surface: HTMLElement;
++    distance: number;
++    original: number;
++    size: number;
++    cancelled: boolean;
++    commit: (size: number) => void;
++  } | null = null;
+ 
+   private viewportElement: HTMLElement | null = null;
+   private lastScrollTouchY: number | null = null;
+@@ -127,22 +125,19 @@ class ShellMobileSelectionCore implements MobileTerminalSelectionManager {
+   constructor(
+     terminal: Terminal,
+     terminalContent: HTMLElement,
+-    options: MobileTerminalSelectionOptions = {},
++    options: MobileTerminalSelectionOptions,
+   ) {
+     this.terminal = terminal;
+     this.terminalContent = terminalContent;
+     this.originalPosition = terminalContent.style.position;
+ 
+-    const minFontSize = Number(options.minFontSize) || DEFAULT_MIN_FONT_SIZE;
+-    const maxFontSize = Number(options.maxFontSize) || DEFAULT_MAX_FONT_SIZE;
+-    this.minFontSize = Math.min(minFontSize, maxFontSize);
+-    this.maxFontSize = Math.max(minFontSize, maxFontSize);
+-    this.onFontSizeChange =
+-      options.onFontSizeChange ??
+-      ((fontSize) => {
+-        this.terminal.options.fontSize = fontSize;
+-        this.terminal.refresh(0, this.terminal.rows - 1);
+-      });
++    const scope = terminalContent.parentElement || terminalContent;
++    const signal = this.zoomEvents.signal;
++    for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel'] as const) {
++      scope.addEventListener(type, event => this.handleZoom(event, options), { capture: true, passive: false, signal });
++    }
++    window.addEventListener('blur', this.cancelZoom, { signal });
++    document.addEventListener('visibilitychange', this.cancelZoom, { signal });
+ 
+     if (window.getComputedStyle(terminalContent).position === 'static') {
+       terminalContent.style.position = 'relative';
+@@ -197,8 +192,8 @@ class ShellMobileSelectionCore implements MobileTerminalSelectionManager {
+     menu.style.alignItems = 'stretch';
+     menu.style.padding = '4px';
+     menu.style.gap = '2px';
+-    menu.style.background = '#1f2937';
+-    menu.style.border = '1px solid rgba(255,255,255,0.12)';
++    menu.style.background = 'hsl(var(--popover))';
++    menu.style.border = '1px solid hsl(var(--border))';
+     menu.style.borderRadius = '10px';
+     menu.style.boxShadow = '0 6px 20px rgba(0,0,0,0.4)';
+     menu.style.pointerEvents = 'auto';
+@@ -228,7 +223,7 @@ class ShellMobileSelectionCore implements MobileTerminalSelectionManager {
+     button.style.margin = '0';
+     button.style.padding = '8px 14px';
+     button.style.background = 'transparent';
+-    button.style.color = '#f9fafb';
++    button.style.color = 'hsl(var(--popover-foreground))';
+     button.style.fontSize = '14px';
+     button.style.fontFamily = 'inherit';
+     button.style.lineHeight = '1';
+@@ -306,12 +301,6 @@ class ShellMobileSelectionCore implements MobileTerminalSelectionManager {
+     this.cancelInertia();
+     this.resetScrollTracking();
+ 
+-    if (event.touches.length === 2) {
+-      event.preventDefault();
+-      this.startPinchZoom(event);
+-      return;
+-    }
+-
+     if (event.touches.length !== 1) {
+       this.clearTapHoldTimeout();
+       return;
+@@ -333,21 +322,11 @@ class ShellMobileSelectionCore implements MobileTerminalSelectionManager {
+   };
+ 
+   private onTerminalTouchMove = (event: TouchEvent): void => {
+-    if (event.touches.length === 2 && this.isPinching) {
+-      event.preventDefault();
+-      this.handlePinchZoom(event);
+-      return;
+-    }
+-
+     if (event.touches.length !== 1) {
+       this.clearTapHoldTimeout();
+       return;
+     }
+ 
+-    if (this.isPinching) {
+-      return;
+-    }
+-
+     const touch = this.toTouchCoords(event.touches[0]);
+     const touchStart = this.touchStart;
+ 
+@@ -379,11 +358,6 @@ class ShellMobileSelectionCore implements MobileTerminalSelectionManager {
+   };
+ 
+   private onTerminalTouchEnd = (event: TouchEvent): void => {
+-    if (this.isPinching) {
+-      this.endPinchZoom();
+-      return;
+-    }
+-
+     this.clearTapHoldTimeout();
+     this.touchStart = null;
+ 
+@@ -410,10 +384,6 @@ class ShellMobileSelectionCore implements MobileTerminalSelectionManager {
+   };
+ 
+   private onTerminalTouchCancel = (): void => {
+-    if (this.isPinching) {
+-      this.endPinchZoom();
+-    }
+-
+     this.clearTapHoldTimeout();
+     this.touchStart = null;
+     this.pendingClearTouch = null;
+@@ -684,56 +654,48 @@ class ShellMobileSelectionCore implements MobileTerminalSelectionManager {
+     }
+   }
+ 
+-  private startPinchZoom(event: TouchEvent): void {
+-    if (event.touches.length !== 2) {
+-      return;
+-    }
+-
+-    this.clearTapHoldTimeout();
+-    if (this.isSelecting) {
+-      this.clearSelection();
+-    }
+-
+-    this.isPinching = true;
+-    this.initialFontSize = this.terminal.options.fontSize ?? DEFAULT_MIN_FONT_SIZE;
+-    this.pinchStartDistance = this.getTouchDistance(event.touches[0], event.touches[1]);
+-    this.lastZoomTime = 0;
+-  }
+-
+-  private handlePinchZoom(event: TouchEvent): void {
+-    if (!this.isPinching || event.touches.length !== 2 || this.pinchStartDistance <= 0) {
+-      return;
+-    }
+-
+-    const now = Date.now();
+-    if (now - this.lastZoomTime < ZOOM_THROTTLE_MS) {
+-      return;
+-    }
+-    this.lastZoomTime = now;
+-
+-    const currentDistance = this.getTouchDistance(event.touches[0], event.touches[1]);
+-    const scale = currentDistance / this.pinchStartDistance;
+-    const nextFontSize = clamp(
+-      Math.round(this.initialFontSize * scale),
+-      this.minFontSize,
+-      this.maxFontSize,
+-    );
++  private cancelZoom = () => {
++    if (!this.zoom) return;
++    this.zoom.surface.style.removeProperty('transform');
++    this.zoom = null;
++  };
+ 
+-    if (nextFontSize !== this.terminal.options.fontSize) {
+-      this.onFontSizeChange(nextFontSize);
++  private handleZoom(event: TouchEvent, options: MobileTerminalSelectionOptions) {
++    const touches = event.touches;
++    if (event.type === 'touchstart' && touches.length === 1) this.cancelZoom();
++    const distance = touches.length === 2
++      ? Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY) : 0;
++    if (!this.zoom) {
++      if (event.type !== 'touchstart' || touches.length !== 2 || this.isHandleDragging) return;
++      if (!(event.target instanceof Element)) return;
++      const surface = event.target.closest<HTMLElement>('.xterm, [data-terminal-reader]');
++      if (!surface || !Array.from(touches).every(point => surface.contains(point.target as Node))) return;
++      const original = this.terminal.options.fontSize;
++      if (!original || distance < 1) return;
++      this.cancelInertia();
++      this.resetScrollTracking();
++      this.onTerminalTouchCancel();
++      if (this.isSelecting) this.clearSelection();
++      this.zoom = { surface, distance, original, size: original, cancelled: false, commit: options.beginZoom() };
++    }
++    if (event.cancelable) event.preventDefault();
++    event.stopPropagation();
++    const zoom = this.zoom;
++    if (event.type === 'touchcancel' || !zoom.surface.isConnected || touches.length > 2) {
++      zoom.cancelled = true;
++      zoom.surface.style.removeProperty('transform');
++    }
++    if (!touches.length) {
++      this.cancelZoom();
++      if (!zoom.cancelled && zoom.original === this.terminal.options.fontSize && zoom.size !== zoom.original) {
++        zoom.commit(zoom.size);
++      }
++    } else if (!zoom.cancelled && event.type === 'touchmove' && touches.length === 2) {
++      zoom.size = clampFont(zoom.original * distance / zoom.distance);
++      zoom.surface.style.transform = 'scale(' + zoom.size / zoom.original + ')';
+     }
+   }
+ 
+-  private endPinchZoom(): void {
+-    this.isPinching = false;
+-    this.pinchStartDistance = 0;
+-    this.initialFontSize = 0;
+-  }
+-
+-  private getTouchDistance(first: Touch, second: Touch): number {
+-    return Math.hypot(second.clientX - first.clientX, second.clientY - first.clientY);
+-  }
+-
+   private getViewportElement(): HTMLElement | null {
+     if (this.viewportElement?.isConnected) {
+       return this.viewportElement;
+@@ -768,7 +730,7 @@ class ShellMobileSelectionCore implements MobileTerminalSelectionManager {
+   }
+ 
+   private maybeStartInertia(): void {
+-    if (this.isSelecting || this.isHandleDragging || this.isPinching) {
++    if (this.isSelecting || this.isHandleDragging || this.zoom) {
+       return;
+     }
+ 
+@@ -1025,6 +987,8 @@ class ShellMobileSelectionCore implements MobileTerminalSelectionManager {
+     }
+ 
+     this.isDestroyed = true;
++    this.zoomEvents.abort();
++    this.cancelZoom();
+     this.clearTapHoldTimeout();
+     this.cancelInertia();
+ 
+@@ -1058,7 +1022,7 @@ class ShellMobileSelectionCore implements MobileTerminalSelectionManager {
+ export function installMobileTerminalSelection(
+   terminal: Terminal,
+   terminalContent: HTMLElement,
+-  options: MobileTerminalSelectionOptions = {},
++  options: MobileTerminalSelectionOptions,
+ ): MobileTerminalSelectionManager | null {
+   if (!isTouchSelectionEnvironment() || !terminal.element) {
+     return null;
+diff --git a/src/components/shell/view/Shell.tsx b/src/components/shell/view/Shell.tsx
+index 3c5c5ab..200fc28 100644
+--- a/src/components/shell/view/Shell.tsx
++++ b/src/components/shell/view/Shell.tsx
+@@ -1,3 +1,4 @@
++import { useShellAppearance } from '../hooks/useShellAppearance';
+ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+ import { useTranslation } from 'react-i18next';
+ 
+@@ -51,6 +52,7 @@ export default function Shell({
+   isActive = true,
+ }: ShellProps) {
+   const { t } = useTranslation('chat');
++  const { mode, fontSize } = useShellAppearance();
+   const [isRestarting, setIsRestarting] = useState(false);
+   const [cliPromptOptions, setCliPromptOptions] = useState<CliPromptOption[] | null>(null);
+   const promptCheckTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+@@ -308,7 +310,7 @@ export default function Shell({
+   if (minimal) {
+     return (
+       <>
+-        <ShellMinimalView terminalContainerRef={terminalContainerRef} />
++        <ShellMinimalView mode={mode} terminalContainerRef={terminalContainerRef} />
+         <TerminalShortcutsPanel
+           sendInput={sendInput}
+           pasteClipboard={pasteClipboard}
+@@ -342,12 +344,13 @@ export default function Shell({
+   const overlayDescription = overlayMode === 'connecting' ? connectingDescription : readyDescription;
+ 
+   return (
+-    <div className="dark flex h-full w-full flex-col bg-gray-900">
++    <div data-shell-theme={mode} className="flex h-full w-full flex-col bg-background text-foreground"
++      style={{ '--shell-font-size': fontSize + 'px' } as React.CSSProperties}>
+       <ShellHeader
+         compact={Boolean(takeover)}
+         roundAction={takeover || stopping ? <>
+           {takeover && state && <button type="button" key={JSON.stringify([state.controlEpoch, state.roundId])}
+-            className="inline-flex h-8 shrink-0 items-center rounded-md border border-gray-600 px-2 text-xs font-medium text-gray-100 hover:bg-gray-700 disabled:opacity-60"
++            className="inline-flex h-8 shrink-0 items-center rounded-md border border-border px-2 text-xs font-medium text-foreground hover:bg-accent disabled:opacity-60"
+             disabled={!shown || view.pending || !view.synced}
+             onClick={() => void round.control('round.takeover', { roundId: state.roundId, controlEpoch: state.controlEpoch })}>
+             {t('round.takeControl')}
+@@ -357,7 +360,7 @@ export default function Shell({
+             {t(takeover ? 'round.stopShort' : 'round.stop')}
+           </button>}
+         </> : undefined}
+-        history={sessionId ? <ShellHistory messages={store.getMessages(sessionId)} older={store.getSessionSlot(sessionId)?.hasMore ? () => store.fetchMore(sessionId) : undefined} /> : undefined}
++        history={sessionId ? <ShellHistory mode={mode} fontSize={fontSize} messages={store.getMessages(sessionId)} older={store.getSessionSlot(sessionId)?.hasMore ? () => store.fetchMore(sessionId) : undefined} /> : undefined}
+         isConnected={isConnected}
+         isInitialized={isInitialized}
+         isRestarting={isRestarting}
+@@ -375,8 +378,8 @@ export default function Shell({
+         disableRestart={isRestarting || !isInitialized || Boolean(sessionId && !round.canStart())}
+       />
+ 
+-      {!following && replayTruncated && <p role="status" className="bg-gray-900 px-3 text-sm text-gray-200">{t('round.terminalRecent', { defaultValue: 'Only the most recent terminal output was restored.' })}</p>}
+-      {!following && replayError && <p role="alert" className="bg-gray-900 px-3 text-sm text-gray-200">{t(replayError, { defaultValue: replayError })}</p>}
++      {!following && replayTruncated && <p role="status" className="bg-background px-3 text-sm text-foreground">{t('round.terminalRecent', { defaultValue: 'Only the most recent terminal output was restored.' })}</p>}
++      {!following && replayError && <p role="alert" className="bg-background px-3 text-sm text-foreground">{t(replayError, { defaultValue: replayError })}</p>}
+       {sessionId && <>
+         <RoundControls showStop={false} round={round} session={selectedSession} project={selectedProject} />
+         {!shared && <ShellPeerTurn key={sessionId} round={round} messages={store.getSessionSlot(sessionId)?.serverMessages ?? []} />}
+@@ -407,7 +410,7 @@ export default function Shell({
+         {cliPromptOptions && isConnected && !terminalReadOnly && (
+           <div
+             key={shared ? JSON.stringify([control?.controlEpoch, control?.roundId, control?.questionId]) : undefined}
+-            className="absolute inset-x-0 bottom-0 z-10 border-t border-gray-700/80 bg-gray-800/95 px-3 py-2 backdrop-blur-sm md:hidden"
++            className="absolute inset-x-0 bottom-0 z-10 border-t border-border/80 bg-card/95 px-3 py-2 backdrop-blur-sm md:hidden"
+             onMouseDown={(e) => e.preventDefault()}
+           >
+             <div className="flex flex-wrap items-center gap-2">
+@@ -431,7 +434,7 @@ export default function Shell({
+                   sendInput('\x1b');
+                   setCliPromptOptions(null);
+                 }}
+-                className="rounded bg-gray-700 px-3 py-1.5 text-xs font-medium text-gray-200 transition-colors hover:bg-gray-600"
++                className="rounded bg-secondary px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+               >
+                 Esc
+               </button>
+diff --git a/src/components/shell/view/subcomponents/ShellConnectionOverlay.tsx b/src/components/shell/view/subcomponents/ShellConnectionOverlay.tsx
+index b0bacb9..8bb84fa 100644
+--- a/src/components/shell/view/subcomponents/ShellConnectionOverlay.tsx
++++ b/src/components/shell/view/subcomponents/ShellConnectionOverlay.tsx
+@@ -21,9 +21,9 @@ export default function ShellConnectionOverlay({
+ }: ShellConnectionOverlayProps) {
+   if (mode === 'loading') {
+     return (
+-      <div className="absolute inset-0 z-20 flex items-center justify-center bg-gray-950/90">
+-        <div className="inline-flex items-center gap-2 text-sm font-medium text-gray-100">
+-          <Loader2 className="h-4 w-4 animate-spin text-blue-300" aria-hidden="true" />
++      <div className="absolute inset-0 z-20 flex items-center justify-center bg-background/90">
++        <div className="inline-flex items-center gap-2 text-sm font-medium text-foreground">
++          <Loader2 className="h-4 w-4 animate-spin text-primary" aria-hidden="true" />
+           <span>{loadingLabel}</span>
+         </div>
+       </div>
+@@ -32,31 +32,31 @@ export default function ShellConnectionOverlay({
+ 
+   if (mode === 'connect') {
+     return (
+-      <div className="absolute inset-0 z-20 flex items-center justify-center bg-gray-950/90 p-6">
++      <div className="absolute inset-0 z-20 flex items-center justify-center bg-background/90 p-6">
+         <div className="flex w-full max-w-md flex-col items-center gap-3 text-center">
+           <button
+             type="button"
+             onClick={onConnect}
+-            className="pointer-events-auto inline-flex min-h-12 w-full max-w-xs cursor-pointer items-center justify-center gap-2 rounded-md bg-emerald-600 px-5 py-3 text-base font-semibold text-white shadow-lg shadow-emerald-950/30 transition-colors hover:bg-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-300 focus:ring-offset-2 focus:ring-offset-gray-950 active:bg-emerald-700"
++            className="pointer-events-auto inline-flex min-h-12 w-full max-w-xs cursor-pointer items-center justify-center gap-2 rounded-md bg-emerald-600 px-5 py-3 text-base font-semibold text-white shadow-lg shadow-emerald-950/30 transition-colors hover:bg-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-300 focus:ring-offset-2 focus:ring-offset-background active:bg-emerald-700"
+             title={connectTitle}
+           >
+             <RotateCcw className="h-4 w-4" aria-hidden="true" />
+             <span className="min-w-0 truncate">{connectLabel}</span>
+           </button>
+-          <p className="max-w-md break-words px-2 text-sm leading-6 text-gray-300">{description}</p>
++          <p className="max-w-md break-words px-2 text-sm leading-6 text-foreground">{description}</p>
+         </div>
+       </div>
+     );
+   }
+ 
+   return (
+-    <div className="absolute inset-0 z-20 flex items-center justify-center bg-gray-950/90 p-6">
++    <div className="absolute inset-0 z-20 flex items-center justify-center bg-background/90 p-6">
+       <div className="flex w-full max-w-md flex-col items-center gap-3 text-center">
+-        <div className="flex items-center justify-center gap-3 text-yellow-300">
++        <div className="flex items-center justify-center gap-3 text-primary">
+           <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+           <span className="text-base font-medium">{connectingLabel}</span>
+         </div>
+-        <p className="max-w-md break-words px-2 text-sm leading-6 text-gray-300">{description}</p>
++        <p className="max-w-md break-words px-2 text-sm leading-6 text-foreground">{description}</p>
+       </div>
+     </div>
+   );
+diff --git a/src/components/shell/view/subcomponents/ShellHeader.tsx b/src/components/shell/view/subcomponents/ShellHeader.tsx
+index ea387b4..429ba73 100644
+--- a/src/components/shell/view/subcomponents/ShellHeader.tsx
++++ b/src/components/shell/view/subcomponents/ShellHeader.tsx
+@@ -43,20 +43,20 @@ export default function ShellHeader({
+   compact,
+ }: ShellHeaderProps) {
+   return (
+-    <div className="flex-shrink-0 border-b border-gray-700 bg-gray-800 px-4 py-2">
++    <div className="flex-shrink-0 border-b border-border bg-card px-4 py-2">
+       <div className={compact ? 'flex items-center gap-1' : 'flex flex-wrap items-center justify-between gap-x-2 gap-y-1'}>
+         <div className={compact ? 'flex min-w-0 items-center space-x-2 overflow-hidden whitespace-nowrap' : 'flex items-center space-x-2'}>
+           <div className={`h-2 w-2 rounded-full ${isConnected ? 'bg-green-500' : 'bg-red-500'}`} />
+ 
+           {hasSession && sessionDisplayNameShort && (
+-            <span className="text-xs text-blue-300">({sessionDisplayNameShort}...)</span>
++            <span className="text-xs text-primary">({sessionDisplayNameShort}...)</span>
+           )}
+ 
+-          {!hasSession && <span className="text-xs text-gray-400">{statusNewSessionText}</span>}
++          {!hasSession && <span className="text-xs text-muted-foreground">{statusNewSessionText}</span>}
+ 
+-          {!isInitialized && <span className="text-xs text-yellow-400">{statusInitializingText}</span>}
++          {!isInitialized && <span className="text-xs text-primary">{statusInitializingText}</span>}
+ 
+-          {isRestarting && <span className="text-xs text-blue-400">{statusRestartingText}</span>}
++          {isRestarting && <span className="text-xs text-primary">{statusRestartingText}</span>}
+         </div>
+ 
+         <div className={compact ? 'ml-auto flex shrink-0 items-center gap-1' : 'ml-auto flex flex-wrap items-center justify-end gap-2'}>
+@@ -66,7 +66,7 @@ export default function ShellHeader({
+             <button
+               type="button"
+               onClick={onDisconnect}
+-              className={`inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-gray-800 ${roundAction ? 'border border-gray-600 text-gray-200 hover:bg-gray-700 focus:ring-gray-400' : 'bg-red-600 text-white hover:bg-red-700 focus:ring-red-400/70'}`}
++              className={`inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-background ${roundAction ? 'border border-border text-foreground hover:bg-accent focus:ring-gray-400' : 'bg-red-600 text-white hover:bg-red-700 focus:ring-red-400/70'}`}
+               title={disconnectTitle}
+               aria-label={compact ? disconnectLabel : undefined}
+             >
+@@ -79,7 +79,7 @@ export default function ShellHeader({
+             type="button"
+             onClick={onRestart}
+             disabled={disableRestart}
+-            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-gray-600/80 bg-gray-700/70 px-3 text-xs font-medium text-gray-100 transition-colors hover:border-blue-400/70 hover:bg-blue-600/80 hover:text-white focus:outline-none focus:ring-2 focus:ring-blue-400/70 focus:ring-offset-2 focus:ring-offset-gray-800 disabled:cursor-not-allowed disabled:border-transparent disabled:bg-transparent disabled:text-gray-500 disabled:opacity-60"
++            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border/80 bg-secondary/70 px-3 text-xs font-medium text-foreground transition-colors hover:border-blue-400/70 hover:bg-blue-600/80 hover:text-white focus:outline-none focus:ring-2 focus:ring-blue-400/70 focus:ring-offset-2 focus:ring-offset-background disabled:cursor-not-allowed disabled:border-transparent disabled:bg-transparent disabled:text-muted-foreground disabled:opacity-60"
+             title={restartTitle}
+             aria-label={compact ? restartLabel : undefined}
+           >
+diff --git a/src/components/shell/view/subcomponents/ShellMinimalView.tsx b/src/components/shell/view/subcomponents/ShellMinimalView.tsx
+index 12cccd8..41074d9 100644
+--- a/src/components/shell/view/subcomponents/ShellMinimalView.tsx
++++ b/src/components/shell/view/subcomponents/ShellMinimalView.tsx
+@@ -1,14 +1,16 @@
+ import type { RefObject } from 'react';
+ 
+ type ShellMinimalViewProps = {
++  mode: 'dark' | 'light';
+   terminalContainerRef: RefObject<HTMLDivElement>;
+ };
+ 
+ export default function ShellMinimalView({
++  mode,
+   terminalContainerRef,
+ }: ShellMinimalViewProps) {
+   return (
+-    <div className="relative h-full w-full bg-gray-900">
++    <div data-shell-theme={mode} className="relative h-full w-full bg-background">
+       <div
+         ref={terminalContainerRef}
+         className="h-full w-full focus:outline-none"
+diff --git a/src/components/shell/view/subcomponents/TerminalReader.tsx b/src/components/shell/view/subcomponents/TerminalReader.tsx
+index 3f72f33..f0be30f 100644
+--- a/src/components/shell/view/subcomponents/TerminalReader.tsx
++++ b/src/components/shell/view/subcomponents/TerminalReader.tsx
+@@ -1,35 +1,51 @@
+ import type { IBufferCell, IBufferLine, IMarker, Terminal } from '@xterm/xterm';
+ import { useLayoutEffect, useRef } from 'react';
+ 
+-import { TERMINAL_OPTIONS } from '../../constants/constants';
++import { useShellAppearance } from '../../hooks/useShellAppearance';
++import { readingPosition } from '../../../session-rounds/ShellHistory';
+ import { readerHistory } from '../../../session-rounds/terminalReplay';
+ 
+-const theme = TERMINAL_OPTIONS.theme!;
+-const palette = [
++type Palette = ReturnType<typeof useShellAppearance>['palette'];
++const colors = (theme: Palette) => [
+   theme.black, theme.red, theme.green, theme.yellow, theme.blue, theme.magenta, theme.cyan, theme.white,
+   theme.brightBlack, theme.brightRed, theme.brightGreen, theme.brightYellow,
+   theme.brightBlue, theme.brightMagenta, theme.brightCyan, theme.brightWhite,
+ ];
+ const levels = [0, 95, 135, 175, 215, 255];
+ 
+-function color(value: number, rgb: boolean) {
++function color(value: number, rgb: boolean, palette: string[]) {
+   if (rgb) return '#' + value.toString(16).padStart(6, '0');
+   if (value < 16) return palette[value];
+   if (value >= 232) {
+     const grey = 8 + (value - 232) * 10;
+-    return `rgb(${grey},${grey},${grey})`;
++    return '#' + grey.toString(16).padStart(2, '0').repeat(3);
+   }
+   const cube = value - 16;
+-  return `rgb(${levels[Math.floor(cube / 36)]},${levels[Math.floor(cube / 6) % 6]},${levels[cube % 6]})`;
++  return '#' + [Math.floor(cube / 36), Math.floor(cube / 6) % 6, cube % 6]
++    .map(index => levels[index].toString(16).padStart(2, '0')).join('');
+ }
+ 
+-function style(cell: IBufferCell) {
++const luminance = Array.from({ length: 256 }, (_, channel) => {
++  const value = channel / 255;
++  return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
++});
++
++function brightness(hex: string) {
++  const rgb = parseInt(hex.slice(1), 16);
++  return 0.05 + 0.2126 * luminance[rgb >> 16] + 0.7152 * luminance[(rgb >> 8) & 255] + 0.0722 * luminance[rgb & 255];
++}
++
++function style(cell: IBufferCell, theme: Palette, palette: string[]) {
+   if (cell.isAttributeDefault()) return '';
+-  const foreground = cell.isFgDefault() ? theme.foreground : color(cell.getFgColor(), cell.isFgRGB());
+-  const background = cell.isBgDefault() ? theme.background : color(cell.getBgColor(), cell.isBgRGB());
++  let foreground = cell.isFgDefault() ? theme.foreground : color(cell.getFgColor(), cell.isFgRGB(), palette);
++  let background = cell.isBgDefault() ? theme.background : color(cell.getBgColor(), cell.isBgRGB(), palette);
++  if (cell.isInverse()) [foreground, background] = [background, foreground];
++  const base = brightness(background);
++  const ratio = brightness(foreground) / base;
++  if (ratio < 4.5 && ratio > 1 / 4.5) foreground = base > 0.225 ? '#000000' : '#ffffff';
+   return [
+-    'color:' + (cell.isInverse() ? background : foreground),
+-    'background-color:' + (cell.isInverse() ? foreground : background),
++    'color:' + foreground,
++    'background-color:' + background,
+     cell.isBold() && 'font-weight:bold',
+     cell.isItalic() && 'font-style:italic',
+     cell.isDim() && 'opacity:0.6',
+@@ -38,7 +54,7 @@ function style(cell: IBufferCell) {
+   ].filter(Boolean).join(';');
+ }
+ 
+-function renderRow(line: IBufferLine, cell: IBufferCell, columns: number, continued: boolean, skipIndent: boolean, cursor: number) {
++function renderRow(theme: Palette, palette: string[], line: IBufferLine, cell: IBufferCell, columns: number, continued: boolean, skipIndent: boolean, cursor: number) {
+   const row = document.createElement('span');
+   let end = Math.min(columns, line.length);
+   while (end && line.getCell(end - 1, cell) && !cell.getChars() && cell.getWidth()) end--;
+@@ -58,7 +74,7 @@ function renderRow(line: IBufferLine, cell: IBufferCell, columns: number, contin
+   };
+   for (let column = skipIndent ? 2 : 0; column < end; column++) {
+     if (!line.getCell(column, cell) || !cell.getWidth()) continue;
+-    const next = style(cell) + (column === cursor ? ';box-shadow:inset 2px 0 currentColor' : '');
++    const next = style(cell, theme, palette) + (column === cursor ? ';box-shadow:inset 2px 0 currentColor' : '');
+     if (next !== css) {
+       flush();
+       css = next;
+@@ -87,7 +103,7 @@ function continuation(previous: IBufferLine | undefined, line: IBufferLine | und
+   return true;
+ }
+ 
+-function formatTables(rows: HTMLElement[]) {
++function formatTables(rows: HTMLElement[], theme: Palette) {
+   let start = -1;
+   let columns = 0;
+   let records: string[][] = [];
+@@ -130,7 +146,9 @@ function formatTables(rows: HTMLElement[]) {
+   }
+ }
+ 
+-function observeScreen(terminal: Terminal, reader: HTMLElement) {
++function observeScreen(terminal: Terminal, reader: HTMLElement, currentTheme: { current: Palette }) {
++  let theme = currentTheme.current;
++  let palette = colors(theme);
+   const page = 128;
+   const history = readerHistory(terminal);
+   let marker: IMarker | undefined;
+@@ -144,6 +162,11 @@ function observeScreen(terminal: Terminal, reader: HTMLElement) {
+ 
+   function paint(older = false, restored = false) {
+     if (history.loading) return;
++    const recolor = theme !== currentTheme.current;
++    if (recolor) {
++      theme = currentTheme.current;
++      palette = colors(theme);
++    }
+     const reveal = restored ? revealOnRestore : older && !canScroll();
+     if (restored) revealOnRestore = false;
+     const buffer = terminal.buffer.active;
+@@ -174,7 +197,7 @@ function observeScreen(terminal: Terminal, reader: HTMLElement) {
+       const next = index + 1 < end ? buffer.getLine(index + 1) : undefined;
+       const join = normal && continuation(line, next, terminal.cols);
+       const skip = normal && index > start && continuation(buffer.getLine(index - 1), line, terminal.cols);
+-      const row = renderRow(line, cell, terminal.cols, Boolean(next?.isWrapped), skip, index === cursorRow ? buffer.cursorX : -1);
++      const row = renderRow(theme, palette, line, cell, terminal.cols, Boolean(next?.isWrapped), skip, index === cursorRow ? buffer.cursorX : -1);
+       if (/^\s*[─━═]{8,}\s*$/u.test(row.textContent || '')) {
+         row.style.cssText = 'display:block;overflow:hidden;white-space:pre;max-width:100%';
+       } else if (next && !next.isWrapped) {
+@@ -192,7 +215,7 @@ function observeScreen(terminal: Terminal, reader: HTMLElement) {
+     }
+ 
+     const stable = normal && marker && !marker.isDisposed ? Math.min(marker.line, buffer.baseY) : start;
+-    let changed = trim ? start : Math.max(start, Math.min(stable - 1, start + reader.childElementCount));
++    let changed = trim || recolor ? start : Math.max(start, Math.min(stable - 1, start + reader.childElementCount));
+     while (changed > start) {
+       const text = buffer.getLine(changed)?.translateToString(true).trim() || '';
+       if (!tableEdge.test(text) && !tableLine.test(text)) break;
+@@ -200,7 +223,7 @@ function observeScreen(terminal: Terminal, reader: HTMLElement) {
+     }
+     const renderRange = (first: number, last: number) => {
+       const rows = Array.from({length:last - first}, (_, offset) => rowAt(first + offset));
+-      if (normal) formatTables(rows);
++      if (normal) formatTables(rows, theme);
+       for (let index = first; index < last; index++) {
+         const row = rows[index - first];
+         const previous = reader.children.item(index - start);
+@@ -319,11 +342,24 @@ function observeScreen(terminal: Terminal, reader: HTMLElement) {
+ 
+ export default function TerminalReader({ terminal }: { terminal: Terminal }) {
+   const readerRef = useRef<HTMLDivElement>(null);
++  const { palette: theme, fontSize } = useShellAppearance();
++  const currentTheme = useRef(theme);
++  useLayoutEffect(() => {
++    currentTheme.current = theme;
++    readerHistory(terminal).schedule?.();
++  }, [terminal, theme]);
++  useLayoutEffect(() => {
++    const reader = readerRef.current;
++    if (!reader) return;
++    const anchor = readingPosition(reader);
++    reader.style.fontSize = fontSize + 'px';
++    reader.scrollTop = anchor ? anchor.element.offsetTop - anchor.offset : reader.scrollHeight;
++  }, [fontSize]);
+   useLayoutEffect(() => {
+-    if (readerRef.current) return observeScreen(terminal, readerRef.current);
++    if (readerRef.current) return observeScreen(terminal, readerRef.current, currentTheme);
+   }, [terminal]);
+   return <div ref={readerRef} data-terminal-reader="" tabIndex={0}
+     className="absolute inset-2 select-text overflow-y-auto overscroll-x-contain overscroll-y-none whitespace-pre-wrap [overflow-wrap:anywhere] focus:outline-none"
+     style={{ color: theme.foreground, backgroundColor: theme.background, fontFamily: terminal.options.fontFamily,
+-      fontSize: terminal.options.fontSize, lineHeight: 1.3, overflowAnchor: 'none' }} />;
++      lineHeight: 1.3, overflowAnchor: 'none' }} />;
+ }
+diff --git a/src/components/shell/view/subcomponents/TerminalShortcutsPanel.tsx b/src/components/shell/view/subcomponents/TerminalShortcutsPanel.tsx
+index 1289b4f..49b0673 100644
+--- a/src/components/shell/view/subcomponents/TerminalShortcutsPanel.tsx
++++ b/src/components/shell/view/subcomponents/TerminalShortcutsPanel.tsx
+@@ -47,11 +47,11 @@ type TerminalShortcutsPanelProps = {
+ const preventFocusSteal = (e: React.PointerEvent) => e.preventDefault();
+ 
+ const KEY_BTN =
+-  'shrink-0 rounded-md border border-gray-600 bg-gray-700 px-2.5 py-1.5 text-xs font-medium text-gray-100 transition-colors select-none active:bg-blue-600 active:text-white active:border-blue-600 disabled:cursor-not-allowed disabled:opacity-40';
++  'shrink-0 rounded-md border border-border bg-secondary px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors select-none active:bg-blue-600 active:text-white active:border-blue-600 disabled:cursor-not-allowed disabled:opacity-40';
+ const KEY_BTN_ACTIVE =
+   'shrink-0 rounded-md border border-blue-500 bg-blue-600 px-2.5 py-1.5 text-xs font-medium text-white transition-colors select-none disabled:cursor-not-allowed disabled:opacity-40';
+ const ICON_BTN =
+-  'shrink-0 rounded-md border border-gray-600 bg-gray-700 p-1.5 text-gray-100 transition-colors select-none active:bg-blue-600 active:text-white active:border-blue-600 disabled:cursor-not-allowed disabled:opacity-40';
++  'shrink-0 rounded-md border border-border bg-secondary p-1.5 text-foreground transition-colors select-none active:bg-blue-600 active:text-white active:border-blue-600 disabled:cursor-not-allowed disabled:opacity-40';
+ 
+ export default function TerminalShortcutsPanel({
+   sendInput,
+@@ -90,7 +90,7 @@ export default function TerminalShortcutsPanel({
+ 
+   return (
+     <div className={`pointer-events-none fixed inset-x-0 ${bottomOffset} z-20 px-2 md:hidden`}>
+-      <div className="pointer-events-auto flex items-center gap-1 overflow-x-auto rounded-lg border border-gray-700/80 bg-gray-900/95 px-1.5 py-1.5 shadow-lg backdrop-blur-sm [-webkit-overflow-scrolling:touch] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
++      <div className="pointer-events-auto flex items-center gap-1 overflow-x-auto rounded-lg border border-border/80 bg-background/95 px-1.5 py-1.5 shadow-lg backdrop-blur-sm [-webkit-overflow-scrolling:touch] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+         <button
+           type="button"
+           onPointerDown={preventFocusSteal}
+diff --git a/src/i18n/locales/de/settings.json b/src/i18n/locales/de/settings.json
+index 8fc12d3..57bb7de 100644
+--- a/src/i18n/locales/de/settings.json
++++ b/src/i18n/locales/de/settings.json
+@@ -121,6 +121,17 @@
+     }
+   },
+   "appearanceSettings": {
++    "shell": {
++      "theme": "Design",
++      "app": "Wie App",
++      "light": "Hell",
++      "dark": "Dunkel",
++      "size": "Textgröße",
++      "smaller": "Text verkleinern",
++      "larger": "Text vergrößern",
++      "reset": "{{size}} px · Zurücksetzen",
++      "default": "Standard"
++    },
+     "darkMode": {
+       "label": "Darkmode",
+       "description": "Zwischen hellem und dunklem Design wechseln"
+diff --git a/src/i18n/locales/en/settings.json b/src/i18n/locales/en/settings.json
+index 2d91d46..1529f32 100644
+--- a/src/i18n/locales/en/settings.json
++++ b/src/i18n/locales/en/settings.json
+@@ -147,6 +147,17 @@
+     }
+   },
+   "appearanceSettings": {
++    "shell": {
++      "theme": "Theme",
++      "app": "Follow app",
++      "light": "Light",
++      "dark": "Dark",
++      "size": "Text size",
++      "smaller": "Smaller text",
++      "larger": "Larger text",
++      "reset": "{{size}} px · Reset to default",
++      "default": "Default"
++    },
+     "darkMode": {
+       "label": "Dark Mode",
+       "description": "Toggle between light and dark themes"
+diff --git a/src/i18n/locales/fr/settings.json b/src/i18n/locales/fr/settings.json
+index 49f1e3c..9fea609 100644
+--- a/src/i18n/locales/fr/settings.json
++++ b/src/i18n/locales/fr/settings.json
+@@ -121,6 +121,17 @@
+     }
+   },
+   "appearanceSettings": {
++    "shell": {
++      "theme": "Thème",
++      "app": "Comme l’app",
++      "light": "Clair",
++      "dark": "Sombre",
++      "size": "Taille du texte",
++      "smaller": "Réduire le texte",
++      "larger": "Agrandir le texte",
++      "reset": "{{size}} px · Réinitialiser",
++      "default": "Défaut"
++    },
+     "darkMode": {
+       "label": "Mode sombre",
+       "description": "Basculer entre les thèmes clair et sombre"
+diff --git a/src/i18n/locales/it/settings.json b/src/i18n/locales/it/settings.json
+index f16eb5b..049a1c0 100644
+--- a/src/i18n/locales/it/settings.json
++++ b/src/i18n/locales/it/settings.json
+@@ -121,6 +121,17 @@
+     }
+   },
+   "appearanceSettings": {
++    "shell": {
++      "theme": "Tema",
++      "app": "Come l’app",
++      "light": "Chiaro",
++      "dark": "Scuro",
++      "size": "Dimensione testo",
++      "smaller": "Riduci testo",
++      "larger": "Ingrandisci testo",
++      "reset": "{{size}} px · Ripristina",
++      "default": "Standard"
++    },
+     "darkMode": {
+       "label": "Modalità scura",
+       "description": "Alterna tra tema chiaro e scuro"
+diff --git a/src/i18n/locales/ja/settings.json b/src/i18n/locales/ja/settings.json
+index cf2badf..99ec6c1 100644
+--- a/src/i18n/locales/ja/settings.json
++++ b/src/i18n/locales/ja/settings.json
+@@ -121,6 +121,17 @@
+     }
+   },
+   "appearanceSettings": {
++    "shell": {
++      "theme": "テーマ",
++      "app": "アプリに合わせる",
++      "light": "ライト",
++      "dark": "ダーク",
++      "size": "文字サイズ",
++      "smaller": "文字を小さく",
++      "larger": "文字を大きく",
++      "reset": "{{size}} px · 既定に戻す",
++      "default": "既定"
++    },
+     "darkMode": {
+       "label": "ダークモード",
+       "description": "ライトテーマとダークテーマを切り替えます"
+diff --git a/src/i18n/locales/ko/settings.json b/src/i18n/locales/ko/settings.json
+index 1771867..59a2d2f 100644
+--- a/src/i18n/locales/ko/settings.json
++++ b/src/i18n/locales/ko/settings.json
+@@ -121,6 +121,17 @@
+     }
+   },
+   "appearanceSettings": {
++    "shell": {
++      "theme": "테마",
++      "app": "앱 설정 따르기",
++      "light": "라이트",
++      "dark": "다크",
++      "size": "글자 크기",
++      "smaller": "글자 작게",
++      "larger": "글자 크게",
++      "reset": "{{size}} px · 기본값으로 재설정",
++      "default": "기본값"
++    },
+     "darkMode": {
+       "label": "다크 모드",
+       "description": "라이트/다크 테마 전환"
+diff --git a/src/i18n/locales/ru/settings.json b/src/i18n/locales/ru/settings.json
+index 396915c..ada57e4 100644
+--- a/src/i18n/locales/ru/settings.json
++++ b/src/i18n/locales/ru/settings.json
+@@ -121,6 +121,17 @@
+     }
+   },
+   "appearanceSettings": {
++    "shell": {
++      "theme": "Тема",
++      "app": "Как в приложении",
++      "light": "Светлая",
++      "dark": "Тёмная",
++      "size": "Размер текста",
++      "smaller": "Уменьшить текст",
++      "larger": "Увеличить текст",
++      "reset": "{{size}} пкс · Сбросить размер",
++      "default": "Сброс"
++    },
+     "darkMode": {
+       "label": "Темная тема",
+       "description": "Переключение между светлой и темной темами"
+diff --git a/src/i18n/locales/tr/settings.json b/src/i18n/locales/tr/settings.json
+index cf9a310..ae8ad2b 100644
+--- a/src/i18n/locales/tr/settings.json
++++ b/src/i18n/locales/tr/settings.json
+@@ -122,6 +122,17 @@
+     }
+   },
+   "appearanceSettings": {
++    "shell": {
++      "theme": "Tema",
++      "app": "Uygulama gibi",
++      "light": "Açık",
++      "dark": "Koyu",
++      "size": "Metin boyutu",
++      "smaller": "Metni küçült",
++      "larger": "Metni büyüt",
++      "reset": "{{size}} px · Sıfırla",
++      "default": "Varsayılan"
++    },
+     "darkMode": {
+       "label": "Koyu Mod",
+       "description": "Açık ve koyu temalar arasında geçiş yap"
+diff --git a/src/i18n/locales/zh-CN/settings.json b/src/i18n/locales/zh-CN/settings.json
+index 9a48146..2662dad 100644
+--- a/src/i18n/locales/zh-CN/settings.json
++++ b/src/i18n/locales/zh-CN/settings.json
+@@ -122,6 +122,17 @@
+     }
+   },
+   "appearanceSettings": {
++    "shell": {
++      "theme": "主题",
++      "app": "跟随应用",
++      "light": "浅色",
++      "dark": "深色",
++      "size": "文字大小",
++      "smaller": "缩小文字",
++      "larger": "放大文字",
++      "reset": "{{size}} 像素 · 恢复默认",
++      "default": "默认"
++    },
+     "darkMode": {
+       "label": "深色模式",
+       "description": "切换浅色和深色主题"
+diff --git a/src/i18n/locales/zh-TW/settings.json b/src/i18n/locales/zh-TW/settings.json
+index 6c484b7..5a0d4f0 100644
+--- a/src/i18n/locales/zh-TW/settings.json
++++ b/src/i18n/locales/zh-TW/settings.json
+@@ -122,6 +122,17 @@
+     }
+   },
+   "appearanceSettings": {
++    "shell": {
++      "theme": "主題",
++      "app": "跟隨應用程式",
++      "light": "淺色",
++      "dark": "深色",
++      "size": "文字大小",
++      "smaller": "縮小文字",
++      "larger": "放大文字",
++      "reset": "{{size}} 像素 · 恢復預設",
++      "default": "預設"
++    },
+     "darkMode": {
+       "label": "深色模式",
+       "description": "切換淺色和深色佈景主題"
+diff --git a/src/index.css b/src/index.css
+index dd42102..80d031e 100644
+--- a/src/index.css
++++ b/src/index.css
+@@ -2,6 +2,11 @@
+ @tailwind components;
+ @tailwind utilities;
+ 
++[data-shell-theme] .xterm .xterm-viewport {
++  background-color: hsl(var(--background));
++  transition: none;
++}
++
+ /* Global spinner animation - defined early to ensure it loads */
+ @keyframes spin {
+   0% {
+@@ -22,7 +27,7 @@
+ }
+ 
+ @layer base {
+-  :root {
++  :root, [data-shell-theme="light"] {
+     --background: 44 22% 96%;
+     --foreground: 36 25% 4%;
+     --card: 0 0% 100%;
+@@ -84,7 +89,7 @@
+     }
+   }
+ 
+-  .dark {
++  .dark, [data-shell-theme="dark"] {
+     --background: 0 0% 8%;
+     --foreground: 40 8% 93%;
+     --card: 0 0% 12%;
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index 5ad6cb0..ac8f52e 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -347,6 +347,189 @@ async function openAndroid(context, options = {}) {
+   return {...app, back, state, composer, tab};
+ }
+ 
++async function zoomTerminal(page, target, distances, finish = true) {
++  const client = await page.context().newCDPSession(page);
++  const box = await target.boundingBox();
++  const points = distance => [-1, 1].map((direction, id) => ({ id, x: box.x + box.width / 2 + direction * distance, y: box.y + box.height / 2 }));
++  const dispatch = (type, touchPoints) => client.send('Input.dispatchTouchEvent', {type, touchPoints});
++  await dispatch('touchStart', points(45).slice(0, 1));
++  await dispatch('touchStart', points(45));
++  for (const distance of distances) {
++    await dispatch('touchMove', points(distance));
++    await delay(65);
++  }
++  const end = async (cancel = false) => {
++    if (!cancel && distances.length) await dispatch('touchMove', points(distances.at(-1)).slice(0, 1));
++    await dispatch(cancel ? 'touchCancel' : 'touchEnd', []);
++    await client.detach();
++    await delay(200);
++  };
++  if (finish) await end();
++  return end;
++}
++async function shellSettings(page) {
++  await page.getByRole('button', { name: 'Open menu' }).click();
++  await page.getByRole('button', { name: 'Settings', exact: true }).click();
++  const dialog = page.locator('.modal-backdrop:visible');
++  await dialog.getByRole('button', { name: 'Appearance', exact: true }).click();
++  return dialog;
++}
++
++const shellSize = page => page.locator('[data-shell-theme]:visible').first()
++  .evaluate(element => getComputedStyle(element).getPropertyValue('--shell-font-size').trim());
++
++test('Shell appearance: desktop follows the app at 14px and ignores invalid preferences', async context => {
++  const { page } = await openApp(context);
++  await page.evaluate(() => {
++    localStorage.setItem('theme', 'dark');
++    localStorage.setItem('igemini.shell.appearance.v1', '{"theme":"unknown","size":999}');
++  });
++  await page.reload();
++  await page.getByRole('button', {name:'Shell',exact:true}).click();
++  await page.locator('[data-shell-theme=dark] .xterm').waitFor();
++  assert.equal(await shellSize(page), '14px');
++});
++
++test('Shell appearance: independent theme, step, restore and reload without reconnecting', async context => {
++  const { page, tab, requests, back } = await openAndroid(context);
++  await page.setViewportSize({width:320, height:680});
++  await tab('Shell');
++  await page.locator('[data-shell-theme=light] .xterm').waitFor();
++  await until(() => requests.find(({frame}) => frame.type === 'init'));
++  const terminal = await page.locator('.xterm').elementHandle();
++  const background = () => page.locator('.xterm-viewport').evaluate(element => getComputedStyle(element).backgroundColor);
++  assert.equal(await background(), 'rgb(247, 246, 243)');
++  const dialog = await shellSettings(page);
++  const theme = dialog.getByRole('combobox', { name: 'Theme', exact: true });
++  await theme.selectOption('dark');
++  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('dark')), false);
++  await page.locator('[data-shell-theme=dark] .xterm').waitFor();
++  await until(async () => (await background()) === 'rgb(20, 20, 20)');
++  await dialog.getByRole('button', { name: 'Larger text' }).click();
++  assert.equal(await shellSize(page), '17px');
++  assert.ok(await terminal.evaluate(element => element.isConnected));
++  assert.equal(requests.filter(({frame}) => frame.type === 'init').length, 1);
++  await back();
++  await back();
++  await back();
++  await page.reload();
++  await page.locator('[data-shell-theme=dark] .xterm').waitFor();
++  assert.equal(await shellSize(page), '17px');
++  await shellSettings(page);
++  await dialog.getByRole('button', { name: 'Smaller text' }).click();
++  await dialog.getByRole('button', { name: 'Smaller text' }).click();
++  assert.equal(await shellSize(page), '15px');
++  await dialog.getByRole('button', { name: /Reset to default/ }).click();
++  assert.equal(await shellSize(page), '16px');
++  await theme.selectOption('light');
++  await until(async () => (await background()) === 'rgb(247, 246, 243)');
++  await theme.selectOption('app');
++  await page.locator('[data-shell-theme=light] .xterm').waitFor();
++});
++
++for (const mirrorFirst of [false, true]) test('Shell appearance: pinch, cancel and resize, mirror=' + mirrorFirst, async context => {
++  const {page, tab, requests, sessionId, send, publish} = await openAndroid(context, {holdTerminal:true, mirrorFirst});
++  await tab('Shell');
++  const {peer} = await until(() => requests.find(({frame}) => frame.type === 'init'));
++  if (mirrorFirst) {
++    publish({phase:'running', side:'shell', roundId:'elsewhere', ownerConnected:true, isOwner:false});
++    send(peer, {type:'round_terminal_snapshot', sessionId, cols:140, rows:36, compact:true});
++  }
++  send(peer, {type:'output', data:'\x1b[38;2;255;255;255mSample 测试\x1b[0m'});
++  send(peer, {type:'round_terminal_ready', sessionId, roundId:null, truncated:false});
++  const target = page.locator(mirrorFirst ? '[data-terminal-reader]' : '.xterm');
++  await target.waitFor();
++  await delay(400);
++  assert.equal(await shellSize(page), '16px');
++  const start = requests.length;
++  const resizes = () => requests.slice(start).filter(({frame}) => frame.type === 'resize');
++  const cancel = await zoomTerminal(page, target, [32], false);
++  await cancel(true);
++  assert.equal(await shellSize(page), '16px');
++  const finish = await zoomTerminal(page, target, [49,54,60,65], false);
++  assert.equal(resizes().length, 0);
++  await finish();
++  assert.equal(await shellSize(page), '23px');
++  assert.equal(resizes().length, mirrorFirst ? 0 : 1);
++  if (mirrorFirst) {
++    assert.equal(await target.evaluate(element => getComputedStyle(element).fontSize), '23px');
++    assert.equal(await target.getByText('Sample 测试').first().evaluate(element => getComputedStyle(element).color), 'rgb(0, 0, 0)');
++  }
++  assert.deepEqual(requests.slice(start).filter(({frame}) => ['input','init','round.takeover','round.stop'].includes(frame.type)), []);
++  assert.equal(await page.evaluate(() => window.visualViewport.scale), 1);
++});
++
++test('Shell appearance: shared viewer keeps history and a handoff invalidates a pending pinch', async context => {
++  const { page, tab, requests, sessionId, send, publish } = await openAndroid(context, { holdTerminal:true });
++  await page.addInitScript(() => document.addEventListener('readystatechange', () => {
++    if (document.readyState !== 'interactive') return;
++    const meta = document.createElement('meta');
++    meta.name = 'igemini-shared-shell';
++    document.head.appendChild(meta);
++  }));
++  await page.reload();
++  await tab('Shell');
++  const { peer } = await until(() => requests.find(({frame}) => frame.type === 'init' && frame.shared === 1));
++  const role = (mirror, controlEpoch) => {
++    publish({phase:'running', side:'shell', roundId:'busy', controlEpoch, ownerConnected:true, isOwner:!mirror, hasOwner:true});
++    send(peer, {type:'round_terminal_control', sessionId, instanceId:'test', controlEpoch, questionId:null, mirror, roundId:'busy'});
++  };
++  send(peer, {type:'round_terminal_snapshot', sessionId, cols:104, rows:32});
++  const output = Array.from({length:118}, (_, index) => 'item-' + index + ' 测试内容').join('\r\n');
++  send(peer, {type:'output', data:output});
++  role(true, 1);
++  send(peer, {type:'round_terminal_ready', sessionId, roundId:'busy', truncated:false});
++  const reader = page.locator('[data-terminal-reader]');
++  await reader.waitFor();
++  await until(() => reader.evaluate(element => element.textContent.includes('item-117')));
++  await reader.evaluate(element => element.scrollTop = 260);
++  await delay(160);
++  const center = () => reader.evaluate(element => {
++    const middle = element.getBoundingClientRect().top + element.clientHeight / 2;
++    return [...element.children].find(row => row.getBoundingClientRect().bottom >= middle)?.textContent;
++  });
++  const before = await center();
++  assert.ok(before?.includes('item-'));
++  const start = requests.length;
++  await zoomTerminal(page, reader, [51,56]);
++  assert.equal(await shellSize(page), '20px');
++  assert.equal(await center(), before);
++  assert.ok(!requests.slice(start).some(({frame}) => ['input','resize','round.claim','round.takeover'].includes(frame.type)));
++  const finish = await zoomTerminal(page, reader, [33], false);
++  role(false, 2);
++  await reader.waitFor({state:'detached'});
++  await finish();
++  assert.equal(await shellSize(page), '20px');
++  const screen = page.locator('.xterm');
++  const boundary = requests.length;
++  await zoomTerminal(page, screen, [51,56]);
++  const resizes = requests.slice(boundary).filter(({frame}) => frame.type === 'resize');
++  assert.deepEqual(resizes.map(({frame}) => frame.controlEpoch), [2]);
++  assert.equal(await shellSize(page), '25px');
++  assert.equal(requests.filter(({frame}) => frame.type === 'init').length, 1);
++});
++
++test('Shell appearance: zoom in a second tab must not resize this tab’s operator', async context => {
++  const app = await openAndroid(context);
++  await app.tab('Shell');
++  await app.page.locator('.xterm').waitFor();
++  await until(() => app.requests.find(({frame}) => frame.type === 'init'));
++  const other = await openApp(context, { shared: app.context, holdTerminal:true, mirrorFirst:true });
++  await other.page.locator('.pwa-header-safe button').filter({hasText:'Shell'}).last().click();
++  const {peer} = await until(() => other.requests.find(({frame}) => frame.type === 'init'));
++  other.publish({phase:'running', side:'shell', roundId:'busy', ownerConnected:true, isOwner:false});
++  other.send(peer, {type:'round_terminal_snapshot', sessionId:other.sessionId, cols:120, rows:35});
++  other.send(peer, {type:'output', data:'Second tab'});
++  other.send(peer, {type:'round_terminal_ready', sessionId:other.sessionId, roundId:null, truncated:false});
++  const reader = other.page.locator('[data-terminal-reader]');
++  await reader.waitFor();
++  const start = app.requests.length;
++  await zoomTerminal(other.page, reader, [52, 56]);
++  assert.equal(await shellSize(other.page), '20px');
++  assert.equal(await shellSize(app.page), '16px');
++  assert.ok(!app.requests.slice(start).some(({frame}) => frame.type === 'resize'));
++});
++
+ test('Android Back: settings, transient drawer, session list and root do not cycle', async context => {
+   const {page,back,state,composer,requests} = await openAndroid(context, {secondSession:true});
+   const menu = page.getByRole('button',{name:'Open menu'});

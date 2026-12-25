@@ -46,6 +46,10 @@ SHELL_PATCHES = (
     "155-shell-lifecycle.patch",
     "160-session-focus.patch",
     "165-shell-editor.patch",
+    "175-shell-appearance.patch",
+    "180-round-switch.patch",
+    "185-round-status.patch",
+    "190-shell-admission.patch",
 )
 
 
