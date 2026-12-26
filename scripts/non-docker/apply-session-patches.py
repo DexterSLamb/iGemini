@@ -50,6 +50,9 @@ SHELL_PATCHES = (
     "180-round-switch.patch",
     "185-round-status.patch",
     "190-shell-admission.patch",
+    "195-app-text-size.patch",
+    "200-shell-reader-reflow.patch",
+    "205-shell-projection.patch",
 )
 
 

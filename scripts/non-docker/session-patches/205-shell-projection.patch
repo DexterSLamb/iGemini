@@ -1,0 +1,1174 @@
+diff --git a/server/modules/websocket/services/round-shell.js b/server/modules/websocket/services/round-shell.js
+index 38d6174..8c21357 100644
+--- a/server/modules/websocket/services/round-shell.js
++++ b/server/modules/websocket/services/round-shell.js
+@@ -21,6 +21,7 @@ import { privateConfigRoot } from '../../session-copies/ownership.js';
+ import { claimShellInput, consumeBackgroundWake, consumeShellInput, pendingShellInput } from './round-shell-input.js';
+ import { followShell } from './shell-follow.js';
+ import { sharedShell } from './shared-control.js';
++import { collectAnswer, createProjection } from './shell-projection.js';
+ import { createShellRelay } from './shell-relay.js';
+ import { queuedNative } from './native-queue.js';
+ import { noteInput, noteInterruption, confirmInput, safeToRelease, safeToRetire, shellIdleMs } from './shell-idle.js';
+@@ -77,6 +78,7 @@ function updateControl(term) {
+     const frame = {type:'round_terminal_control',sessionId:term.id,controlEpoch,mirror,
+       instanceId:term.instanceId,awaitOutput:run?.side === 'shell' && term.displayed !== run.token,
+       roundId:run?.token ?? null,questionId:run?.questions[0]?.id ?? null};
++    term.projection?.control(peer,frame);
+     if (peer.push) peer.push(frame);
+     else send(ws,frame);
+   }
+@@ -265,13 +267,16 @@ async function finish(job) {
+       job.interruptionRecorded = await waitForInterruption(job.scope,job.nativePromptId,flushUntil,
+         () => currentRound(term.id) === run,job.idleAfterEscape);
+     }
++    const answer = term.projection && collectAnswer();
+     const result = await syncTranscript(job.scope,{
++      onLinked:answer?.visit,
+       expectUser: Date.now() < flushUntil,
+       requireStopBoundary: interrupted && job.idleAfterEscape && job.interruptedReply && !job.writerClosed,
+       expectAssistant: job.outcome === 'completed' && !run.stopped && !!term.proc && !term.proc.exited,
+       lastAssistant:job.lastAssistant, afterPromptId:job.nativePromptId,
+       stopAtInterruption:interrupted, idleAfterEscape:job.idleAfterEscape
+     });
++    job.answer = answer?.blocks;
+     if (term.shared && term.proc && !run.pendingSubmits?.size && !job.restarting && !term.proc.restart) {
+       let pause = 40;
+       let idleSince;
+@@ -425,7 +430,13 @@ function handleHook(term,proc,event,reply,connected) {
+     const ticket = term.shared && previous && !previous.restarting && event.prompt_id && !previous.promptIds.has(event.prompt_id)
+       ? reserveShellSubmit(previous.run) : null;
+     const respond = (response,after) => {
+-      if (response.decision !== 'block' && connected()) confirmInput(proc,event);
++      if (response.decision !== 'block' && connected()) {
++        confirmInput(proc,event);
++        if (term.shared && term.job && term.job.nativePromptId === event.prompt_id) {
++          term.relay.prompt(term.job.run.token,event.prompt_id);
++          term.projection.begin(term.job,event);
++        }
++      }
+       reply(response,after);
+     };
+     void promptHook(term,proc,event,respond,connected,ticket)
+@@ -437,7 +448,10 @@ function handleHook(term,proc,event,reply,connected) {
+   if (!job || job.finishing || job.restarting || proc.restart) { reply({}); return; }
+   if (term.shared && event.prompt_id && job.promptIds.size && !job.promptIds.has(event.prompt_id)) return reply({});
+   if (term.shared && event.tool_use_id) {
+-    if (name === 'PreToolUse' || name === 'PermissionRequest') term.relay.tool(job.run.token,event.tool_use_id,true);
++    if (name === 'PreToolUse' || name === 'PermissionRequest') {
++      term.projection.native();
++      term.relay.tool(job.run.token,event.tool_use_id,true);
++    }
+     if (name === 'PostToolUse' || name === 'PostToolUseFailure') term.relay.tool(job.run.token,event.tool_use_id,false);
+   }
+   if (name === 'PostToolUse' && job.promptIds.has(event.prompt_id) &&
+@@ -696,6 +710,7 @@ async function createConsole(key,id,principal,client,cols,rows) {
+     clearTimeout(term.timer);
+     consoles.delete(term.key);
+     roundEvents.off('control',onControl);
++    term.projection?.close();
+     void term.relay?.close();
+     roundEvents.off('commit',onCommit);
+     clearOffer(term);
+@@ -712,6 +727,7 @@ async function createConsole(key,id,principal,client,cols,rows) {
+   };
+   function onCommit(session,result,status,run) {
+     if (session !== id || term.disposed || shuttingDown) return;
++    term.projection?.commit(run && term.job?.run === run ? term.job : null,status);
+     if (!term.peers.size) evictWhenUnused(term);
+     try {
+       if (!term.proc) {
+@@ -735,7 +751,8 @@ async function createConsole(key,id,principal,client,cols,rows) {
+     await new Promise((resolve,reject) => { listener.once('error',reject); listener.listen(address,resolve); });
+     if (term.shared) {
+       term.env = shellEnvironment();
+-      term.relay = await createShellRelay(term.env);
++      term.projection = createProjection(term);
++      term.relay = await createShellRelay(term.env,term.projection);
+       term.env.ANTHROPIC_BASE_URL = term.relay.baseUrl;
+       roundEvents.on('control',onControl);
+     }
+@@ -790,6 +807,7 @@ export async function attachConsole(ws,principal,data) {
+   const peer = {client,mirror,delivery:data.delivery === 1,token:data.attach ? data.roundId : null,pending:[],bytes:0};
+   clearTimeout(term.timer);
+   term.timer = null;
++  peer.projection = term.shared && peer.delivery && data.reader === 1 && !data.attach && data.projection === 1;
+   term.peers.set(ws,peer);
+   const release = () => {
+     peer.release?.();
+@@ -822,6 +840,8 @@ export async function attachConsole(ws,principal,data) {
+   updateControl(term);
+   return msg => {
+     if (ws.readyState !== 1 || term.peers.get(ws) !== peer) return;
++    if (peer.projection && peer.mirror && msg.type === 'round_terminal_projection_request' && msg.sessionId === id)
++      return term.projection.refresh(peer);
+     if (msg.type === 'round_terminal_history' && msg.sessionId === id) return peer.history?.();
+     if (peer.writable && !peer.writable()) return;
+     if (msg.type !== 'resize' && msg.type !== 'input') return;
+@@ -851,7 +871,9 @@ export async function attachConsole(ws,principal,data) {
+       const pending = entering && pendingShellInput(id);
+       if (pending && pending !== proc.submission) return;
+       const before = proc.submissions;
++      const edit = proc.editorEpoch;
+       noteInput(proc,msg.data,term.replayFailed ? undefined : term.replay,!run && !term.job);
++      if (proc.editorEpoch !== edit) term.projection?.edit(msg.data);
+       if (entering && (proc.submissions !== before || msg.data.length > 1)) claimShellInput(id,proc,nativeStatus);
+       if (run && (msg.data === '\x1b' || msg.data === '\x03')) observeEscape(term,proc,term.job);
+       try { proc.pty.write(msg.data); }
+diff --git a/server/modules/websocket/services/round-transcript.js b/server/modules/websocket/services/round-transcript.js
+index 0e28be2..ce59693 100644
+--- a/server/modules/websocket/services/round-transcript.js
++++ b/server/modules/websocket/services/round-transcript.js
+@@ -302,7 +302,7 @@ export async function hasNativeInterruption(scope,promptId,idleAfterEscape=false
+ 
+ const terminalReasons = new Set(['end_turn','stop_sequence','max_tokens','refusal']);
+ 
+-export async function syncTranscript(scope, {expectAssistant=false,expectUser=false,lastAssistant,afterPromptId,
++export async function syncTranscript(scope, {onLinked,expectAssistant=false,expectUser=false,lastAssistant,afterPromptId,
+   stopAtInterruption=false,idleAfterEscape=false,requireStopBoundary=false}={}) {
+   const file = transcriptFile(scope);
+   if (!file) {
+@@ -326,6 +326,7 @@ export async function syncTranscript(scope, {expectAssistant=false,expectUser=fa
+     const text = terminalText(record);
+     if (text) parts.push(record.type+'> '+text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g,''));
+     if (!matches) return;
++    if (leg?.linked) onLinked?.(record);
+     if (record.uuid) anchor = record;
+     if (record.type === 'user') {
+       if (!afterPromptId || (startsPrompt(record) && record.promptId === afterPromptId) || interrupted) user = true;
+diff --git a/server/modules/websocket/services/shell-projection.js b/server/modules/websocket/services/shell-projection.js
+new file mode 100644
+index 0000000..bd4b1fb
+--- /dev/null
++++ b/server/modules/websocket/services/shell-projection.js
+@@ -0,0 +1,270 @@
++const maxBytes = 192 * 1024;
++const maxBlocks = 128;
++const maxTurns = 64;
++
++function allowed(prompt) {
++  return typeof prompt === 'string' && prompt.length > 0 && prompt.length <= 32768 &&
++    !/^\s*<(?:task-notification|system-reminder|local-command-|command-name)/.test(prompt);
++}
++
++export function collectAnswer() {
++  const records = new Set();
++  const blocks = [];
++  let size = 0;
++  return {
++    blocks,
++    visit(record) {
++      if (size > maxBytes || record.type !== 'assistant' || record.isMeta || record.isSidechain ||
++          !record.uuid || !record.message || records.has(record.uuid)) return;
++      const content = record.message.content;
++      if (!Array.isArray(content)) return;
++      for (const part of content) {
++        if (part?.type !== 'text' || typeof part.text !== 'string' || !part.text) continue;
++        records.add(record.uuid);
++        size += Buffer.byteLength(part.text);
++        if (blocks.length >= maxBlocks || size > maxBytes) {
++          size = maxBytes + 1;
++          blocks.length = 0;
++          return;
++        }
++        blocks.push(part.text);
++      }
++    }
++  };
++}
++
++export function createProjection(term) {
++  let current, timer, captured, checkEditor;
++  let history = [];
++  let editing = false;
++  let revision = 0;
++  let version = 0;
++  let closed = false;
++
++  function schedule(wait = 60) {
++    if (timer || closed) return;
++    timer = setTimeout(flush, wait);
++    timer.unref();
++  }
++
++  function change() {
++    version++;
++    schedule();
++  }
++
++  function flush(target) {
++    if (!target) timer = undefined;
++    if (closed || term.disposed) return;
++    const live = current?.visible ? current.turn : null;
++    const show = !editing && (current ? live : history.length);
++    let sheet;
++    for (const [socket,peer] of term.peers) {
++      if (target && peer !== target) continue;
++      const control = peer.projectionControl;
++      if (!control || !peer.mirror || !control.mirror || peer.token || socket.readyState !== 1) continue;
++      const prior = peer.projectionSent;
++      if (prior?.version === version && prior.control === control) continue;
++      if (socket.bufferedAmount > 256 * 1024) {
++        schedule(150);
++        continue;
++      }
++      const active = show && !control.questionId && control.roundId === (live?.round ?? null);
++      const packet = {type:'round_terminal_projection',sessionId:term.id,instanceId:term.instanceId,
++        controlEpoch:control.controlEpoch,roundId:control.roundId,revision:++revision};
++      let cursor;
++      if (active && live && prior?.control === control && prior.block === captured && captured) {
++        const text = live.blocks.at(-1);
++        packet.base = prior.revision;
++        packet.offset = prior.offset;
++        packet.append = text.slice(prior.offset);
++        cursor = {block:captured,offset:text.length};
++      } else if (active) {
++        if (!sheet) {
++          const turns = live ? [...history,live].slice(-maxTurns) : history;
++          let bytes = 0;
++          let start = turns.length;
++          while (start > 0) {
++            bytes += Buffer.byteLength(JSON.stringify(turns[start-1])) + 1;
++            if (bytes > maxBytes) break;
++            start--;
++          }
++          sheet = turns.slice(start);
++        }
++        packet.turns = sheet;
++        if (sheet.length && live && captured) cursor = {block:captured,offset:live.blocks.at(-1).length};
++      } else {
++        packet.turns = [];
++      }
++      try {
++        socket.send(JSON.stringify(packet));
++        peer.projectionSent = {version,control,revision:packet.revision,...cursor};
++      } catch {
++        peer.projectionSent = undefined;
++      }
++    }
++  }
++
++  function native() {
++    if (!current) return;
++    current.attempt = null;
++    current.visible = false;
++    captured = undefined;
++    change();
++  }
++
++  function begin(job,event) {
++    const prompt = event.prompt_id;
++    if (!prompt || job?.nativePromptId !== prompt || !allowed(event.prompt)) {
++      current = captured = undefined;
++      editing = true;
++      change();
++      return;
++    }
++    clearTimeout(checkEditor);
++    editing = Boolean(term.proc?.unsent || term.proc?.submissions);
++    captured = undefined;
++    current = {prompt,turn:{round:job.run.token,question:event.prompt,blocks:[]}};
++    change();
++  }
++
++  function watch(token,valid) {
++    const draft = current;
++    if (!draft || token !== draft.turn.round || !valid()) {
++      native();
++      return;
++    }
++    native();
++    const attempt = {};
++    draft.attempt = attempt;
++    let message, open, last = -1, bytes = 0, done = false;
++    const same = () => !closed && current === draft && draft.attempt === attempt &&
++      term.job?.run.token === token && term.job.nativePromptId === draft.prompt;
++    function abort() {
++      if (!done && same()) native();
++      done = true;
++    }
++    function append(text) {
++      if (typeof text !== 'string' || (bytes += Buffer.byteLength(text)) > maxBytes) return abort();
++      if (!text) return;
++      const blocks = draft.turn.blocks;
++      blocks[blocks.length-1] += text;
++      draft.visible = true;
++      change();
++    }
++    function accept(event) {
++      if (done || !same()) return;
++      if (!valid() || event.type === 'error') return abort();
++      if (event.type === 'ping') return;
++      if (event.type === 'message_start') {
++        if (message || event.message?.role !== 'assistant' || !event.message.id) return abort();
++        message = event.message.id;
++        draft.turn.blocks = [];
++        return;
++      }
++      if (!message) return abort();
++      if (event.type === 'message_stop') {
++        if (open) return abort();
++        done = true;
++        return;
++      }
++      if (event.type === 'message_delta') {
++        const reason = event.delta?.stop_reason;
++        if (reason && !open && ['end_turn','stop_sequence','max_tokens','refusal'].includes(reason)) done = true;
++        else if (reason) abort();
++        return;
++      }
++      if (event.type === 'content_block_start') {
++        const kind = event.content_block?.type;
++        if (open || !Number.isSafeInteger(event.index) || event.index <= last ||
++            !['text','thinking','redacted_thinking'].includes(kind)) return abort();
++        open = kind;
++        last = event.index;
++        if (kind === 'text') {
++          if (draft.turn.blocks.length >= maxBlocks) return abort();
++          captured = {};
++          draft.turn.blocks.push('');
++          append(event.content_block.text ?? '');
++        }
++        return;
++      }
++      if (!open || event.index !== last) return abort();
++      if (event.type === 'content_block_stop') {
++        open = undefined;
++        return;
++      }
++      if (event.type !== 'content_block_delta') return abort();
++      if (open !== 'text') return;
++      if (event.delta?.type !== 'text_delta') return abort();
++      append(event.delta.text);
++    }
++    return {accept,abort};
++  }
++
++  function commit(job,status) {
++    const turn = current?.turn;
++    const blocks = job?.answer;
++    if (turn && turn.round === job?.run.token && current.prompt === job.nativePromptId &&
++        status !== 'error' && blocks?.length) {
++      const final = {...turn,blocks};
++      const bytes = Buffer.byteLength(JSON.stringify(final));
++      if (bytes <= maxBytes) {
++        history = [...history,final].slice(-maxTurns);
++        let total = bytes;
++        for (let index = history.length-2; index >= 0; index--) {
++          total += Buffer.byteLength(JSON.stringify(history[index]));
++          if (total > maxBytes) {
++            history = history.slice(index+1);
++            break;
++          }
++        }
++      } else history = [];
++    } else history = [];
++    current = captured = undefined;
++    change();
++  }
++
++  return {
++    begin,watch,commit,native,binding:() => current,
++    edit(data) {
++      if (!editing) {
++        editing = true;
++        change();
++      }
++      clearTimeout(checkEditor);
++      const proc = term.proc;
++      if (!proc || proc.helpOpen || proc.submissions || !term.replay || term.replayFailed) return;
++      if (proc.checkFrom === undefined && data !== '\r' && data !== '\x1b') return;
++      const epoch = proc.editorEpoch;
++      const replay = term.replay;
++      const valid = () => !closed && editing && term.proc === proc && term.replay === replay &&
++        proc.editorEpoch === epoch && !proc.helpOpen && !proc.submissions && !term.replayFailed;
++      checkEditor = setTimeout(async () => {
++        if (!valid() || (proc.unsent && !(replay.editorPaintEnd > proc.checkFrom))) return;
++        const end = replay.bytes;
++        if (await replay.editorEmpty().catch(() => false) && valid() && replay.bytes === end) {
++          editing = false;
++          change();
++        }
++      },200);
++      checkEditor.unref();
++    },
++    control(peer,frame) {
++      if (!peer.projection || closed) return;
++      const last = peer.projectionControl;
++      if (last && last.mirror === frame.mirror && last.controlEpoch === frame.controlEpoch &&
++          last.roundId === frame.roundId && last.questionId === frame.questionId) return;
++      peer.projectionControl = frame;
++      peer.projectionSent = undefined;
++      if (frame.mirror) flush(peer);
++    },
++    refresh(peer) {
++      peer.projectionSent = undefined;
++      schedule();
++    },
++    close() {
++      closed = true;
++      clearTimeout(timer);
++      clearTimeout(checkEditor);
++    }
++  };
++}
+diff --git a/server/modules/websocket/services/shell-relay.js b/server/modules/websocket/services/shell-relay.js
+index a03ae13..5547ba1 100644
+--- a/server/modules/websocket/services/shell-relay.js
++++ b/server/modules/websocket/services/shell-relay.js
+@@ -97,12 +97,13 @@ function mainRequest(payload) {
+     !payload.metadata?.agent_id && !payload.agent_id;
+ }
+ 
+-function observeEvents(onStop) {
++function observeEvents(onStop,reader) {
+   const decoder = new StringDecoder('utf8');
+   let pending = '';
+   return bytes => {
+     pending += bytes ? decoder.write(bytes) : decoder.end();
+     const delimiter = /\r?\n\r?\n/g;
++    const messages = [];
+     let consumed = 0;
+     let boundary;
+     while ((boundary = delimiter.exec(pending)) || (!bytes && consumed < pending.length)) {
+@@ -112,18 +113,21 @@ function observeEvents(onStop) {
+       if (!fields.length) continue;
+       const data = fields.map(line => line.slice(5).replace(/^ /,'')).join('\n');
+       if (!data || data === '[DONE]') continue;
+-      const message = JSON.parse(data);
+-      if (message.type === 'message_delta' && message.delta?.stop_reason) onStop(message.delta.stop_reason);
+-      if (message.type === 'error') onStop('error');
++      messages.push(JSON.parse(data));
+     }
+     const ready = pending.slice(0,consumed);
+     pending = pending.slice(consumed);
+     if (pending.length > maxEvent) throw Error('Oversized shell event');
++    for (const message of messages) {
++      reader?.accept(message);
++      if (message.type === 'message_delta' && message.delta?.stop_reason) onStop(message.delta.stop_reason);
++      if (message.type === 'error') onStop('error');
++    }
+     return ready;
+   };
+ }
+ 
+-export async function createShellRelay(env) {
++export async function createShellRelay(env,projection) {
+   const upstream = upstreamConfig(env);
+   const secret = randomBytes(32).toString('hex');
+   const expected = Buffer.from('Bearer '+secret);
+@@ -147,6 +151,15 @@ export async function createShellRelay(env) {
+     active = {token, tools:new Set(), terminal:null, sent:false, pending:null, flights:new Set(), frozen:null};
+   }
+ 
++  function prompt(token,id) {
++    if (!id || !active || active.token !== token || active.prompt === id) return;
++    if (active.prompt) {
++      active.terminal = null;
++      active.flights = new Set();
++    }
++    active.prompt = id;
++  }
++
+   function sealed(token) {
+     return active?.token === token && active?.terminal === 'end_turn';
+   }
+@@ -202,6 +215,7 @@ export async function createShellRelay(env) {
+     const cancel = () => controller.abort();
+     const flight = {cancel, frozen:false, tracked:false, ambiguous:false};
+     flights?.add(flight);
++    const binding = flights && projection?.binding();
+     let body;
+     try {
+       body = await readRequest(request,response);
+@@ -217,6 +231,10 @@ export async function createShellRelay(env) {
+     }
+ 
+     const { tracked } = flight;
++    const reader = tracked && projection && binding === projection.binding()
++      ? projection.watch(run.token,() => active === run && run.flights === flights &&
++        !flight.frozen && !flight.ambiguous && flights.size === 1 && flights.has(flight))
++      : undefined;
+     const release = reason => {
+       if (!tracked || !flights.delete(flight) || active !== run || run.flights !== flights) return;
+       if (flights.size) {
+@@ -251,7 +269,7 @@ export async function createShellRelay(env) {
+         return fail(response,502);
+       }
+       const events = tracked && source.statusCode === 200 && /^text\/event-stream\b/i.test(source.headers['content-type']);
+-      const observe = events && observeEvents(release);
++      const observe = events && observeEvents(release,reader);
+       if (!events) release();
+       response.writeHead(source.statusCode,responseHeaders(source.headers));
+       const transforms = encoding[1] ? [encoding[1]()] : [];
+@@ -272,6 +290,7 @@ export async function createShellRelay(env) {
+       });
+       await pipeline(source,...transforms,response,{signal});
+     } finally {
++      reader?.abort();
+       release();
+       clearTimeout(deadline);
+       clearTimeout(flight.timer);
+@@ -305,5 +324,5 @@ export async function createShellRelay(env) {
+     }
+     return closing;
+   }
+-  return {baseUrl:'http://'+host,bind,sealed,interrupt,tool,finish,close};
++  return {baseUrl:'http://'+host,bind,prompt,sealed,interrupt,tool,finish,close};
+ }
+diff --git a/server/modules/websocket/tests/shell-relay.test.js b/server/modules/websocket/tests/shell-relay.test.js
+index f454fbd..41fb266 100644
+--- a/server/modules/websocket/tests/shell-relay.test.js
++++ b/server/modules/websocket/tests/shell-relay.test.js
+@@ -3,6 +3,7 @@ import http from 'node:http';
+ import {test} from 'node:test';
+ import {setImmediate as tick} from 'node:timers/promises';
+ import {constants, createGzip, gzipSync} from 'node:zlib';
++import {collectAnswer,createProjection} from '../services/shell-projection.js';
+ import {createShellRelay} from '../services/shell-relay.js';
+ 
+ const message = JSON.stringify({stream:true,tools:[{name:'Read'}],messages:[]});
+@@ -10,7 +11,7 @@ const final = 'event: message_delta\r\ndata:{"type":"message_delta",\r\ndata: "d
+ const toolUse = 'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}\n\n';
+ const streamHeaders = {'content-type':'text/event-stream; charset=utf-8'};
+ 
+-async function fixture(context,handle) {
++async function fixture(context,handle,projection) {
+   const calls = [];
+   const server = http.createServer(async (request,response) => {
+     const chunks = [];
+@@ -27,7 +28,7 @@ async function fixture(context,handle) {
+     ANTHROPIC_BASE_URL:'http://127.0.0.1:'+server.address().port+'/anthropic/',
+     ANTHROPIC_AUTH_TOKEN:'upstream-fixture', ANTHROPIC_API_KEY:'unused-fixture', NO_PROXY:'example.invalid'
+   };
+-  const relay = await createShellRelay(env);
++  const relay = await createShellRelay(env,projection);
+   context.after(() => relay.close());
+   const post = (path='/v1/messages',headers={},body=message) => fetch(relay.baseUrl+path,{
+     method:'POST', headers:{authorization:'Bearer '+env.ANTHROPIC_AUTH_TOKEN,'content-type':'application/json',...headers},
+@@ -347,3 +348,145 @@ for (const delayed of [false,true]) test('tool start fences a background end_tur
+     relay.finish('task');
+     assert(!(await body).includes('end_turn'));
+   });
++
++function spectator(context) {
++  const term = {id:'session',instanceId:'instance',peers:new Map()};
++  const projection = createProjection(term);
++  context.after(() => projection.close());
++  const frames = [];
++  const socket = {readyState:1,bufferedAmount:0,send:wire => frames.push(JSON.parse(wire))};
++  const peer = {mirror:true,projection:true};
++  term.peers.set(socket,peer);
++  const control = (roundId,epoch=1) => projection.control(peer,{mirror:true,controlEpoch:epoch,roundId,questionId:null});
++  function start(token) {
++    term.job = {run:{token},nativePromptId:token};
++    projection.begin(term.job,{prompt_id:token,prompt:'question'});
++    control(token);
++  }
++  return {term,projection,frames,socket,peer,control,start};
++}
++
++test('reader ignores private blocks, rolls back retries and reconciles by record identity',context => {
++  const {term,projection,frames,control,start} = spectator(context);
++  start('first');
++  const stream = () => {
++    const reader = projection.watch('first',()=>true);
++    reader.accept({type:'message_start',message:{id:'message',role:'assistant'}});
++    reader.accept({type:'content_block_start',index:0,content_block:{type:'thinking'}});
++    reader.accept({type:'content_block_delta',index:0,delta:{type:'thinking_delta',thinking:'not visible'}});
++    reader.accept({type:'content_block_stop',index:0});
++    reader.accept({type:'content_block_start',index:1,content_block:{type:'text',text:'重复'}});
++    return reader;
++  };
++  const first = stream();
++  const retry = stream();
++  first.accept({type:'content_block_delta',index:1,delta:{type:'text_delta',text:'obsolete'}});
++  first.abort();
++  control('first',2);
++  assert.deepEqual(frames.at(-1).turns[0].blocks,['重复']);
++  retry.accept({type:'content_block_stop',index:1});
++  retry.accept({type:'content_block_start',index:2,content_block:{type:'tool_use',input:'not visible'}});
++  control('first',3);
++  assert.deepEqual(frames.at(-1).turns,[]);
++  const answer = collectAnswer();
++  const record = {type:'assistant',message:{content:[{type:'text',text:'重复'},{type:'thinking',thinking:'not visible'}]}};
++  for (const uuid of ['one','one','two']) answer.visit({...record,uuid});
++  answer.visit({...record,uuid:'hidden',isMeta:true});
++  term.job.answer = answer.blocks;
++  projection.commit(term.job,'completed');
++  control(null,4);
++  assert.deepEqual(frames.at(-1).turns[0].blocks,['重复','重复']);
++  assert.doesNotMatch(JSON.stringify(frames),/not visible|obsolete/);
++  projection.edit('d');
++  control(null,5);
++  assert.deepEqual(frames.at(-1).turns,[]);
++});
++
++test('backpressure, viewer-only delivery, rollover and editor clear',async context => {
++  const {term,projection,control,start,frames,socket,peer} = spectator(context);
++  for (let index=0;index<64;index++) {
++    start(String(index));
++    term.job.answer = ['same'];
++    projection.commit(term.job,'completed');
++  }
++  start('next');
++  const reader = projection.watch('next',()=>true);
++  reader.accept({type:'message_start',message:{id:'id',role:'assistant'}});
++  reader.accept({type:'content_block_start',index:0,content_block:{type:'text',text:'开头'}});
++  const size = frames.length;
++  socket.bufferedAmount = 300*1024;
++  control('next',2);
++  assert.equal(frames.length,size);
++  socket.bufferedAmount = 0;
++  for (const other of [{...peer,mirror:false},{...peer,token:'guest'},{mirror:true}])
++    term.peers.set({...socket,send:() => frames.push('unexpected')},other);
++  control('next',3);
++  assert.equal(frames.at(-1).turns.length,64);
++  assert.equal(frames.at(-1).turns[0].round,'1');
++  reader.accept({type:'content_block_delta',index:0,delta:{type:'text_delta',text:'续'}});
++  await new Promise(resolve=>setTimeout(resolve,100));
++  assert.equal(frames.at(-1).append,'续');
++  assert.equal(frames.at(-1).base,frames.at(-2).revision);
++  assert.equal(frames.at(-1).offset,2);
++  term.proc = {editorEpoch:8,checkFrom:1,unsent:true};
++  term.replay = {bytes:3,editorPaintEnd:2,editorEmpty:async()=>true};
++  projection.edit('\x7f');
++  await new Promise(resolve=>setTimeout(resolve,310));
++  control('next',4);
++  assert.deepEqual(frames.at(-1).turns.at(-1).blocks,['开头续']);
++  reader.accept({type:'content_block_delta',index:0,delta:{type:'text_delta',text:'x'.repeat(196609)}});
++  control('next',5);
++  assert.deepEqual(frames.at(-1).turns,[]);
++  assert(!frames.includes('unexpected'));
++});
++
++test('normal SSE end stays visible through canonical handoff; previous prompt cannot seal a successor',async context => {
++  const {projection,frames,control,start} = spectator(context);
++  const arrived = Promise.withResolvers();
++  const finish = Promise.withResolvers();
++  const wire = [
++    {type:'message_start',message:{id:'id',role:'assistant'}},
++    {type:'content_block_start',index:0,content_block:{type:'text',text:''}},
++    {type:'content_block_delta',index:0,delta:{type:'text_delta',text:'同一行'}},
++    {type:'content_block_stop',index:0},
++    {type:'message_delta',delta:{stop_reason:'end_turn'}},
++    {type:'message_stop'}
++  ].map(event=>'data: '+JSON.stringify(event)+'\n\n').join('');
++  const {relay,post} = await fixture(context,async(response,count) => {
++    if (count===1) { arrived.resolve(); await finish.promise; }
++    response.writeHead(200,streamHeaders).end(wire);
++  },projection);
++  start('run');
++  relay.bind('run');
++  relay.prompt('run','old');
++  const first = post();
++  await arrived.promise;
++  relay.prompt('run','new');
++  finish.resolve();
++  assert.equal(await (await first).text(),wire);
++  assert.equal(relay.sealed('run'),false);
++  assert.equal(await (await post()).text(),wire);
++  assert.equal(relay.sealed('run'),true);
++  control('run',2);
++  assert.deepEqual(frames.at(-1).turns[0].blocks,['同一行']);
++});
++
++test('invalid SSE batch neither seals the run nor displays unforwarded output',async context => {
++  const {projection,frames,control,start} = spectator(context);
++  const data = [
++    {type:'message_start',message:{id:'id',role:'assistant'}},
++    {type:'content_block_start',index:0,content_block:{type:'text',text:'unforwarded'}},
++    {type:'content_block_stop',index:0},
++  ].map(event=>'data: '+JSON.stringify(event)+'\n\n').join('')+final+'data: {broken\n\n';
++  const {relay,post} = await fixture(context,(response,count) => {
++    response.writeHead(200,streamHeaders).end(count===1 ? data : final);
++  },projection);
++  start('retry');
++  relay.bind('retry');
++  await assert.rejects(async()=>{ await (await post()).text(); });
++  control('retry',2);
++  assert.equal(relay.sealed('retry'),false);
++  assert.doesNotMatch(JSON.stringify(frames),/unforwarded/);
++  assert.equal(await (await post()).text(),final);
++  assert.equal(relay.sealed('retry'),true);
++});
+diff --git a/src/components/session-rounds/roundObserver.test.tsx b/src/components/session-rounds/roundObserver.test.tsx
+index 96d67be..cfd3598 100644
+--- a/src/components/session-rounds/roundObserver.test.tsx
++++ b/src/components/session-rounds/roundObserver.test.tsx
+@@ -448,6 +448,39 @@ test('Shell history and peer turns render assistant Markdown but preserve litera
+   }
+ });
+ 
++test('Shell projection rejects gaps, old epochs and stale sockets without touching the VT cursor',async () => {
++  const {shellProjection,displayedTurns,sameView} = await import('./shellProjection');
++  const {terminalReplay} = await import('./terminalReplay');
++  const vt = {write:assert.fail, resize:assert.fail, reset:assert.fail};
++  let current = true;
++  let requested = 0;
++  const receive = terminalReplay('s',null,vt,()=>current,assert.fail,assert.fail,
++    undefined,undefined,()=>assert.fail(),()=>requested++);
++  const state = shellProjection(vt);
++  const control = {instanceId:'a',roundId:'r',controlEpoch:2,mirror:true,questionId:null};
++  const packet = {type:'round_terminal_projection',sessionId:'s',...control};
++  const turns = [{round:'r',question:'title',blocks:['相同']}];
++  receive({...packet,turns,revision:1});
++  const extra = {...packet,revision:2,base:1,append:'相同',offset:2};
++  receive(extra);
++  receive(extra);
++  for (const change of [{instanceId:'b'},{controlEpoch:1},{sessionId:'other'}])
++    receive({...packet,...change,revision:3,turns:[]});
++  assert.deepEqual(displayedTurns(state.read(),control)?.[0].blocks,['相同相同']);
++  assert(sameView(control,{...control}));
++  for (const change of [{mirror:false},{roundId:'next'},{questionId:'tool'},{awaitOutput:true},{instanceId:'b'},{controlEpoch:3}]) {
++    assert(!sameView(control,{...control,...change}));
++    assert.equal(displayedTurns(state.read(),{...control,...change}),null);
++  }
++  receive({...extra,revision:4,base:3});
++  receive({...extra,revision:5,base:4});
++  assert.equal(requested,1);
++  receive({...packet,turns,revision:6});
++  current = false;
++  receive({...packet,turns:[],revision:7});
++  assert.deepEqual(displayedTurns(state.read(),control),turns);
++});
++
+ test('the remote turn contains only the new prompt, tool use, tool result, and answer across reconnects', () => {
+   const messages = [
+     { id: 'a', kind: 'text', role: 'user', content: 'old question' },
+diff --git a/src/components/session-rounds/shellProjection.ts b/src/components/session-rounds/shellProjection.ts
+new file mode 100644
+index 0000000..b24da3b
+--- /dev/null
++++ b/src/components/session-rounds/shellProjection.ts
+@@ -0,0 +1,86 @@
++import type { TerminalControl } from './terminalReplay';
++
++type Turn = { round: string; question: string; blocks: string[] };
++type Sheet = {
++  instanceId: string;
++  controlEpoch: number;
++  roundId: string | null;
++  revision: number;
++  turns: Turn[];
++};
++
++function validTurn(entry: unknown): entry is Turn {
++  if (!entry || typeof entry !== 'object') return false;
++  const turn = entry as Turn;
++  return typeof turn.round === 'string' && typeof turn.question === 'string' &&
++    Array.isArray(turn.blocks) && turn.blocks.length > 0 && turn.blocks.length <= 128 &&
++    turn.blocks.every(text => typeof text === 'string');
++}
++
++function createStore() {
++  const listeners = new Set<() => void>();
++  let sheet: Sheet | null = null;
++  let recovering = false;
++  const publish = (value: Sheet | null) => {
++    sheet = value;
++    listeners.forEach(notify => notify());
++  };
++  return {
++    subscribe(notify: () => void) {
++      listeners.add(notify);
++      return () => { listeners.delete(notify); };
++    },
++    read: () => sheet,
++    reset() {
++      recovering = false;
++      if (sheet) publish(null);
++    },
++    receive(frame: Record<string, unknown>, request?: () => void) {
++      const { instanceId, controlEpoch, roundId, revision, turns, base, append, offset } = frame;
++      if (typeof instanceId !== 'string' || !instanceId || typeof controlEpoch !== 'number' ||
++          !Number.isSafeInteger(controlEpoch) || (roundId !== null && typeof roundId !== 'string') ||
++          typeof revision !== 'number' || !Number.isSafeInteger(revision)) return;
++      if (sheet && (instanceId !== sheet.instanceId || revision <= sheet.revision || controlEpoch < sheet.controlEpoch)) return;
++      if (Array.isArray(turns) && turns.length <= 64 && turns.every(validTurn) &&
++          (!turns.length || !roundId || turns.at(-1)?.round === roundId)) {
++        recovering = false;
++        publish({ instanceId, controlEpoch, roundId, revision, turns });
++        return;
++      }
++      const live = sheet?.turns.at(-1);
++      const text = live?.blocks.at(-1);
++      if (sheet && live && roundId && live.round === roundId && sheet.roundId === roundId &&
++          sheet.controlEpoch === controlEpoch && sheet.revision === base && typeof append === 'string' &&
++          typeof text === 'string' && text.length === offset && text.length + append.length <= 192 * 1024) {
++        const blocks = [...live.blocks.slice(0, -1), text + append];
++        publish({ ...sheet, revision, turns: [...sheet.turns.slice(0, -1), { ...live, blocks }] });
++      } else if (!recovering) {
++        recovering = true;
++        request?.();
++      }
++    },
++  };
++}
++
++const sheets = new WeakMap<object, ReturnType<typeof createStore>>();
++
++export function shellProjection(terminal: object) {
++  let store = sheets.get(terminal);
++  if (!store) {
++    store = createStore();
++    sheets.set(terminal, store);
++  }
++  return store;
++}
++
++export function sameView(previous?: TerminalControl | null, current?: TerminalControl | null) {
++  return Boolean(previous?.mirror && current?.mirror && !current.questionId && !current.awaitOutput &&
++    previous.instanceId === current.instanceId && previous.controlEpoch === current.controlEpoch &&
++    previous.roundId === current.roundId && previous.questionId === current.questionId);
++}
++
++export function displayedTurns(sheet: Sheet | null, control?: TerminalControl | null) {
++  return sheet && control?.mirror && !control.questionId && !control.awaitOutput &&
++    control.instanceId === sheet.instanceId && control.controlEpoch === sheet.controlEpoch &&
++    control.roundId === sheet.roundId && sheet.turns.length ? sheet.turns : null;
++}
+diff --git a/src/components/session-rounds/terminalReplay.ts b/src/components/session-rounds/terminalReplay.ts
+index 844f133..167a587 100644
+--- a/src/components/session-rounds/terminalReplay.ts
++++ b/src/components/session-rounds/terminalReplay.ts
+@@ -1,3 +1,5 @@
++import { shellProjection } from './shellProjection';
++
+ type Frame = { type: string; [key: string]: unknown };
+ export type TerminalControl = {
+   instanceId?: string;
+@@ -46,7 +48,9 @@ export const forgetCursor = (terminal: Terminal) => cursors.delete(terminal);
+ export function terminalReplay(sessionId: string, roundId: string | null, terminal: Terminal,
+   current: () => boolean, onEnd: () => void, ready: (truncated: boolean, rebuilt: boolean) => void,
+   acknowledge?: (stream: string, credit: number) => void, requestHistory?: () => void,
+-  onControl?: (control: TerminalControl) => void) {
++  onControl?: (control: TerminalControl) => void, requestProjection?: () => void) {
++  const projection = shellProjection(terminal);
++  projection.reset();
+   let generation = 0;
+   const invalidate = () => { generation++; forgetCursor(terminal); };
+   let started = false;
+@@ -68,6 +72,10 @@ export function terminalReplay(sessionId: string, roundId: string | null, termin
+     if (ended || !current()) return;
+     if (frame.type === 'output') { invalidate(); return; }
+     if (frame.sessionId !== sessionId) return;
++    if (frame.type === 'round_terminal_projection' && onControl && !roundId) {
++      projection.receive(frame, requestProjection);
++      return;
++    }
+     if (frame.type === 'round_terminal_control' && onControl) {
+       const { controlEpoch, mirror, roundId: target, questionId, instanceId, awaitOutput } = frame;
+       if (typeof controlEpoch !== 'number' || !Number.isSafeInteger(controlEpoch) || typeof mirror !== 'boolean' ||
+diff --git a/src/components/shell/hooks/useShellConnection.ts b/src/components/shell/hooks/useShellConnection.ts
+index 44776f4..6c8c1a9 100644
+--- a/src/components/shell/hooks/useShellConnection.ts
++++ b/src/components/shell/hooks/useShellConnection.ts
+@@ -247,7 +247,9 @@ export function useShellConnection({
+                     sendSocketMessage(socket, { type: 'resize', cols: currentTerminal.cols, rows: currentTerminal.rows,
+                       ...terminalStamp(next) });
+                   }
+-                } : undefined);
++                } : undefined, () => {
++                  if (isCurrentReplay()) socket.send(JSON.stringify({type:'round_terminal_projection_request', sessionId:id}));
++                });
+             }
+             sendSocketMessage(socket, {
+               type: 'init',
+@@ -262,7 +264,7 @@ export function useShellConnection({
+               forceRestart: attachRoundId ? false : forceRestart,
+               clientId,
+               ...(replay ? {delivery: 1, reader: 1, resume} : {}),
+-              ...(shared ? {shared: 1, claimOnFocus: true} : {}),
++              ...(shared ? {shared: 1, claimOnFocus: true, projection: 1} : {}),
+               ...(shared && instance.current && instance.current.sessionId === id ? { instanceId: instance.current.instanceId } : {}),
+               ...(attachRoundId ? { attach: true, roundId: attachRoundId } : {}),
+             });
+diff --git a/src/components/shell/types/types.ts b/src/components/shell/types/types.ts
+index f63630f..44440fc 100644
+--- a/src/components/shell/types/types.ts
++++ b/src/components/shell/types/types.ts
+@@ -18,6 +18,7 @@ export type ShellInitMessage = {
+   forceRestart?: boolean;
+   delivery?: number;
+   reader?: number;
++  projection?: number;
+   shared?: number;
+   instanceId?: string;
+   resume?: {stream: string; offset: number};
+diff --git a/src/components/shell/view/Shell.tsx b/src/components/shell/view/Shell.tsx
+index aac2cd3..4bc99c6 100644
+--- a/src/components/shell/view/Shell.tsx
++++ b/src/components/shell/view/Shell.tsx
+@@ -394,7 +394,7 @@ export default function Shell({
+         />
+         {following && sessionId
+           ? <ShellFeedReader key={view.state?.roundId} sessionId={sessionId} store={store} feed={feed} />
+-          : reading && terminalRef.current && <TerminalReader terminal={terminalRef.current} />}
++          : reading && terminalRef.current && <TerminalReader terminal={terminalRef.current} control={shared ? control : null} />}
+ 
+         {!following && restoring && waitingForChat ? (
+           <div role="status" className="absolute inset-0 flex items-center justify-center px-4 text-center text-sm text-muted-foreground">
+diff --git a/src/components/shell/view/subcomponents/TerminalReader.tsx b/src/components/shell/view/subcomponents/TerminalReader.tsx
+index ce9b69e..e23e90a 100644
+--- a/src/components/shell/view/subcomponents/TerminalReader.tsx
++++ b/src/components/shell/view/subcomponents/TerminalReader.tsx
+@@ -1,9 +1,12 @@
+ import type { IBuffer, IBufferCell, IBufferLine, IMarker, Terminal } from '@xterm/xterm';
+-import { useLayoutEffect, useRef } from 'react';
++import { memo, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
++import ReactMarkdown, { type Components } from 'react-markdown';
++import remarkGfm from 'remark-gfm';
+ 
+ import { useShellAppearance } from '../../hooks/useShellAppearance';
+ import { readingPosition } from '../../../session-rounds/ShellHistory';
+-import { readerHistory } from '../../../session-rounds/terminalReplay';
++import { readerHistory, type TerminalControl } from '../../../session-rounds/terminalReplay';
++import { shellProjection, displayedTurns, sameView } from '../../../session-rounds/shellProjection';
+ 
+ type Palette = ReturnType<typeof useShellAppearance>['palette'];
+ const colors = (theme: Palette) => [
+@@ -379,7 +382,35 @@ function observeScreen(terminal: Terminal, reader: HTMLElement, currentTheme: {
+   };
+ }
+ 
+-export default function TerminalReader({ terminal }: { terminal: Terminal }) {
++const markdownParts: Components = {
++  a: ({ children }) => <>{children}</>,
++  img: ({ alt }) => <>{alt}</>,
++  pre: ({ children }) => <pre className="my-1 max-w-full overflow-x-auto whitespace-pre">{children}</pre>,
++  table: ({ children }) => <div className="max-w-full overflow-x-auto">
++    <table className="border-collapse [&_td]:border [&_th]:border [&_td]:px-1 [&_th]:px-1">{children}</table>
++  </div>,
++  p: ({ children }) => <p className="mb-1 whitespace-pre-wrap">{children}</p>,
++  ul: ({ children }) => <ul className="list-disc pl-[2ch]">{children}</ul>,
++  ol: ({ children, start }) => <ol start={start} className="list-decimal pl-[3ch]">{children}</ol>,
++};
++
++const Answer = memo(function Answer({ text }: { text: string }) {
++  return <section dir="auto" className="relative ps-[2ch] before:absolute before:start-0 before:content-['●']">
++    <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownParts}>{text}</ReactMarkdown>
++  </section>;
++});
++
++type ReaderProps = { terminal: Terminal; control?: TerminalControl | null };
++
++export default function TerminalReader({ terminal, control }: ReaderProps) {
++  const store = shellProjection(terminal);
++  const sheet = useSyncExternalStore(store.subscribe, store.read);
++  const latest = displayedTurns(sheet, control);
++  const [reading, setReading] = useState<{ turns: typeof latest; terminal: Terminal; control: TerminalControl } | null>(null);
++  const hold = reading?.terminal === terminal && sameView(reading.control, control);
++  const turns = hold && reading.turns?.[0]?.round !== latest?.[0]?.round ? reading.turns : latest;
++  const projected = Boolean(turns);
++  const following = useRef(true);
+   const readerRef = useRef<HTMLDivElement>(null);
+   const { palette: theme, fontSize } = useShellAppearance();
+   const currentTheme = useRef(theme);
+@@ -393,12 +424,50 @@ export default function TerminalReader({ terminal }: { terminal: Terminal }) {
+     const anchor = readingPosition(reader);
+     reader.style.fontSize = fontSize + 'px';
+     reader.scrollTop = anchor ? anchor.element.offsetTop - anchor.offset : reader.scrollHeight;
+-  }, [fontSize]);
++  }, [fontSize, projected]);
++  useLayoutEffect(() => {
++    const reader = readerRef.current;
++    if (!reader) return;
++    if (!projected) return observeScreen(terminal, reader, currentTheme);
++    const history = readerHistory(terminal);
++    following.current = true;
++    const sync = () => {
++      if (following.current) reader.scrollTop = reader.scrollHeight;
++      history.painted?.();
++    };
++    const scroll = () => {
++      following.current = reader.scrollHeight - reader.scrollTop - reader.clientHeight <= 4;
++    };
++    const resize = new ResizeObserver(sync);
++    resize.observe(reader);
++    reader.addEventListener('scroll', scroll);
++    history.schedule = sync;
++    sync();
++    return () => {
++      reader.removeEventListener('scroll', scroll);
++      resize.disconnect();
++      history.schedule = undefined;
++    };
++  }, [terminal, projected]);
++  useLayoutEffect(() => {
++    if (turns) readerHistory(terminal).schedule?.();
++  }, [terminal, turns]);
+   useLayoutEffect(() => {
+-    if (readerRef.current) return observeScreen(terminal, readerRef.current, currentTheme);
+-  }, [terminal]);
+-  return <div ref={readerRef} data-terminal-reader="" tabIndex={0}
++    if (!hold && reading) setReading(null);
++  }, [hold, reading]);
++  return <div key={projected ? 'answer' : 'native'} ref={readerRef} data-terminal-reader="" tabIndex={0}
++    onScroll={event => {
++      if (!control?.mirror || control.questionId || control.awaitOutput) return;
++      const node = event.currentTarget;
++      if (node.scrollHeight - node.scrollTop - node.clientHeight <= 4) setReading(null);
++      else if (!reading) setReading({ turns, terminal, control });
++    }}
+     className="absolute inset-2 select-text overflow-y-auto overscroll-x-contain overscroll-y-none whitespace-pre-wrap [overflow-wrap:anywhere] focus:outline-none"
+     style={{ color: theme.foreground, backgroundColor: theme.background, fontFamily: terminal.options.fontFamily,
+-      lineHeight: 1.3, overflowAnchor: 'none' }} />;
++      lineHeight: 1.3, overflowAnchor: 'none' }}>
++    {turns?.map(turn => <article key={turn.round} className="mb-[1em] min-w-0 whitespace-normal [&_code]:[font:inherit] [&_pre]:[font:inherit] [&_:is(h1,h2,h3,h4,h5,h6)]:font-bold">
++      <header className="mb-[.5em] whitespace-pre-wrap">❯ {turn.question}</header>
++      {turn.blocks.map((text, index) => text && <Answer key={index} text={text} />)}
++    </article>)}
++  </div>;
+ }
+diff --git a/tests/session-round-ui/live.mjs b/tests/session-round-ui/live.mjs
+index 58ea75a..388ce49 100644
+--- a/tests/session-round-ui/live.mjs
++++ b/tests/session-round-ui/live.mjs
+@@ -53,6 +53,10 @@ const output = [];
+ const calls = new Map();
+ const resumeChecks = new Map();
+ const dualReplies = new Set();
++const projectionTest = process.argv.includes('--projection');
++const sample = '配置 MODE=sample_name，第一步用 example 证明 abcdefghijk 不会因终端的宽度变化而被插入空格。'.repeat(4);
++const passage = [sample,'**示例**','重复的句子','重复的句子','- first\n- second',
++  '| 项目 | 结果 |\n| --- | --- |\n| 刷新 | OK |','```js\n  const config = "'+'z'.repeat(150)+'";\n```'].join('\n\n');
+ let messageRequests = 0;
+ let server, serverClosed, origin, token, browser, latestShell, latestChat;
+ const model = http.createServer(async (req, res) => {
+@@ -111,7 +115,7 @@ const model = http.createServer(async (req, res) => {
+           }]}};
+         } else {
+           if (['MENU','FORM'].includes(action)) assert.match(JSON.stringify(toolResult),action==='MENU'?/Amber aperture/:/changed by peer/);
+-          reply={type:'text',text:'CONFIRMED '+marker};
++          reply={type:'text',text:projectionTest ? passage : 'CONFIRMED '+marker};
+         }
+       } else {
+         const [stage,,kind]=marker.split('-');
+@@ -220,8 +224,8 @@ const readTurn = (kind,stage='CHAT') => [
+   ['text',[stage+'-ASK-'+kind]], ['tool_use',['Read',stage+'-'+kind+'.txt']],
+   ['tool_result',[stage+'-TOOL-'+kind]], ['text',[stage+'-REPLY-'+kind]],
+ ];
+-async function windowFor(id,mobile=false,watching=false) {
+-  const viewport = mobile ? {width:390,height:840} : {width:1500,height:970};
++async function windowFor(id,mobile=false,watching=false,size) {
++  const viewport = size ?? (mobile ? {width:390,height:840} : {width:1500,height:970});
+   const context = await browser.newContext({viewport,isMobile:mobile,hasTouch:mobile,serviceWorkers:'block'});
+   if (process.argv.includes('--late')) await context.addInitScript(() => {
+     const send = WebSocket.prototype.send;
+@@ -432,6 +436,103 @@ async function testSessionFocus(mobileOwner,editorCase) {
+   }
+ }
+ 
++async function testProjection(source,target) {
++  const id = (await request('/api/providers/sessions',{provider:'claude',projectPath:project})).data.sessionId;
++  const windowAt = width => windowFor(id,width<768,true,{width,height:844});
++  const first = await windowAt(source);
++  const second = await windowAt(target);
++  const tag = 'NATIVE-HOLD-'+randomUUID().slice(0,8);
++  const complete = hold('stream-'+tag);
++  const open = view => view.page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first().click();
++  const take = view => view.page.getByRole('button',{name:'Take over',exact:true}).filter({visible:true}).first();
++  const control = view => view.received.findLast(frame=>frame.type==='round_terminal_control');
++  const owner = view => until(async()=>control(view)?.mirror===false && await tty(view.page).isEditable().catch(()=>false),'native editor');
++  async function verify(view,final=false) {
++    const reader = view.page.locator('[data-terminal-reader]');
++    await until(async()=>await reader.locator('article section').count()===1 &&
++      (!final || (await reader.textContent()).includes('END')),'one projected answer');
++    const measured = await reader.evaluate((layer,expected)=>{
++      const body = layer.querySelector('section');
++      const paragraph = body.querySelector('p');
++      const reference = document.createElement('div');
++      reference.style.cssText = 'position:absolute;visibility:hidden;white-space:pre-wrap;width:'+paragraph.clientWidth+'px';
++      reference.textContent = expected;
++      body.append(reference);
++      const height = reference.clientHeight;
++      reference.remove();
++      return [layer.scrollWidth<=layer.clientWidth+1,paragraph.clientWidth>layer.clientWidth-40,
++        paragraph.textContent===expected,paragraph.clientHeight===height,
++        body.innerText.split('重复的句子').length-1,body.querySelectorAll('li').length,
++        body.querySelectorAll('tr').length,body.querySelector('pre').textContent.includes('z'.repeat(150))];
++    },sample);
++    assert.deepEqual(measured,[true,true,true,true,2,2,2,true]);
++  }
++  try {
++    await open(first);
++    await nativeReady(first.page,until);
++    await owner(first);
++    await open(second);
++    await until(()=>take(second).isEnabled({timeout:300}).catch(()=>false),'spectator');
++    const boundary = second.frames.length;
++    await tty(first.page).pressSequentially(tag);
++    await tty(first.page).press('Enter');
++    await verify(second);
++    const token = control(first).roundId;
++    const pid = activePid(id,token);
++    assert(pid>0);
++    for (const height of [488,508,544,844]) {
++      await first.page.setViewportSize({width:source,height});
++      await delay(210);
++      await verify(second);
++    }
++    assert(!second.frames.slice(boundary).some(frame=>['input','resize'].includes(frame.type)));
++    await take(second).click();
++    await owner(second);
++    await verify(first);
++    assert.equal(activePid(id,token),pid);
++    await take(first).click();
++    await owner(first);
++    await verify(second);
++    assert.equal(activePid(id,token),pid);
++    complete();
++    await until(()=>second.received.findLast(frame=>frame.kind==='round_state')?.phase==='idle','commit');
++    await verify(second,true);
++    await second.page.reload();
++    await until(()=>second.page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).count(),'navigation');
++    if (!await second.page.locator('[data-terminal-reader]').count()) await open(second);
++    await verify(second,true);
++    assert.equal(calls.get(tag),1);
++    const messages = (await request('/api/providers/sessions/'+id+'/messages')).data.messages;
++    assert.equal(messages.filter(item=>item.role==='assistant' && item.content===passage+'\n\nEND').length,1);
++    if (source === 1440) {
++      const reader = second.page.locator('[data-terminal-reader]');
++      await second.page.setViewportSize({width:target,height:430});
++      await until(()=>reader.evaluate(node=>node.scrollHeight>node.clientHeight+50),'scrollable fixture');
++      await reader.evaluate(node => { node.scrollTop = 0; });
++      await delay(150);
++      assert(await reader.evaluate(node=>node.scrollHeight > node.clientHeight && node.scrollTop === 0));
++      const successor = 'NATIVE-HOLD-'+randomUUID().slice(0,8);
++      const release = hold(successor);
++      try {
++        await owner(first);
++        await tty(first.page).pressSequentially(successor);
++        await until(async()=>await reader.locator('article').count()===1,'keep the reading position while editing');
++        await tty(first.page).press('Enter');
++        await until(()=>reached.has(successor) && control(second)?.roundId && control(second).roundId!==token,'successor');
++        await until(async()=>!await reader.locator('article').count() &&
++          (await reader.innerText()).replace(/\s/g,'').includes(successor),'new turn replaces scrolled answer');
++      } finally {
++        release();
++      }
++      await until(()=>second.received.findLast(frame=>frame.kind==='round_state')?.phase==='idle','successor commit');
++      assert.equal(calls.get(successor),1);
++    }
++    console.log('PASS projection',source,target);
++  } finally {
++    complete();
++    await Promise.all([first.context.close(),second.context.close()]);
++  }
++}
+ async function testSharedShell(mobileOwner) {
+   const id = (await request('/api/providers/sessions',{provider:'claude',projectPath:project})).data.sessionId;
+   const first = await windowFor(id,mobileOwner,true);
+@@ -1187,7 +1288,10 @@ try {
+     throw error;
+   } finally { await empty.context.close(); }
+   if(shared && !selectedCase && !entryOnly){
+-    if (process.argv.includes('--editor')) {
++    if (projectionTest) {
++      for (const [source,target] of [[1440,390],[390,1440],[430,360],[360,430],[438,1440]])
++        await testProjection(source,target);
++    } else if (process.argv.includes('--editor')) {
+       const start = Number(editorOffset);
+       assert(Number.isInteger(start) && start >= 0 && start < editorCases.length);
+       for (const editorCase of editorCases.slice(start,start+editorBatchSize))

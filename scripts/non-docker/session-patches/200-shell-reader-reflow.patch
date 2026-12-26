@@ -1,0 +1,241 @@
+diff --git a/src/components/shell/view/subcomponents/TerminalReader.tsx b/src/components/shell/view/subcomponents/TerminalReader.tsx
+index f0be30f..ce9b69e 100644
+--- a/src/components/shell/view/subcomponents/TerminalReader.tsx
++++ b/src/components/shell/view/subcomponents/TerminalReader.tsx
+@@ -1,4 +1,4 @@
+-import type { IBufferCell, IBufferLine, IMarker, Terminal } from '@xterm/xterm';
++import type { IBuffer, IBufferCell, IBufferLine, IMarker, Terminal } from '@xterm/xterm';
+ import { useLayoutEffect, useRef } from 'react';
+ 
+ import { useShellAppearance } from '../../hooks/useShellAppearance';
+@@ -91,16 +91,44 @@ const tableEdge = /^[├└]─+(?:[┼┴]─+)+[┤┘]$/;
+ const tableLine = /^│.*│$/;
+ const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}，。？！、：；]/u;
+ 
+-function continuation(previous: IBufferLine | undefined, line: IBufferLine | undefined, cols: number) {
+-  if (!previous || !line || line.isWrapped || previous.isWrapped) return false;
+-  const text = previous.translateToString(true);
+-  const next = line.translateToString(true);
+-  if (!/^(?:  |[●⏺] )[\p{L}“「]/u.test(text) || !/^  [\p{L}“「]/u.test(next)) return false;
+-  if (/^(?:  )(?:const|let|var|function|return|class|def|import|export|if|for|while)\b/.test(text) ||
+-      /[{};=|]| {3}|[。！？.!?:：]$/u.test(text) || /[{};=|]| {3}/.test(next)) return false;
+-  const tail = previous.translateToString(true, Math.max(0, cols - 5));
+-  if (!tail || (!cjk.test(text) && !text.trim().includes(' '))) return false;
+-  return true;
++const listPrefix = /^(?:[-*•]|\d+[.)])(?:\s|$)|^\d+、/u;
++const proseStart = /^[\p{L}\p{N}“「『（《，。！？：；、）》」』]/u;
++const codeLine = /^(?:const|let|var|function|return|class|def|import|export|if|for|while|async|await|from|else|throw|type|interface)\b|[{};=|]| {3}|\w\(/u;
++
++function proseCell(line: IBufferLine, cell: IBufferCell) {
++  return line.getCell(2, cell) && cell.isBgDefault() && !cell.isInverse() && !cell.isInvisible();
++}
++
++function continuation(buffer: IBuffer, index: number, cols: number, cell: IBufferCell): string | null {
++  const previous = buffer.getLine(index)!;
++  const line = buffer.getLine(index + 1)!;
++  if (line.isWrapped || previous.isWrapped || !proseCell(previous, cell) || !proseCell(line, cell)) return null;
++  const left = previous.translateToString(true);
++  if (!/^(?:  |[●⏺] )/u.test(left)) return null;
++  const right = line.translateToString(true);
++  if (!right.startsWith('  ')) return null;
++  const before = left.slice(2);
++  const after = right.slice(2);
++  const marker = before.match(listPrefix)?.[0];
++  if ((!marker && !proseStart.test(before)) || !proseStart.test(after) || listPrefix.test(after) ||
++      codeLine.test(before) || codeLine.test(after)) return null;
++
++  let end = Math.min(previous.length, cols);
++  while (end && previous.getCell(end - 1, cell) && cell.getWidth() && !cell.getChars().trim()) end--;
++  const space = cols - end;
++  if (space < 2 && (cjk.test(before.slice(-1)) || cjk.test(after[0]))) return '';
++
++  if (!marker && !cjk.test(before) && !before.includes(' ') && !/^[●⏺]/u.test(left)) return null;
++  let wordEnd = 2;
++  while (wordEnd < cols && line.getCell(wordEnd, cell)) {
++    if (cell.getWidth() && !cell.getChars().trim()) break;
++    wordEnd++;
++  }
++  if (wordEnd - 2 < space) return null;
++  if (marker !== before && cjk.test(before.slice(-1)) && cjk.test(after[0])) return null;
++  if (space && !marker && left.startsWith('  ') && !cjk.test(before) && !/[.!?]/.test(before + after) &&
++      !buffer.getLine(index - 1)?.translateToString(true) && !buffer.getLine(index + 2)?.translateToString(true)) return null;
++  return ' ';
+ }
+ 
+ function formatTables(rows: HTMLElement[], theme: Palette) {
+@@ -192,17 +220,17 @@ function observeScreen(terminal: Terminal, reader: HTMLElement, currentTheme: {
+     const internal = terminal as Terminal & { _core?: { coreService?: { isCursorHidden?: boolean } } };
+     const cursorRow = internal._core?.coreService?.isCursorHidden ? -1 : buffer.baseY + buffer.cursorY;
+     end = Math.max(end, cursorRow + 1);
+-    const rowAt = (index: number) => {
++    const joinAt = (index: number) => normal && index >= start && index + 1 < end
++      ? continuation(buffer, index, terminal.cols, cell)
++      : null;
++    const rowAt = (index: number, skip: boolean, join: string | null) => {
+       const line = buffer.getLine(index)!;
+       const next = index + 1 < end ? buffer.getLine(index + 1) : undefined;
+-      const join = normal && continuation(line, next, terminal.cols);
+-      const skip = normal && index > start && continuation(buffer.getLine(index - 1), line, terminal.cols);
+       const row = renderRow(theme, palette, line, cell, terminal.cols, Boolean(next?.isWrapped), skip, index === cursorRow ? buffer.cursorX : -1);
+       if (/^\s*[─━═]{8,}\s*$/u.test(row.textContent || '')) {
+         row.style.cssText = 'display:block;overflow:hidden;white-space:pre;max-width:100%';
+       } else if (next && !next.isWrapped) {
+-        if (!join) row.append('\n');
+-        else if (!cjk.test(row.textContent?.slice(-1) || '') && !cjk.test(next.translateToString(true,2,3))) row.append(' ');
++        if (join !== '') row.append(join ?? '\n');
+       }
+       return row;
+     };
+@@ -222,7 +250,13 @@ function observeScreen(terminal: Terminal, reader: HTMLElement, currentTheme: {
+       changed--;
+     }
+     const renderRange = (first: number, last: number) => {
+-      const rows = Array.from({length:last - first}, (_, offset) => rowAt(first + offset));
++      let join = joinAt(first - 1);
++      const rows = Array.from({length:last - first}, (_, offset) => {
++        const index = first + offset;
++        const skip = join !== null;
++        join = joinAt(index);
++        return rowAt(index, skip, join);
++      });
+       if (normal) formatTables(rows, theme);
+       for (let index = first; index < last; index++) {
+         const row = rows[index - first];
+@@ -321,12 +355,17 @@ function observeScreen(terminal: Terminal, reader: HTMLElement, currentTheme: {
+     reset = true;
+     paint(false, true);
+   };
++  reader.addEventListener('scroll', scroll);
++  paint();
++  let width = reader.clientWidth;
++  let height = reader.clientHeight;
+   const observer = new ResizeObserver(() => {
++    if (width === reader.clientWidth && height === reader.clientHeight) return;
++    width = reader.clientWidth;
++    height = reader.clientHeight;
+     if (following) reader.scrollTop = reader.scrollHeight;
+   });
+   observer.observe(reader);
+-  reader.addEventListener('scroll', scroll);
+-  paint();
+   return () => {
+     history.onRestore = undefined;
+     history.schedule = undefined;
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index 569cc35..cbee0c3 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -877,6 +877,18 @@ test('Shell appearance: shared viewer keeps history and a handoff invalidates a
+     publish({phase:'running', side:'shell', roundId:'busy', controlEpoch, ownerConnected:true, isOwner:!mirror, hasOwner:true});
+     send(peer, {type:'round_terminal_control', sessionId, instanceId:'test', controlEpoch, questionId:null, mirror, roundId:'busy'});
+   };
++  await page.evaluate(() => {
++    const observer = new MutationObserver(() => {
++      const reader = document.querySelector('[data-terminal-reader]');
++      if (!reader?.textContent.includes('item-117')) return;
++      observer.disconnect();
++      requestAnimationFrame(() => {
++        reader.scrollTop = 260;
++        requestAnimationFrame(() => { window.firstScroll = reader.scrollTop; });
++      });
++    });
++    observer.observe(document.body,{childList:true,subtree:true});
++  });
+   send(peer, {type:'round_terminal_snapshot', sessionId, cols:104, rows:32});
+   const output = Array.from({length:118}, (_, index) => 'item-' + index + ' 测试内容').join('\r\n');
+   send(peer, {type:'output', data:output});
+@@ -885,8 +897,8 @@ test('Shell appearance: shared viewer keeps history and a handoff invalidates a
+   const reader = page.locator('[data-terminal-reader]');
+   await reader.waitFor();
+   await until(() => reader.evaluate(element => element.textContent.includes('item-117')));
+-  await reader.evaluate(element => element.scrollTop = 260);
+-  await delay(160);
++  await page.waitForFunction(() => window.firstScroll !== undefined);
++  assert.equal(await page.evaluate(() => window.firstScroll),260);
+   const center = () => reader.evaluate(element => {
+     const middle = element.getBoundingClientRect().top + element.clientHeight / 2;
+     return [...element.children].find(row => row.getBoundingClientRect().bottom >= middle)?.textContent;
+@@ -1305,6 +1317,83 @@ test('read-only mirror wraps long desktop rows and joins phone soft wraps withou
+   }
+ });
+ 
++for (const [cols, width] of [[44,1440],[132,390],[36,430],[44,360]]) {
++  test('shared reader reflows Claude rows locally, '+cols+' columns to '+width+'px', async context => {
++    const phone = width < 768;
++    const shared = await browser.newContext({viewport:{width,height:900},isMobile:phone,hasTouch:phone,serviceWorkers:'block'});
++    context.after(() => shared.close());
++    await shared.addInitScript(() => document.addEventListener('readystatechange', () => {
++      if (document.readyState !== 'interactive') return;
++      const meta = document.createElement('meta');
++      meta.name = 'igemini-shared-shell';
++      document.head.appendChild(meta);
++    }));
++    const {page,requests,sessionId,send,publish} = await openApp(context,{shared,holdTerminal:true,mirrorFirst:true});
++    await page.getByRole('button').filter({hasText:/^Shell$/,visible:true}).first().click();
++    const {peer,frame} = await until(() => requests.find(({frame}) => frame.type === 'init' && frame.shared === 1));
++    const role = (mirror, controlEpoch) => {
++      publish({shared:true,phase:'running',side:'shell',roundId:'busy',controlEpoch,hasOwner:true,isOwner:!mirror,ownerConnected:true});
++      send(peer,{type:'round_terminal_control',sessionId,instanceId:'fixture',controlEpoch,questionId:null,mirror,roundId:'busy'});
++    };
++    const emit = data => send(peer,{type:'output',data});
++    const reader = page.locator('[data-terminal-reader]');
++    const full = ending => ('阅读不同宽度的文本'.repeat(cols).slice(0, (cols-4)/2) + ending);
++    const first = full('。');
++    const second = full('行');
++    const rest = '，标点不应单独换行。';
++    const english = 'The next word will not fit ' + 'x'.repeat(cols - 35);
++    const paragraph = '⏺ ' + first + second + rest;
++    send(peer,{type:'round_terminal_snapshot',sessionId,cols,rows:36});
++    emit('⏺ \x1b[32m'+first+'\x1b[0m\r\n  '+second);
++    role(true,1);
++    send(peer,{type:'round_terminal_ready',sessionId,roundId:'busy',truncated:false});
++    await reader.waitFor();
++    await until(async () => (await reader.textContent()).includes(second));
++    emit('\r\n  '+rest+'\r\n\r\n'+[
++      '  1.', '  '+first, '  '+second, '  2. 新的条目', '  - '+first.slice(1), '  '+rest,
++      '', '  '+english, '  another word follows.', '', '  手动换行。', '  下一行保留。',
++      '  const value = 1;', '  return value;', '  '+second, '  ❯ Continue', '  2. Cancel', '',
++      '  '+english, '  another output line', '', '  '+second, '  3、下一项', '',
++      '  '+second, '  \x1b[7m当前选项\x1b[27m', 'DONE'
++    ].join('\r\n'));
++    await until(async () => (await reader.textContent()).includes('DONE'));
++    const text = await reader.textContent();
++    assert.ok(text.startsWith(paragraph+'\n\n'),text);
++    assert.ok(text.includes('  1. '+first+second+'\n  2. 新的条目\n  - '+first.slice(1)+rest+'\n\n'));
++    assert.ok(text.includes(english+' another word follows.\n\n  手动换行。\n  下一行保留。'));
++    assert.ok(text.includes('  const value = 1;\n  return value;\n  '+second+'\n  ❯ Continue\n  2. Cancel\n'));
++    assert.ok(text.includes(english+'\n  another output line\n\n  '+second+'\n  3、下一项\n'));
++    assert.ok(text.includes(second+'\n  当前选项\nDONE'));
++    assert.ok(await reader.locator('[style*="color"]').count());
++    const layout = () => reader.evaluate(element => {
++      const range = document.createRange();
++      range.setStart(element.firstChild,0);
++      range.setEndAfter(element.children[2]);
++      const rows = new Set(Array.from(range.getClientRects(),rect => Math.round(rect.top)));
++      return {rows:rows.size, width:element.clientWidth, overflow:element.scrollWidth-element.clientWidth};
++    });
++    const before = await layout();
++    assert.equal(before.overflow,0);
++    await page.setViewportSize({width:phone ? 1200 : 360,height:800});
++    await until(async () => phone ? (await layout()).rows < before.rows : (await layout()).rows > before.rows);
++    assert.equal(await reader.textContent(),text);
++    assert.equal((await layout()).overflow,0);
++    await page.setViewportSize({width,height:900});
++    await until(async () => {
++      const restored = await layout();
++      return restored.width === before.width && restored.rows === before.rows;
++    });
++    assert(!requests.some(({frame}) => ['input','resize','round.claim','round.takeover'].includes(frame.type)));
++    role(false,2);
++    await reader.waitFor({state:'detached'});
++    await until(() => {
++      const resize = requests.findLast(({frame}) => frame.type === 'resize')?.frame;
++      return resize?.controlEpoch === 2 && resize.cols === frame.cols;
++    });
++    assert.equal(requests.filter(({frame}) => frame.type === 'init').length,1);
++  });
++}
++
+ for (const phone of [true,false]) test('reader restores history once without flashing or resizing, viewer phone='+phone,async context=>{
+   const {page,requests,sessionId,send}=await openApp(context,{holdTerminal:true,mirrorFirst:true});
+   await page.setViewportSize({width:phone?390:1366,height:844});

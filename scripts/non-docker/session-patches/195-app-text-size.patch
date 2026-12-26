@@ -1,0 +1,762 @@
+diff --git a/src/components/chat/hooks/useChatComposerState.ts b/src/components/chat/hooks/useChatComposerState.ts
+index c7b4116..528315e 100644
+--- a/src/components/chat/hooks/useChatComposerState.ts
++++ b/src/components/chat/hooks/useChatComposerState.ts
+@@ -8,6 +8,7 @@ import type {
+   TouchEvent,
+ } from 'react';
+ import { useDropzone } from 'react-dropzone';
++import { mobileText, onTextResize } from '../../../hooks/useAppTextSize';
+ 
+ import { authenticatedFetch } from '../../../utils/api';
+ import { newRequestId, type QueuedMessage, type RoundObserver } from '../../session-rounds/roundObserver';
+@@ -522,28 +523,33 @@ export function useChatComposerState({
+     if (!target || !body) return;
+     let lastWidth = -1;
+     let lastHeight = -1;
+-    const update = () => {
++    const update = (reflow = false) => {
+       const width = body.clientWidth;
+       const height = window.innerHeight;
+-      if (width === lastWidth && height === lastHeight) return;
++      if (!reflow && width === lastWidth && height === lastHeight) return;
+       lastWidth = width;
+       lastHeight = height;
+       if (!width) return;
+       const desktop = window.matchMedia('(min-width: 768px), (hover: hover) and (pointer: fine)').matches;
+       target.rows = desktop ? 3 : 2;
+-      target.style.maxHeight = desktop ? Math.min(300, Math.floor(height * 0.4)) + 'px' : '';
++      const viewportLimit = Math.floor(height * 0.4);
++      target.style.maxHeight = desktop ? Math.min(300, viewportLimit) + 'px' : mobileText ? viewportLimit + 'px' : '';
+       const top = target.scrollTop;
++      const atEnd = reflow && target.selectionStart === target.value.length;
+       resizeTextarea(target);
+-      target.scrollTop = top;
++      target.scrollTop = atEnd ? target.scrollHeight : top;
+       syncInputOverlayScroll(target);
+     };
+-    const observer = new ResizeObserver(update);
++    const resize = () => update();
++    const observer = new ResizeObserver(resize);
+     observer.observe(body);
+-    window.addEventListener('resize', update);
++    const unsubscribe = onTextResize(() => update(true));
++    window.addEventListener('resize', resize);
+     update();
+     return () => {
++      unsubscribe();
+       observer.disconnect();
+-      window.removeEventListener('resize', update);
++      window.removeEventListener('resize', resize);
+     };
+   }, [draftKey, resizeTextarea, syncInputOverlayScroll]);
+ 
+diff --git a/src/components/code-editor/view/CodeEditor.tsx b/src/components/code-editor/view/CodeEditor.tsx
+index de65188..ba03f44 100644
+--- a/src/components/code-editor/view/CodeEditor.tsx
++++ b/src/components/code-editor/view/CodeEditor.tsx
+@@ -252,7 +252,7 @@ export default function CodeEditor({
+   return (
+     <>
+       <style>{getEditorStyles(isDarkMode)}</style>
+-      <div className={outerContainerClassName}>
++      <div data-code-editor className={outerContainerClassName}>
+         <div className={innerContainerClassName}>
+           <CodeEditorHeader
+             file={file}
+diff --git a/src/components/code-editor/view/subcomponents/CodeEditorBinaryFile.tsx b/src/components/code-editor/view/subcomponents/CodeEditorBinaryFile.tsx
+index df58c63..f9d8de2 100644
+--- a/src/components/code-editor/view/subcomponents/CodeEditorBinaryFile.tsx
++++ b/src/components/code-editor/view/subcomponents/CodeEditorBinaryFile.tsx
+@@ -73,7 +73,7 @@ export default function CodeEditorBinaryFile({
+     : 'bg-background shadow-2xl flex flex-col w-full h-full md:rounded-lg md:shadow-2xl md:w-full md:max-w-2xl md:h-auto md:max-h-[60vh]';
+ 
+   return (
+-    <div className={containerClassName}>
++    <div data-code-editor className={containerClassName}>
+       <div className={innerClassName}>
+         <div className="flex flex-shrink-0 items-center justify-between border-b border-border px-3 py-1.5">
+           <div className="flex min-w-0 flex-1 items-center gap-2">
+diff --git a/src/components/code-editor/view/subcomponents/CodeEditorMediaPreview.tsx b/src/components/code-editor/view/subcomponents/CodeEditorMediaPreview.tsx
+index 62cdbab..ceabf82 100644
+--- a/src/components/code-editor/view/subcomponents/CodeEditorMediaPreview.tsx
++++ b/src/components/code-editor/view/subcomponents/CodeEditorMediaPreview.tsx
+@@ -279,7 +279,7 @@ export default function CodeEditorMediaPreview({
+     : 'bg-background shadow-2xl flex flex-col w-full h-full md:rounded-lg md:shadow-2xl md:w-full md:max-w-6xl md:h-[80vh] md:max-h-[80vh]';
+ 
+   return (
+-    <div className={containerClassName}>
++    <div data-code-editor className={containerClassName}>
+       <div className={innerClassName}>
+         {header}
+         {previewBody}
+diff --git a/src/components/settings/view/SettingsRow.tsx b/src/components/settings/view/SettingsRow.tsx
+index 0de1e53..82b759f 100644
+--- a/src/components/settings/view/SettingsRow.tsx
++++ b/src/components/settings/view/SettingsRow.tsx
+@@ -10,7 +10,7 @@ type SettingsRowProps = {
+ 
+ export default function SettingsRow({ label, description, children, className }: SettingsRowProps) {
+   return (
+-    <div className={cn('flex items-center justify-between gap-4 px-4 py-4', className)}>
++    <div className={cn('settings-row flex items-center justify-between gap-4 px-4 py-4', className)}>
+       <div className="min-w-0 flex-1">
+         <div className="text-sm font-medium text-foreground">{label}</div>
+         {description && (
+diff --git a/src/components/settings/view/tabs/AppearanceSettingsTab.tsx b/src/components/settings/view/tabs/AppearanceSettingsTab.tsx
+index 5a4ce7e..d5d29d1 100644
+--- a/src/components/settings/view/tabs/AppearanceSettingsTab.tsx
++++ b/src/components/settings/view/tabs/AppearanceSettingsTab.tsx
+@@ -1,4 +1,5 @@
+ import { Minus, Plus } from 'lucide-react';
++import { DEFAULT_TEXT, MAX_TEXT, MIN_TEXT, mobileText, setAppTextSize, useAppTextSize } from '../../../../hooks/useAppTextSize';
+ import { MAX_FONT, MIN_FONT, updateAppearance, useShellAppearance, type ShellTheme } from '../../../shell/hooks/useShellAppearance';
+ import { useTranslation } from 'react-i18next';
+ import { DarkModeToggle } from '../../../../shared/view/ui';
+@@ -19,6 +20,38 @@ type AppearanceSettingsTabProps = {
+   onCodeEditorFontSizeChange: (value: string) => void;
+ };
+ 
++function TextSizeRow({ label, size, min, max, isDefault, onChange }: {
++  label: string;
++  size: number;
++  min: number;
++  max: number;
++  isDefault: boolean;
++  onChange: (value: number | null) => void;
++}) {
++  const { t } = useTranslation('settings');
++  const fontButton = 'flex h-10 min-w-10 items-center justify-center rounded-md px-2 text-sm hover:bg-accent disabled:opacity-40';
++  return (
++    <SettingsRow label={label}>
++      <div role="group" aria-label={label}
++        className="flex w-44 items-center justify-between rounded-lg border border-input bg-card text-foreground touch-manipulation">
++        <button type="button" className={fontButton} disabled={size <= min}
++          aria-label={t('appearanceSettings.shell.smaller')} onClick={() => onChange(size - 1)}>
++          <Minus size={16} />
++        </button>
++        <button type="button" className={fontButton} aria-live="polite"
++          aria-label={t('appearanceSettings.shell.reset', { size })}
++          title={t('appearanceSettings.shell.reset', { size })} onClick={() => onChange(null)}>
++          {isDefault ? t('appearanceSettings.shell.default') : size}
++        </button>
++        <button type="button" className={fontButton} disabled={size >= max}
++          aria-label={t('appearanceSettings.shell.larger')} onClick={() => onChange(size + 1)}>
++          <Plus size={16} />
++        </button>
++      </div>
++    </SettingsRow>
++  );
++}
++
+ export default function AppearanceSettingsTab({
+   projectSortOrder,
+   onProjectSortOrderChange,
+@@ -30,10 +63,10 @@ export default function AppearanceSettingsTab({
+ }: AppearanceSettingsTabProps) {
+   const { t } = useTranslation('settings');
+   const { theme, fontSize, isDefault } = useShellAppearance();
+-  const fontButton = 'flex h-10 min-w-10 items-center justify-center rounded-md px-2 text-sm hover:bg-accent disabled:opacity-40';
++  const textSize = useAppTextSize();
+ 
+   return (
+-    <div className="space-y-8">
++    <div className="app-appearance space-y-8">
+       <SettingsSection title={t('appearanceSettings.darkMode.label')}>
+         <SettingsCard>
+           <SettingsRow
+@@ -46,8 +79,13 @@ export default function AppearanceSettingsTab({
+       </SettingsSection>
+ 
+       <SettingsSection title={t('mainTabs.appearance')}>
+-        <SettingsCard>
++        <SettingsCard divided={mobileText}>
+           <LanguageSelector />
++          {mobileText && (
++            <TextSizeRow label={t('appearanceSettings.appTextSize')} size={textSize}
++              min={MIN_TEXT} max={MAX_TEXT} isDefault={textSize === DEFAULT_TEXT}
++              onChange={value => setAppTextSize(value ?? DEFAULT_TEXT)} />
++          )}
+         </SettingsCard>
+       </SettingsSection>
+ 
+@@ -65,24 +103,9 @@ export default function AppearanceSettingsTab({
+               ))}
+             </select>
+           </SettingsRow>
+-          <SettingsRow label={t('appearanceSettings.shell.size')}>
+-            <div role="group" aria-label={t('appearanceSettings.shell.size')}
+-              className="flex w-44 items-center justify-between rounded-lg border border-input bg-card text-foreground touch-manipulation">
+-              <button type="button" className={fontButton} disabled={fontSize <= MIN_FONT}
+-                aria-label={t('appearanceSettings.shell.smaller')} onClick={() => updateAppearance({ size: fontSize - 1 })}>
+-                <Minus size={16} />
+-              </button>
+-              <button type="button" className={fontButton} aria-live="polite"
+-                aria-label={t('appearanceSettings.shell.reset', { size: fontSize })}
+-                title={t('appearanceSettings.shell.reset', { size: fontSize })} onClick={() => updateAppearance({ size: null })}>
+-                {isDefault ? t('appearanceSettings.shell.default') : fontSize}
+-              </button>
+-              <button type="button" className={fontButton} disabled={fontSize >= MAX_FONT}
+-                aria-label={t('appearanceSettings.shell.larger')} onClick={() => updateAppearance({ size: fontSize + 1 })}>
+-                <Plus size={16} />
+-              </button>
+-            </div>
+-          </SettingsRow>
++          <TextSizeRow label={t('appearanceSettings.shell.size')} size={fontSize}
++            min={MIN_FONT} max={MAX_FONT} isDefault={isDefault}
++            onChange={size => updateAppearance({ size })} />
+         </SettingsCard>
+       </SettingsSection>
+ 
+diff --git a/src/hooks/useAppTextSize.ts b/src/hooks/useAppTextSize.ts
+new file mode 100644
+index 0000000..8c63d05
+--- /dev/null
++++ b/src/hooks/useAppTextSize.ts
+@@ -0,0 +1,86 @@
++import { useSyncExternalStore } from 'react';
++
++const key = 'igemini.app.textSize.v1';
++export const MIN_TEXT = 14;
++export const DEFAULT_TEXT = 16;
++export const MAX_TEXT = 20;
++
++function isMobileClient() {
++  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
++  const hints = (navigator as Navigator & { userAgentData?: { mobile: boolean } }).userAgentData;
++  const bridge = (window as Window & { iGeminiBack?: { postMessage?: unknown } }).iGeminiBack;
++  if (typeof bridge?.postMessage === 'function') return true;
++  if (typeof hints?.mobile === 'boolean') return hints.mobile;
++  return navigator.maxTouchPoints > 0 && window.matchMedia('(pointer: coarse) and (hover: none)').matches
++    && !window.matchMedia('(any-pointer: fine)').matches;
++}
++
++export const mobileText = isMobileClient();
++
++function readSize() {
++  try {
++    const value = Number(localStorage.getItem(key));
++    if (Number.isInteger(value) && value >= MIN_TEXT && value <= MAX_TEXT) return value;
++  } catch {}
++  return DEFAULT_TEXT;
++}
++
++let size = DEFAULT_TEXT;
++const listeners = new Set<() => void>();
++
++export function onTextResize(listener: () => void) {
++  listeners.add(listener);
++  return () => { listeners.delete(listener); };
++}
++
++function keepReadingPosition(pane: HTMLElement) {
++  if (pane.scrollHeight - pane.clientHeight - pane.scrollTop <= 2) {
++    return () => { pane.scrollTop = pane.scrollHeight; };
++  }
++  const offset = (item: Element) => item.getBoundingClientRect().top - pane.getBoundingClientRect().top;
++  const top = pane.getBoundingClientRect().top;
++  const visible = (item: Element) => item.getBoundingClientRect().bottom > top;
++  const message = Array.from(pane.querySelectorAll('.chat-message')).find(visible);
++  if (!message) return;
++  const anchor = Array.from(message.querySelectorAll('.prose > *')).find(visible) ?? message;
++  const height = anchor.getBoundingClientRect().height;
++  const before = offset(anchor);
++  const fraction = height > pane.clientHeight && before < 0 ? -before / height : 0;
++  return () => {
++    const target = fraction ? -fraction * anchor.getBoundingClientRect().height : before;
++    pane.scrollTop += offset(anchor) - target;
++  };
++}
++
++function applySize(next: number) {
++  if (!mobileText || (next === size && document.documentElement.hasAttribute('data-app-text'))) return;
++  const pane = document.querySelector('.chat-message')?.closest<HTMLElement>('.overflow-y-auto');
++  const restore = pane?.clientHeight ? keepReadingPosition(pane) : null;
++  size = next;
++  const root = document.documentElement;
++  root.style.setProperty('--app-reading', (size / DEFAULT_TEXT) + 'rem');
++  root.dataset.appText = String(size);
++  listeners.forEach(listener => listener());
++  restore?.();
++}
++
++export function initAppTextSize() {
++  if (!mobileText) return;
++  applySize(readSize());
++  window.addEventListener('storage', event => {
++    if (event.key === key || event.key === null) applySize(readSize());
++  });
++}
++
++export function setAppTextSize(next: number) {
++  if (!mobileText || !Number.isInteger(next) || next < MIN_TEXT || next > MAX_TEXT) return;
++  try {
++    if (next === DEFAULT_TEXT) localStorage.removeItem(key);
++    else localStorage.setItem(key, String(next));
++  } catch {}
++  applySize(next);
++}
++
++export function useAppTextSize() {
++  return useSyncExternalStore(onTextResize, () => size, () => DEFAULT_TEXT);
++}
+diff --git a/src/i18n/locales/de/settings.json b/src/i18n/locales/de/settings.json
+index 57bb7de..0b7c880 100644
+--- a/src/i18n/locales/de/settings.json
++++ b/src/i18n/locales/de/settings.json
+@@ -121,6 +121,7 @@
+     }
+   },
+   "appearanceSettings": {
++    "appTextSize": "App-Textgröße",
+     "shell": {
+       "theme": "Design",
+       "app": "Wie App",
+diff --git a/src/i18n/locales/en/settings.json b/src/i18n/locales/en/settings.json
+index 6a11e83..5ed019a 100644
+--- a/src/i18n/locales/en/settings.json
++++ b/src/i18n/locales/en/settings.json
+@@ -148,6 +148,7 @@
+     }
+   },
+   "appearanceSettings": {
++    "appTextSize": "App Text Size",
+     "shell": {
+       "theme": "Theme",
+       "app": "Follow App",
+diff --git a/src/i18n/locales/fr/settings.json b/src/i18n/locales/fr/settings.json
+index 9fea609..b0f1e5e 100644
+--- a/src/i18n/locales/fr/settings.json
++++ b/src/i18n/locales/fr/settings.json
+@@ -121,6 +121,7 @@
+     }
+   },
+   "appearanceSettings": {
++    "appTextSize": "Texte de l’appli",
+     "shell": {
+       "theme": "Thème",
+       "app": "Comme l’app",
+diff --git a/src/i18n/locales/it/settings.json b/src/i18n/locales/it/settings.json
+index 049a1c0..1301f8c 100644
+--- a/src/i18n/locales/it/settings.json
++++ b/src/i18n/locales/it/settings.json
+@@ -121,6 +121,7 @@
+     }
+   },
+   "appearanceSettings": {
++    "appTextSize": "Testo dell’app",
+     "shell": {
+       "theme": "Tema",
+       "app": "Come l’app",
+diff --git a/src/i18n/locales/ja/settings.json b/src/i18n/locales/ja/settings.json
+index 99ec6c1..5b63d22 100644
+--- a/src/i18n/locales/ja/settings.json
++++ b/src/i18n/locales/ja/settings.json
+@@ -121,6 +121,7 @@
+     }
+   },
+   "appearanceSettings": {
++    "appTextSize": "アプリの文字サイズ",
+     "shell": {
+       "theme": "テーマ",
+       "app": "アプリに合わせる",
+diff --git a/src/i18n/locales/ko/settings.json b/src/i18n/locales/ko/settings.json
+index 59a2d2f..7597d00 100644
+--- a/src/i18n/locales/ko/settings.json
++++ b/src/i18n/locales/ko/settings.json
+@@ -121,6 +121,7 @@
+     }
+   },
+   "appearanceSettings": {
++    "appTextSize": "앱 글자 크기",
+     "shell": {
+       "theme": "테마",
+       "app": "앱 설정 따르기",
+diff --git a/src/i18n/locales/ru/settings.json b/src/i18n/locales/ru/settings.json
+index ada57e4..2fde060 100644
+--- a/src/i18n/locales/ru/settings.json
++++ b/src/i18n/locales/ru/settings.json
+@@ -121,6 +121,7 @@
+     }
+   },
+   "appearanceSettings": {
++    "appTextSize": "Текст приложения",
+     "shell": {
+       "theme": "Тема",
+       "app": "Как в приложении",
+diff --git a/src/i18n/locales/tr/settings.json b/src/i18n/locales/tr/settings.json
+index ae8ad2b..1b59201 100644
+--- a/src/i18n/locales/tr/settings.json
++++ b/src/i18n/locales/tr/settings.json
+@@ -122,6 +122,7 @@
+     }
+   },
+   "appearanceSettings": {
++    "appTextSize": "Uygulama yazı boyutu",
+     "shell": {
+       "theme": "Tema",
+       "app": "Uygulama gibi",
+diff --git a/src/i18n/locales/zh-CN/settings.json b/src/i18n/locales/zh-CN/settings.json
+index ef8371c..91fde21 100644
+--- a/src/i18n/locales/zh-CN/settings.json
++++ b/src/i18n/locales/zh-CN/settings.json
+@@ -123,6 +123,7 @@
+     }
+   },
+   "appearanceSettings": {
++    "appTextSize": "界面字号",
+     "shell": {
+       "theme": "主题",
+       "app": "跟随应用",
+diff --git a/src/i18n/locales/zh-TW/settings.json b/src/i18n/locales/zh-TW/settings.json
+index 5a0d4f0..8f4ac0c 100644
+--- a/src/i18n/locales/zh-TW/settings.json
++++ b/src/i18n/locales/zh-TW/settings.json
+@@ -122,6 +122,7 @@
+     }
+   },
+   "appearanceSettings": {
++    "appTextSize": "介面字級",
+     "shell": {
+       "theme": "主題",
+       "app": "跟隨應用程式",
+diff --git a/src/index.css b/src/index.css
+index 80d031e..95415bc 100644
+--- a/src/index.css
++++ b/src/index.css
+@@ -2,6 +2,105 @@
+ @tailwind components;
+ @tailwind utilities;
+ 
++[data-app-text] {
++  --app-label: max(.875rem, calc(var(--app-reading) - .0625rem));
++  --app-caption: max(.75rem, calc(var(--app-reading) * .8125));
++}
++
++[data-app-text] :is(.text-sm, .text-\[13px\]):not(:where([data-shell-theme] *, [data-code-editor] *, .cm-editor *, [data-shell-peer-turn] *)) {
++  font-size: var(--app-label);
++  line-height: 1.4;
++}
++
++[data-app-text] :is(.text-xs, .text-\[10px\], .text-\[11px\], .text-\[12px\]):not(:where([data-shell-theme] *, [data-code-editor] *, .cm-editor *, [data-shell-peer-turn] *, .absolute.rounded-full)) {
++  font-size: var(--app-caption);
++  line-height: 1.4;
++}
++
++[data-app-text] .text-base:not(:where([data-shell-theme] *, [data-code-editor] *, .cm-editor *, [data-shell-peer-turn] *)) {
++  font-size: max(1rem, var(--app-label));
++  line-height: 1.4;
++}
++
++[data-app-text] .pwa-header-safe .leading-tight {
++  line-height: 1.375rem;
++}
++
++[data-app-text] .pwa-header-safe .leading-tight.text-muted-foreground {
++  line-height: 1.1875rem;
++}
++
++[data-app-text] .chat-message :is(.font-serif, .prose-sm) {
++  font-size: var(--app-reading);
++  line-height: 1.55;
++  overflow-wrap: anywhere;
++}
++
++[data-app-text] .chat-message .prose pre {
++  font-size: var(--app-label) !important;
++}
++
++[data-app-text] .chat-composer-shell .chat-input-placeholder {
++  font-size: max(1rem, var(--app-reading));
++  line-height: 1.5;
++  overflow-wrap: anywhere;
++}
++
++[data-app-text] .app-appearance .settings-row {
++  container-type: inline-size;
++  flex-wrap: wrap;
++  gap: .5rem;
++}
++
++[data-app-text] .app-appearance .settings-row > :first-child {
++  flex: 1 1 4.5rem;
++  min-width: 0;
++  overflow-wrap: anywhere;
++}
++
++[data-app-text] .app-appearance .settings-row > :last-child {
++  max-width: 100%;
++  flex-shrink: 0;
++}
++
++[data-app-text] .app-appearance :is([role=group], select.w-44, .settings-row > select) {
++  width: min(11rem, 58cqi);
++  max-width: 100%;
++}
++
++[data-app-text] .app-appearance [role=group] {
++  min-width: min-content;
++}
++
++[data-app-text] .app-appearance [role=group] button {
++  padding-inline: 0;
++  min-height: 2.5rem;
++  height: auto;
++}
++
++[data-app-text] .app-appearance [role=group] button[aria-live] {
++  min-width: min-content;
++}
++
++[data-app-text] [data-slot=prompt-input-tools] {
++  min-width: 0;
++  flex-wrap: wrap;
++}
++
++[data-app-text] .chat-composer-shell {
++  container-type: inline-size;
++}
++
++@container (max-width: 23rem) {
++  [data-app-text] [data-slot=prompt-input-footer] {
++    padding-inline: .375rem;
++  }
++  [data-app-text] [data-slot=prompt-input-tools] button.h-8 {
++    padding-inline: .25rem;
++    column-gap: .25rem;
++  }
++}
++
+ [data-shell-theme] .xterm .xterm-viewport {
+   background-color: hsl(var(--background));
+   transition: none;
+diff --git a/src/main.jsx b/src/main.jsx
+index 0c88aea..d3b9116 100644
+--- a/src/main.jsx
++++ b/src/main.jsx
+@@ -1,6 +1,7 @@
+ import React from 'react'
+ import ReactDOM from 'react-dom/client'
+ import App from './App.tsx'
++import { initAppTextSize } from './hooks/useAppTextSize'
+ import './index.css'
+ import 'katex/dist/katex.min.css'
+ 
+@@ -14,6 +15,7 @@ if ('serviceWorker' in navigator) {
+   });
+ }
+ 
++initAppTextSize()
+ ReactDOM.createRoot(document.getElementById('root')).render(
+   <React.StrictMode>
+     <App />
+diff --git a/src/shared/view/ui/LanguageSelector.tsx b/src/shared/view/ui/LanguageSelector.tsx
+index bbc4a69..a4b2139 100644
+--- a/src/shared/view/ui/LanguageSelector.tsx
++++ b/src/shared/view/ui/LanguageSelector.tsx
+@@ -51,7 +51,7 @@ export default function LanguageSelector({ compact = false }: LanguageSelectorPr
+ 
+   // Full style for Settings page
+   return (
+-    <div className="flex items-center justify-between px-4 py-3.5">
++    <div className="settings-row flex items-center justify-between px-4 py-3.5">
+       <div>
+         <div className="text-sm font-medium text-foreground">
+           {t('account.languageLabel')}
+diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
+index 4f7cd12..6f17e10 100644
+--- a/tests/session-round-ui/browser.test.mjs
++++ b/tests/session-round-ui/browser.test.mjs
+@@ -330,7 +330,8 @@ async function openApp(t, { shared, storageState, account = 1, home = false, pro
+ }
+ 
+ async function openAndroid(context, options = {}) {
+-  const shared = await browser.newContext({ viewport: {width:390,height:844}, isMobile:true, hasTouch:true, serviceWorkers:'block' });
++  const shared = await browser.newContext({ viewport: {width:390,height:844}, isMobile:true, hasTouch:true,
++    userAgent: `Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 Chrome/${browser.version()} Mobile Safari/537.36`, serviceWorkers:'block' });
+   context.after(() => shared.close());
+   await shared.addInitScript(() => {
+     window.iGeminiBack = { postMessage(state) { window.backState = state; } };
+@@ -556,6 +557,142 @@ test('Switch mobile: shared wait keeps stop available and clears on a real conne
+   await page.getByRole('alert').filter({hasText:'fixture disconnect'}).waitFor();
+ });
+ 
++const fontOf = locator => locator.evaluate(element => getComputedStyle(element).fontSize);
++const appSize = dialog => dialog.getByRole('group', { name: 'App Text Size', exact: true });
++
++test('App text: mobile messages, draft, narrow toolbar, reading position, persistence and reset', async context => {
++  const { page, body, messages, composer, requests } = await openAndroid(context);
++  await page.setViewportSize({width:320,height:700});
++  for (let index = 0; index < 16; index++) {
++    messages.push({ ...body('Line ' + index + ' · a longer message with some mixed 中文文字 to wrap'), role: index % 2 ? 'assistant' : 'user' });
++  }
++  await page.reload();
++  const pane = page.locator('.chat-messages-pane:visible');
++  const answer = pane.locator('.chat-message .prose').last();
++  const user = pane.locator('.chat-message.user .font-serif').last();
++  await answer.waitFor();
++  for (const target of [user, answer, composer]) assert.equal(await fontOf(target), '16px');
++  const draft = '第一行文字\n' + 'hello world @file.txt '.repeat(5);
++  await composer.fill(draft);
++  const dialog = await shellSettings(page);
++  const control = appSize(dialog);
++  await control.waitFor();
++  const anchor = pane.locator('.chat-message').nth(8);
++  const top = () => anchor.evaluate(element => element.getBoundingClientRect().top);
++  await anchor.evaluate(element => element.scrollIntoView({block:'start'}));
++  const before = await top();
++  for (let step = 0; step < 4; step++) await control.getByRole('button', {name:'Larger text'}).click();
++  assert.ok(await control.getByRole('button', {name:'Larger text'}).isDisabled());
++  assert.ok(await control.evaluate(element => element.scrollWidth <= element.clientWidth &&
++    element.getBoundingClientRect().right <= innerWidth));
++  assert.ok(Math.abs(await top() - before) < 2);
++  for (const target of [user, answer, composer]) assert.equal(await fontOf(target), '20px');
++  assert.equal(await composer.inputValue(), draft);
++  const metrics = await page.locator('.chat-composer-shell .chat-input-placeholder').evaluateAll(elements =>
++    elements.map(element => [getComputedStyle(element).lineHeight, getComputedStyle(element).fontSize, element.clientWidth]));
++  assert.equal(metrics.length, 2);
++  assert.deepEqual(metrics[0], metrics[1]);
++  assert.ok(await composer.evaluate(element => element.scrollHeight <= element.clientHeight + 1 && element.scrollWidth <= element.clientWidth));
++  assert.ok(await page.locator('[data-slot=prompt-input-footer]').evaluate(element =>
++    element.scrollWidth <= element.clientWidth && element.getBoundingClientRect().right <= innerWidth));
++  await page.reload();
++  await answer.waitFor();
++  assert.equal(await fontOf(answer), '20px');
++  await composer.fill(draft.repeat(12));
++  await page.setViewportSize({width:700,height:320});
++  assert.equal(await fontOf(answer), '20px');
++  await until(() => composer.evaluate(element => element.scrollHeight > element.clientHeight &&
++    element.closest('[data-slot=prompt-input]').getBoundingClientRect().bottom <= innerHeight));
++  assert.equal(await composer.inputValue(), draft.repeat(12));
++  await composer.fill(draft);
++  await page.setViewportSize({width:320,height:700});
++  await shellSettings(page);
++  await pane.evaluate(element => { element.scrollTop = element.scrollHeight; });
++  await control.getByRole('button', {name:/Reset to default/}).click();
++  assert.equal(await fontOf(answer), '16px');
++  assert.ok(await pane.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop <= 2));
++  assert.ok(!requests.some(({frame}) => ['chat.send', 'chat.queue', 'input'].includes(frame.type)));
++});
++
++test('App text: the Shell is not resized, reconnected or reconfigured by app text changes', async context => {
++  const { page, tab, requests } = await openAndroid(context);
++  await tab('Shell');
++  const terminal = page.locator('[data-shell-theme] .xterm:visible').first();
++  await terminal.waitFor();
++  const dialog = await shellSettings(page);
++  const control = appSize(dialog);
++  await control.waitFor();
++  const original = await terminal.elementHandle();
++  const dimensions = () => original.evaluate(node => [node.isConnected, node.clientWidth, node.clientHeight]);
++  const before = await dimensions();
++  const initCount = requests.filter(({frame}) => frame.type === 'init').length;
++  const cursor = requests.length;
++  for (let step = 0; step < 4; step++) await control.getByRole('button', {name:'Larger text'}).click();
++  await delay(150);
++  assert.ok(!requests.slice(cursor).some(({frame}) => ['resize','input','round.takeover','round.stop'].includes(frame.type)));
++  assert.deepEqual(await dimensions(), before);
++  assert.equal(await shellSize(page), '16px');
++  assert.equal(requests.filter(({frame}) => frame.type === 'init').length, initCount);
++  assert.equal(await page.evaluate(() => localStorage.getItem('igemini.shell.appearance.v1')), null);
++});
++
++test('App text: files use app text while the editor keeps the same code font', async context => {
++  const { page, tab } = await openAndroid(context);
++  await page.route('**/api/projects/p1/files', route => route.fulfill({json:[{name:'sample.txt',type:'file',path:'sample.txt'}]}));
++  await page.route('**/api/projects/p1/file?*', route => route.fulfill({json:{content:'original'}}));
++  const measure = async expected => {
++    await tab('Files');
++    const file = page.getByText('sample.txt',{exact:true}).first();
++    await file.waitFor();
++    assert.equal(await fontOf(file), expected);
++    await file.click();
++    return fontOf(page.locator('.cm-content').first());
++  };
++  const initial = await measure('15px');
++  await page.evaluate(() => localStorage.setItem('igemini.app.textSize.v1', '20'));
++  await page.reload();
++  assert.equal(await measure('19px'), initial);
++});
++
++for (const mobile of [true, false, undefined]) test('App text: touch browser without a bridge, mobile=' + mobile, async context => {
++  const shared = await browser.newContext({viewport:{width:360,height:740},hasTouch:true,isMobile:true,serviceWorkers:'block'});
++  context.after(() => shared.close());
++  await shared.addInitScript(value => {
++    Object.defineProperty(navigator, 'userAgentData', {value: typeof value === 'boolean' ? {mobile:value} : undefined});
++    if (localStorage.getItem('igemini.app.textSize.v1') === null) localStorage.setItem('igemini.app.textSize.v1', 'invalid');
++  }, mobile);
++  const {page} = await openApp(context, {shared});
++  const enabled = mobile !== false;
++  assert.equal(await fontOf(page.locator('[data-round-chat] textarea:visible')), enabled ? '16px' : '14px');
++  const dialog = await shellSettings(page);
++  await dialog.getByRole('group', { name: 'Text Size', exact:true }).waitFor();
++  assert.equal(await appSize(dialog).count(), Number(enabled));
++  if (!enabled) return;
++  const label = dialog.getByText('App Text Size', {exact:true});
++  assert.equal(await fontOf(label), '15px');
++  assert.equal(await fontOf(dialog.locator('.app-appearance .text-xs').first()), '13px');
++  await appSize(dialog).getByRole('button', {name:'Smaller text'}).click();
++  assert.equal(await fontOf(label), '14px');
++  await appSize(dialog).getByRole('button', {name:'Smaller text'}).click();
++  assert.ok(await appSize(dialog).getByRole('button', {name:'Smaller text'}).isDisabled());
++  const second = await openApp(context, {shared});
++  assert.equal(await second.page.locator('html').getAttribute('data-app-text'), '14');
++  await appSize(dialog).getByRole('button', {name:/Reset to default/}).click();
++  await until(async () => await second.page.locator('html').getAttribute('data-app-text') === '16');
++});
++
++test('App text: narrow desktop does not adopt mobile text preferences', async context => {
++  const { page } = await openApp(context);
++  await page.setViewportSize({width:390,height:720});
++  await page.evaluate(() => localStorage.setItem('igemini.app.textSize.v1', '20'));
++  await page.reload();
++  assert.equal(await fontOf(page.locator('[data-round-chat] textarea:visible')), '14px');
++  assert.equal(await page.locator('html[data-app-text]').count(), 0);
++  const dialog = await shellSettings(page);
++  await dialog.getByRole('group', { name: 'Text Size', exact: true }).waitFor();
++  assert.equal(await appSize(dialog).count(), 0);
++});
++
+ test('Shell appearance: desktop follows the app at 14px and ignores invalid preferences', async context => {
+   const { page } = await openApp(context);
+   await page.evaluate(() => {
+@@ -585,7 +722,8 @@ test('Shell appearance: independent theme, step, restore and reload without reco
+   assert.equal(await page.evaluate(() => document.documentElement.classList.contains('dark')), false);
+   await page.locator('[data-shell-theme=dark] .xterm').waitFor();
+   await until(async () => (await background()) === 'rgb(20, 20, 20)');
+-  await dialog.getByRole('button', { name: 'Larger text' }).click();
++  const shellControl = dialog.getByRole('group', { name: 'Text Size', exact: true });
++  await shellControl.getByRole('button', { name: 'Larger text' }).click();
+   assert.equal(await shellSize(page), '17px');
+   assert.ok(await terminal.evaluate(element => element.isConnected));
+   assert.equal(requests.filter(({frame}) => frame.type === 'init').length, 1);
+@@ -596,10 +734,10 @@ test('Shell appearance: independent theme, step, restore and reload without reco
+   await page.locator('[data-shell-theme=dark] .xterm').waitFor();
+   assert.equal(await shellSize(page), '17px');
+   await shellSettings(page);
+-  await dialog.getByRole('button', { name: 'Smaller text' }).click();
+-  await dialog.getByRole('button', { name: 'Smaller text' }).click();
++  await shellControl.getByRole('button', { name: 'Smaller text' }).click();
++  await shellControl.getByRole('button', { name: 'Smaller text' }).click();
+   assert.equal(await shellSize(page), '15px');
+-  await dialog.getByRole('button', { name: /Reset to default/ }).click();
++  await shellControl.getByRole('button', { name: /Reset to default/ }).click();
+   assert.equal(await shellSize(page), '16px');
+   await theme.selectOption('light');
+   await until(async () => (await background()) === 'rgb(247, 246, 243)');
+@@ -823,6 +961,7 @@ test('Android Back: file editor checks unsaved content before leaving Files', as
+   const editor = page.locator('.cm-content').first();
+   await editor.click();
+   await page.keyboard.type('modified');
++  await page.getByText('Characters: ' + 'originalmodified'.length, {exact:true}).waitFor();
+   const prompts = [];
+   page.on('dialog', async dialog => {
+     prompts.push(dialog.message());
+@@ -842,6 +981,7 @@ test('Android Back: file editor checks unsaved content before leaving Files', as
+   await file.click();
+   await editor.click();
+   await page.keyboard.type('saved text');
++  await page.getByText('Characters: ' + 'originalsaved text'.length, {exact:true}).waitFor();
+   await page.getByTitle('Save',{exact:true}).click();
+   await page.getByTitle('Saved!',{exact:true}).waitFor();
+   assert.match(written,/saved text/);

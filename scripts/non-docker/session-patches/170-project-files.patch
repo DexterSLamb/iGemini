@@ -744,11 +744,12 @@ index 6a97ac2..1731d41 100644
      alternatives, selectRevision, saveFailed,
      input,
 diff --git a/src/components/chat/hooks/useFileMentions.tsx b/src/components/chat/hooks/useFileMentions.tsx
-index 4061605..a705265 100644
+index 4061605..5fb208b 100644
 --- a/src/components/chat/hooks/useFileMentions.tsx
 +++ b/src/components/chat/hooks/useFileMentions.tsx
-@@ -1,128 +1,90 @@
- import { useCallback, useEffect, useMemo, useState } from 'react';
+@@ -1,128 +1,120 @@
+-import { useCallback, useEffect, useMemo, useState } from 'react';
++import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
  import type { Dispatch, KeyboardEvent, RefObject, SetStateAction } from 'react';
 -import { api } from '../../../utils/api';
 +import { readFiles } from '../../../utils/projectFiles';
@@ -813,12 +814,29 @@ index 4061605..a705265 100644
 -  const [cursorPosition, setCursorPosition] = useState(0);
 -  const [atSymbolPosition, setAtSymbolPosition] = useState(-1);
 +  const [selection, setSelection] = useState({ draftKey, position: -1 });
++  const composing = useRef<HTMLTextAreaElement | null>(null);
++  const pendingCaret = useRef<{
++    node: HTMLTextAreaElement;
++    draftKey: string;
++    value: string;
++    position: number;
++  } | null>(null);
 +  const cursorPosition = selection.draftKey === draftKey ? selection.position : -1;
 +  const trackSelection = useCallback((node: HTMLTextAreaElement) => {
 +    const position = caret(node);
 +    setSelection(previous => previous.position === position && previous.draftKey === draftKey
 +      ? previous : { draftKey, position });
 +  }, [draftKey]);
++
++  useLayoutEffect(() => {
++    const insertion = pendingCaret.current;
++    if (!insertion) return;
++    pendingCaret.current = null;
++    const { node, position } = insertion;
++    if (insertion.draftKey !== draftKey || node !== textareaRef.current || node.readOnly ||
++        node === composing.current || node.value !== insertion.value || !node.matches(':focus')) return;
++    node.setSelectionRange(position, position);
++  });
  
    useEffect(() => {
 -    const abortController = new AbortController();
@@ -856,10 +874,23 @@ index 4061605..a705265 100644
      };
 -
 -    fetchProjectFiles();
++    const beginComposition = (event: Event) => {
++      if (event.target === textareaRef.current) composing.current = textareaRef.current;
++    };
++    const endComposition = (event: Event) => {
++      if (event.target === composing.current) composing.current = null;
++    };
++    document.addEventListener('compositionstart', beginComposition, true);
++    document.addEventListener('compositionend', endComposition, true);
++    document.addEventListener('blur', endComposition, true);
 +    document.addEventListener('selectionchange', sync, true);
 +    document.addEventListener('select', sync, true);
      return () => {
 -      abortController.abort();
++      composing.current = null;
++      document.removeEventListener('compositionstart', beginComposition, true);
++      document.removeEventListener('compositionend', endComposition, true);
++      document.removeEventListener('blur', endComposition, true);
 +      document.removeEventListener('selectionchange', sync, true);
 +      document.removeEventListener('select', sync, true);
      };
@@ -933,7 +964,7 @@ index 4061605..a705265 100644
  
    const activeFileMentions = useMemo(() => {
      if (!input || fileMentions.length === 0) {
-@@ -177,46 +139,44 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef
+@@ -177,46 +169,40 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef
  
    const selectFile = useCallback(
      (file: MentionableFile) => {
@@ -948,18 +979,20 @@ index 4061605..a705265 100644
 -      if (textareaRef.current && !textareaRef.current.matches(':focus')) {
 -        textareaRef.current.focus();
 +      const node = textareaRef.current;
-+      if (!node || node.readOnly || node.value !== input || !filteredFiles.includes(file)) return;
++      if (!node || node === composing.current || node.readOnly || node.value !== input || !filteredFiles.includes(file)) return;
 +      if (caret(node) !== cursorPosition) {
 +        trackSelection(node);
 +        return;
        }
+-
 +      const suffix = input.slice(cursorPosition);
 +      const prefix = input.slice(0, start) + file.path;
 +      const separator = /^\s/.test(suffix) ? '' : ' ';
 +      const newInput = prefix + separator + suffix;
 +      const newCursorPosition = prefix.length + (suffix.startsWith(' ') ? 1 : separator.length);
- 
++
 +      if (!node.matches(':focus')) node.focus();
++      pendingCaret.current = { node, draftKey, value: newInput, position: newCursorPosition };
        setInput(newInput);
 -      setCursorPosition(newCursorPosition);
 +      setSelection({ draftKey, position: newCursorPosition });
@@ -973,19 +1006,17 @@ index 4061605..a705265 100644
 -      if (!textareaRef.current) {
 -        return;
 -      }
-+      dismiss(request);
- 
-       requestAnimationFrame(() => {
+-
+-      requestAnimationFrame(() => {
 -        if (!textareaRef.current) {
 -          return;
 -        }
 -        textareaRef.current.setSelectionRange(newCursorPosition, newCursorPosition);
 -        if (!textareaRef.current.matches(':focus')) {
 -          textareaRef.current.focus();
-+        if (textareaRef.current === node && node.value === newInput && node.matches(':focus')) {
-+          node.setSelectionRange(newCursorPosition, newCursorPosition);
-         }
-       });
+-        }
+-      });
++      dismiss(request);
      },
 -    [input, atSymbolPosition, textareaRef, setInput],
 +    [input, request, start, cursorPosition, draftKey, filteredFiles, textareaRef, setInput, trackSelection],
@@ -993,6 +1024,7 @@ index 4061605..a705265 100644
  
    const handleFileMentionsKeyDown = useCallback(
      (event: KeyboardEvent<HTMLTextAreaElement>): boolean => {
++      if (showFileDropdown && composing.current === event.currentTarget) return true;
 +      if (event.key === 'Enter' && event.shiftKey) return false;
 +      if (showFileDropdown && pending && ['Enter', 'Tab', 'Escape'].includes(event.key)) {
 +        event.preventDefault();
@@ -1002,7 +1034,7 @@ index 4061605..a705265 100644
        if (!showFileDropdown || filteredFiles.length === 0) {
          return false;
        }
-@@ -249,13 +209,13 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef
+@@ -249,13 +235,13 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef
  
        if (event.key === 'Escape') {
          event.preventDefault();
@@ -1018,7 +1050,7 @@ index 4061605..a705265 100644
    );
  
    return {
-@@ -264,7 +224,7 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef
+@@ -264,7 +250,7 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef
      selectedFileIndex,
      renderInputWithMentions,
      selectFile,
@@ -1917,10 +1949,10 @@ index 0000000..94c52e8
 +  }
 +}
 diff --git a/tests/session-round-ui/browser.test.mjs b/tests/session-round-ui/browser.test.mjs
-index b6a1a4e..a62b19a 100644
+index b6a1a4e..ed33f06 100644
 --- a/tests/session-round-ui/browser.test.mjs
 +++ b/tests/session-round-ui/browser.test.mjs
-@@ -10,6 +10,217 @@ let browser;
+@@ -10,6 +10,302 @@ let browser;
  before(async () => { browser = await chromium.launch({ executablePath: process.env.IGEMINI_TEST_CHROMIUM, headless: true }); });
  after(async () => { await browser?.close(); });
  
@@ -2104,6 +2136,91 @@ index b6a1a4e..a62b19a 100644
 +  await delay(200);
 +  assert.equal(await box.inputValue(), '@needle');
 +  assert.equal(await page.getByText('slow.txt', { exact: true }).count(), 0);
++});
++
++for (const touch of [false, true]) test('Files: a committed mention cannot overwrite a newer selection, touch=' + touch, async context => {
++  const shared = await browser.newContext({
++    viewport: touch ? {width:360, height:740} : {width:1366, height:900},
++    isMobile: touch, hasTouch: touch, serviceWorkers: 'block',
++  });
++  context.after(() => shared.close());
++  if (touch) await shared.addInitScript(() => {
++    window.iGeminiBack = {postMessage() {}};
++    localStorage.setItem('igemini.app.textSize.v1', '20');
++  });
++  const {page, requests} = await openApp(context, {shared});
++  const box = page.locator('[data-round-chat] textarea:visible');
++  const row = page.getByText('needle.txt', {exact:true}).filter({visible:true}).first();
++  const path = 'folder/needle.txt';
++  await page.route('**/api/projects/p1/files?*', route => route.fulfill({json:[
++    {name:'needle.txt', type:'file', relativePath:path, path:'/fixtures/' + path},
++  ]}));
++  for (const [action, suffix, mode] of [
++    [touch ? 'tap' : 'click', ' tail', 'all'],
++    ['Enter', '，继续', 'caret'],
++    ['Tab', '\n第二行', 'range'],
++  ]) {
++    const prefix = '前文 🎯 ';
++    await box.fill(prefix + suffix);
++    await box.evaluate((node, position) => node.setSelectionRange(position, position), prefix.length);
++    await page.keyboard.insertText('@needle');
++    await row.waitFor();
++    await box.evaluate((node, mode) => {
++      const observer = new MutationObserver(() => {
++        if (node.value.includes('@needle')) return;
++        observer.disconnect();
++        const committed = [node.selectionStart, node.selectionEnd];
++        if (mode === 'all') node.select();
++        if (mode === 'caret') node.setSelectionRange(1, 1);
++        if (mode === 'range') node.setSelectionRange(0, 2, 'backward');
++        const selection = () => [node.selectionStart, node.selectionEnd, node.selectionDirection];
++        const before = selection();
++        requestAnimationFrame(() => requestAnimationFrame(() => {
++          window.mentionResult = {committed, before, after:selection()};
++        }));
++      });
++      window.mentionResult = null;
++      observer.observe(node.closest('.chat-composer-shell'), {childList:true, subtree:true});
++    }, mode);
++    if (action === 'tap') await row.tap();
++    else if (action === 'click') await row.click();
++    else await box.press(action);
++    const result = await until(() => page.evaluate(() => window.mentionResult));
++    const text = prefix + path + (/^\s/.test(suffix) ? '' : ' ') + suffix;
++    const cursor = (prefix + path).length + (suffix.startsWith('\n') ? 0 : 1);
++    assert.equal(await box.inputValue(), text);
++    assert.deepEqual(result.after, result.before);
++    assert.deepEqual(result.committed, [cursor, cursor]);
++    const [start, end] = result.before;
++    await page.keyboard.insertText('新输入');
++    assert.equal(await box.inputValue(), text.slice(0, start) + '新输入' + text.slice(end));
++  }
++  assert.ok(!requests.some(({frame}) => ['chat.send','chat.queue','input'].includes(frame.type)));
++});
++
++test('Files: composing text belongs to the IME until it commits', async context => {
++  const {page, requests} = await openApp(context);
++  const box = page.locator('[data-round-chat] textarea:visible');
++  await page.route('**/api/projects/p1/files?*', route => {
++    const query = new URL(route.request().url()).searchParams.get('mention');
++    const name = query + '.txt';
++    return route.fulfill({json:[{name, type:'file', path:'/fixtures/' + name, relativePath:name}]});
++  });
++  const ime = await page.context().newCDPSession(page);
++  await box.fill('草稿 @');
++  await ime.send('Input.imeSetComposition', { text:'zhong', selectionStart:5, selectionEnd:5 });
++  const row = page.getByText('zhong.txt', {exact:true}).first();
++  await row.waitFor();
++  await box.dispatchEvent('keydown', {key:'Enter', isComposing:true});
++  await box.dispatchEvent('keydown', {key:'Tab', keyCode:229});
++  await row.click();
++  assert.equal(await box.inputValue(), '草稿 @zhong');
++  await ime.send('Input.insertText', {text:'中'});
++  await page.getByText('中.txt', {exact:true}).first().waitFor();
++  assert.equal(await box.inputValue(), '草稿 @中');
++  await box.press('Enter');
++  assert.equal(await box.inputValue(), '草稿 中.txt ');
++  assert.ok(!requests.some(({frame}) => ['chat.send','chat.queue'].includes(frame.type)));
 +});
 +
 +test('Files: later pages retry in place, only a stale cursor restarts the list', async context => {
