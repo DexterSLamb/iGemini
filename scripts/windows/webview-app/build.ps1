@@ -1,9 +1,9 @@
 ﻿# 构建 iGemini.exe —— 原生 WebView2 专用壳（Windows）。
 # 在 Windows 上跑：powershell -ExecutionPolicy Bypass -File build.ps1
-# 依赖：.NET Framework(自带 csc) + WebView2 Runtime(Win11 自带；缺则 winget install Microsoft.EdgeWebView2Runtime)。
+# 依赖：Visual Studio Build Tools (MSBuild/Roslyn)、.NET Framework、WebView2 Runtime。
 # 产物：本目录下 iGemini.exe + 3 个 WebView2 DLL + igemini.ico（一起拷到目标机即可运行）。
-# 国内下 nupkg 慢时，先设代理：$env:HTTPS_PROXY='http://127.0.0.1:7897'；并把 DefaultWebProxy 指过去。
 param(
+  [switch]$SkipDownloads,
   [string]$IconPng = (Join-Path $PSScriptRoot '..\..\..\assets\igemini-icon.png'),
   [string]$Version = ''   # 用户可见版本；空则读 ..\installer\VERSION（build-installer.ps1 会显式传进来）
 )
@@ -16,21 +16,21 @@ if (-not $Version) {
 if ($env:HTTPS_PROXY) { [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy($env:HTTPS_PROXY) }
 
 # 1) 取 WebView2 SDK（nupkg=zip），抽出 Core/WinForms(net4*) + 原生 Loader(x64)
-if (-not (Test-Path (Join-Path $here 'WebView2Loader.dll'))) {
-  $nupkg = Join-Path $env:TEMP 'wv2.zip'
-  Invoke-WebRequest 'https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2' -OutFile $nupkg -TimeoutSec 180
-  Add-Type -AssemblyName System.IO.Compression.FileSystem
-  $zip = [System.IO.Compression.ZipFile]::OpenRead($nupkg)
-  $map = @(
-    @('lib/net4.*/Microsoft\.Web\.WebView2\.Core\.dll$',     'Microsoft.Web.WebView2.Core.dll'),
-    @('lib/net4.*/Microsoft\.Web\.WebView2\.WinForms\.dll$', 'Microsoft.Web.WebView2.WinForms.dll'),
-    @('runtimes/win-x64/native/WebView2Loader\.dll$',        'WebView2Loader.dll'))
-  foreach ($m in $map) {
-    $e = $zip.Entries | Where-Object { $_.FullName -match $m[0] } | Select-Object -First 1
-    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $here $m[1]), $true)
+. (Join-Path $here '..\installer\build-inputs.ps1') -NoDownloads:$SkipDownloads
+$nupkg = Get-IgeminiInput webview
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::OpenRead($nupkg)
+try {
+  foreach ($entry in @(
+    'lib/net462/Microsoft.Web.WebView2.Core.dll',
+    'lib/net462/Microsoft.Web.WebView2.WinForms.dll',
+    'runtimes/win-x64/native/WebView2Loader.dll'
+  )) {
+    $member = $zip.GetEntry($entry)
+    if (-not $member) { throw "WebView2 SDK missing $entry" }
+    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($member, (Join-Path $here $member.Name), $true)
   }
-  $zip.Dispose()
-}
+} finally { $zip.Dispose() }
 
 # 2) 生成多尺寸 32bpp PNG-in-ICO（手工拼，绕开 .NET Icon.Save 会降成 16 色的坑）
 Add-Type -AssemblyName System.Drawing
@@ -106,10 +106,17 @@ try {
 }
 try { Write-Icon 'igemini-taskbar.ico' $taskbar $innerDisc } finally { $taskbar.Dispose() }
 
-# 3) 编译（csc 自带于 .NET Framework；/codepage:65001 让源码里的中文正确）
+# 3) Roslyn 确定性编译，使用 .NET Framework 引用。
 # 必须预拼成【带引号的字符串】传参：/out:(Join-Path ...) 这种「裸词紧跟子表达式」
 # 在某些 PS 环境会被拆成两个参数 → csc 收到空 /out: 和无源文件（CS2005/CS2008）。
-$csc  = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$locator = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+$csc = & $locator -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\Roslyn\csc.exe' | Select-Object -First 1
+if (-not $csc -or -not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw 'Roslyn compiler required' }
+$framework = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319'
+$references = foreach ($library in 'mscorlib','System','System.Core','System.Windows.Forms','System.Drawing') {
+  "/reference:$framework\$library.dll"
+}
+Write-Host "Roslyn $((Get-Item -LiteralPath $csc).VersionInfo.FileVersion)"
 $exe  = Join-Path $here 'iGemini.exe'
 $ico  = Join-Path $here 'igemini.ico'
 $core = Join-Path $here 'Microsoft.Web.WebView2.Core.dll'
@@ -124,7 +131,6 @@ using System.Reflection;
 [assembly: AssemblyVersion("$verFull")]
 namespace iGemini { static class Ver { public const string V = "$Version"; } }
 "@ | Set-Content $verCs -Encoding UTF8
-& $csc /nologo /target:winexe /codepage:65001 "/out:$exe" "/win32icon:$ico" `
-  "/reference:$core" "/reference:$wf" `
-  /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "$prog" "$verCs"
+& $csc /nologo /noconfig /nostdlib+ /deterministic+ "/pathmap:$here=." /target:winexe /codepage:65001 `
+  "/out:$exe" "/win32icon:$ico" @references "/reference:$core" "/reference:$wf" "$prog" "$verCs"
 if ($LASTEXITCODE -eq 0) { Write-Host ('OK -> ' + $exe) } else { throw 'csc failed' }

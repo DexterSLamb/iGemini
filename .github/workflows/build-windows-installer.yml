@@ -1,13 +1,5 @@
 name: build-windows-installer
 
-# Builds the Windows offline installer (iGemini-Setup-x64-vX.Y.Z.exe) on a clean
-# windows-latest runner, then uploads it as a workflow artifact.
-#
-# No secrets are used: the installer embeds no API keys — keys are supplied by
-# the end user at runtime (read from %USERPROFILE%\.config). The whole stack is
-# fetched from official sources (nodejs.org, python.org, nuget.org, npm, and the
-# pinned claudecodeui upstream commit) and bundled into one offline setup.exe.
-
 on:
   workflow_dispatch:
 
@@ -16,32 +8,34 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
-    timeout-minutes: 45
+    runs-on: windows-2025
+    timeout-minutes: 110
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Inno Setup
-        run: choco install innosetup -y --no-progress
+      - name: Check out the dispatched snapshot
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
 
       - name: Verify pinned Claude security policy
-        shell: pwsh
+        shell: powershell
         run: |
           node --check .\scripts\common\verify-claude-code.mjs
+          if ($LASTEXITCODE) { throw 'Invalid Claude verifier' }
           node --check .\scripts\common\sanitize-claude-state.mjs
+          if ($LASTEXITCODE) { throw 'Invalid Claude state sanitizer' }
           $expected = (Get-Content .\scripts\common\CLAUDE_CODE_VERSION -Raw).Trim()
           $manifest = Get-Content .\scripts\common\claude-code-release.json -Raw | ConvertFrom-Json
           if ($manifest.version -ne $expected) { throw 'Claude version and release manifest disagree' }
 
-      - name: Build offline installer
-        shell: pwsh
-        run: |
-          .\scripts\windows\installer\build-installer.ps1 -PyIndex 'https://pypi.org/simple'
+      - name: Build cold, rebuild offline and compare both installers
+        id: verified
+        shell: powershell
+        run: .\scripts\windows\installer\verify-rebuild.ps1
 
-      - name: Upload installer
-        uses: actions/upload-artifact@v4
+      - name: Upload verified offline installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: iGemini-Setup-x64
-          path: scripts/windows/installer/Output/iGemini-Setup-x64-v*.exe
+          path: ${{ steps.verified.outputs.installer }}
           if-no-files-found: error
+          compression-level: 0

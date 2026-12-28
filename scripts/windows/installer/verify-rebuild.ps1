@@ -1,0 +1,141 @@
+﻿param(
+  [ValidateSet('Driver','Cold','Offline')][string]$Phase = 'Driver',
+  [string]$ProbeAddress
+)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+if ($PSVersionTable.PSVersion.Major -ne 5 -or -not [Environment]::Is64BitProcess) {
+  throw 'Run with Windows PowerShell 5.1 x64'
+}
+$source = (Resolve-Path "$PSScriptRoot\..\..\..").Path
+$version = (Get-Content "$PSScriptRoot\VERSION" -Raw).Trim()
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version' }
+$binary = "iGemini-Setup-x64-v$version.exe"
+$compiler = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'
+if ((Get-Item -LiteralPath $compiler).VersionInfo.FileVersion -notmatch '^6\.7\.1(\D|$)') {
+  throw 'This payload verifier requires Inno Setup 6.7.1'
+}
+
+function Test-Egress([bool]$Blocked) {
+  $socket = [Net.Sockets.TcpClient]::new()
+  try {
+    $socket.Connect([ipaddress]::Parse($ProbeAddress), 443)
+    if ($Blocked) { throw 'Offline network isolation failed' }
+  } catch {
+    $failure = $_.Exception.GetBaseException()
+    if (-not $Blocked -or $failure -isnot [Net.Sockets.SocketException] -or
+        $failure.SocketErrorCode -ne [Net.Sockets.SocketError]::AccessDenied) { throw }
+    Write-Host 'Outbound network blocked by OS policy'
+  } finally { $socket.Dispose() }
+}
+
+if ($Phase -ne 'Driver') {
+  $work = Split-Path $source
+  Set-Location $source
+  $env:HOME = $env:USERPROFILE = Join-Path $work 'home'
+  $env:LOCALAPPDATA = Join-Path $work 'local'
+  $env:APPDATA = Join-Path $work 'roaming'
+  $env:TMP = $env:TEMP = Join-Path $work 'tmp'
+  $env:IGEMINI_CACHE = Join-Path $work 'inputs'
+  $env:IGEMINI_OFFLINE = if ($Phase -eq 'Offline') { '1' } else { '0' }
+  $env:Path = "$(Split-Path $compiler);$env:ProgramFiles\Git\cmd;$env:Path"
+  $env:HTTP_PROXY = $env:HTTPS_PROXY = $env:ALL_PROXY = $null
+  foreach ($folder in $env:HOME,$env:LOCALAPPDATA,$env:APPDATA,$env:TEMP) {
+    New-Item -ItemType Directory -Path $folder | Out-Null
+  }
+  if ((Test-Path $env:IGEMINI_CACHE) -ne ($Phase -eq 'Offline')) { throw 'Incorrect initial cache state' }
+  Test-Egress ($Phase -eq 'Offline')
+  & "$PSScriptRoot\build-installer.ps1"
+  Test-Egress ($Phase -eq 'Offline')
+  foreach ($target in "$PSScriptRoot\Output\$binary","$PSScriptRoot\staging\shell\iGemini.exe") {
+    $info = (Get-Item -LiteralPath $target).VersionInfo
+    if ("$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)" -ne "$version.0") {
+      throw "Wrong file version: $target"
+    }
+  }
+  exit 0
+}
+
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or $env:GITHUB_WORKSPACE -ne $source) {
+  throw 'The driver only runs on a disposable GitHub-hosted runner'
+}
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($identity)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+    (Get-Service MpsSvc).Status -ne 'Running') { throw 'Offline isolation unavailable' }
+Get-Command New-LocalUser,New-NetFirewallRule,Remove-LocalUser,Remove-NetFirewallRule -ErrorAction Stop | Out-Null
+if ((git rev-parse HEAD) -ne $env:GITHUB_SHA -or (git status --porcelain)) {
+  throw 'Expected a clean checkout at the dispatched SHA'
+}
+$nonce = [guid]::NewGuid().ToString('N').Substring(0,8)
+$root = Join-Path ([IO.Path]::GetPathRoot($env:RUNNER_TEMP)) "ig-$nonce"
+$cold = Join-Path $root 'cold'
+$offline = Join-Path $root 'offline'
+$entry = 'src\scripts\windows\installer\verify-rebuild.ps1'
+$ProbeAddress = ([Net.Dns]::GetHostAddresses('registry.npmjs.org') |
+  Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1).IPAddressToString
+if (-not $ProbeAddress) { throw 'No IPv4 address for network control' }
+New-Item -ItemType Directory -Path $root | Out-Null
+foreach ($work in $cold,$offline) {
+  New-Item -ItemType Directory -Path "$work\src" | Out-Null
+  git checkout-index --all "--prefix=$($work.Replace('\','/'))/src/"
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$work\$entry")) { throw 'Source export failed' }
+}
+$ps = "$PSHOME\powershell.exe"
+& $ps -NoProfile -NonInteractive -File "$cold\$entry" -Phase Cold -ProbeAddress $ProbeAddress
+if ($LASTEXITCODE -ne 0) { throw 'Cold build failed' }
+
+$cache = "$cold\inputs\win-x64"
+$transfer = "$offline\inputs\win-x64"
+New-Item -ItemType Directory -Path "$transfer\npm" | Out-Null
+foreach ($item in Get-ChildItem -LiteralPath $cache -Force) {
+  if ($item.Name -eq 'npm') { continue }
+  if ($item.PSIsContainer -and $item.Name -match '^cp312-[a-f0-9]{64}$') {
+    New-Item -ItemType Directory -Path "$transfer\$($item.Name)" | Out-Null
+    Copy-Item "$($item.FullName)\*.whl" "$transfer\$($item.Name)"
+  } elseif (-not $item.PSIsContainer -and $item.Name -match '^(?:[a-f0-9]{64}|[a-f0-9]{128})$') {
+    Copy-Item -LiteralPath $item.FullName -Destination $transfer
+  } else { throw 'Unexpected build cache entry' }
+}
+Copy-Item -LiteralPath "$cache\npm\_cacache" -Destination "$transfer\npm" -Recurse
+$account = "ig-$nonce"
+$rule = "ig-offline-$nonce"
+$password = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'aA1!') -AsPlainText -Force
+$user = New-LocalUser -Name $account -Password $password -UserMayNotChangePassword
+try {
+  $sid = $user.SID.Value
+  $usersGroup = 'S-1-5-32-545'
+  if ($sid -notin (Get-LocalGroupMember -SID $usersGroup).SID.Value) {
+    Add-LocalGroupMember -SID $usersGroup -Member $user
+  }
+  icacls $offline /grant "*$($sid):(OI)(CI)M" | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Offline workspace ACL failed' }
+  New-NetFirewallRule -Name $rule -DisplayName $rule -Profile Any -Action Block -Direction Outbound -LocalUser "D:(A;;CC;;;$sid)" | Out-Null
+  $credential = [PSCredential]::new("$env:COMPUTERNAME\$account", $password)
+  $arguments = "-NoProfile -NonInteractive -File $offline\$entry -Phase Offline -ProbeAddress $ProbeAddress"
+  $launch = @{
+    FilePath = $ps
+    ArgumentList = $arguments
+    Credential = $credential
+    LoadUserProfile = $true
+    UseNewEnvironment = $true
+    WorkingDirectory = $offline
+    RedirectStandardOutput = "$root\offline.out"
+    RedirectStandardError = "$root\offline.err"
+  }
+  $job = Start-Process @launch -Wait -PassThru
+  Get-Content "$root\offline.out" -Tail 24
+  if ($job.ExitCode -ne 0) {
+    Get-Content "$root\offline.err" -Tail 24
+    throw 'Offline build failed'
+  }
+} finally {
+  try { Remove-LocalUser -SID $user.SID } finally {
+    Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+  }
+}
+
+python -IB "$PSScriptRoot\verify-installer.py" "$cold\src" "$offline\src"
+if ($LASTEXITCODE -ne 0) { throw 'Installer comparison failed' }
+"installer=$offline\src\scripts\windows\installer\Output\$binary" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append

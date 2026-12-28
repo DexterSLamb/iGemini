@@ -5,13 +5,12 @@
 # 所有零件【预先备齐、摆成 staging\ 目录树】，目标机安装时纯解压、零网络、零编译。
 #
 #   powershell -ExecutionPolicy Bypass -File build-installer.ps1
-#   # 国内走代理： -Proxy http://127.0.0.1:7897   （node/python/pandoc 从官方源下，慢则用代理）
+#   # 可用 -Proxy 指定构建时的 HTTPS 代理。
 #
 # 产物： scripts\windows\installer\staging\   （喂给 iGemini.iss 打成 setup.exe）
 # 之后： iscc iGemini.iss      （装了 Inno Setup 6 才有 iscc；本脚本末尾会自动尝试）
 #
 # 前置：构建机已装 git（winget Git.Git）。其余 node/python/pandoc 本脚本自带下载。
-# ⚠️ 本脚本为【已撰写、尚未在构建机实跑】；带 VERIFY 标记处需首次构建时确认。
 # ============================================================================
 param(
   [string]$Proxy        = $env:HTTPS_PROXY,
@@ -20,8 +19,8 @@ param(
   [string]$PandocVersion= '3.10',         # 与实测一致
   [string]$Commit       = '27eaf0146a46aa8a55178f3d394360ff7465420f',  # CloudCLI v1.36.3 tag 解引用后的 commit（patch 基线）
   [string]$UpstreamUrl  = 'https://github.com/siteboon/claudecodeui',
-  [string]$PyIndex      = 'https://pypi.tuna.tsinghua.edu.cn/simple',   # CI/海外传 https://pypi.org/simple
-  [switch]$SkipDownloads                  # 调试：复用已下好的零件
+  [string]$PyIndex      = 'https://pypi.org/simple',
+  [switch]$SkipDownloads
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'   # 关掉 Invoke-WebRequest 的进度条（在 CI/SSH 里拖慢）
@@ -47,8 +46,37 @@ $Patch     = Join-Path $RepoRoot 'vendor\igemini-claudecodeui.patch'
 $IconPng   = Join-Path $RepoRoot 'assets\igemini-icon.png'
 $ToolsSrc  = Join-Path $RepoRoot 'scripts\windows\tools'
 $ClaudeMd  = Join-Path $RepoRoot 'scripts\windows\deployed-claude-md.md'   # Windows 专属，不用 mac/共享的 config\ 那份（OS 隔离）
-$Cache     = Join-Path $Installer 'cache'      # 下载缓存（可复用，已 gitignore）
-$Stage     = Join-Path $Installer 'staging'    # 产物（每次重建，已 gitignore）
+. (Join-Path $Installer 'build-inputs.ps1') -NoDownloads:$SkipDownloads
+if ($PyIndex.TrimEnd('/') -cne 'https://pypi.org/simple' -or $CliRelease.version -ne $ClaudeCodeVersion -or
+    $InputManifest.node.url -cne "https://nodejs.org/dist/$NodeVersion/node-$NodeVersion-win-x64.zip" -or
+    $InputManifest.python.url -cne "https://www.python.org/ftp/python/$PyVersion/python-$PyVersion-embed-amd64.zip" -or
+    $InputManifest.pandoc.url -cne "https://github.com/jgm/pandoc/releases/download/$PandocVersion/pandoc-$PandocVersion-windows-x86_64.zip" -or
+    $UpstreamUrl -cne 'https://github.com/siteboon/claudecodeui' -or
+    $InputManifest.upstream.url -cne "https://codeload.github.com/siteboon/claudecodeui/tar.gz/$Commit") {
+  throw 'Build parameters do not match the reviewed input locks'
+}
+$Cache = Join-Path $Installer 'cache\work'
+$Stage = Join-Path $Installer 'staging'
+foreach ($destination in @($Cache,$Stage,(Join-Path $Installer "Output\iGemini-Setup-x64-v$Version.exe"))) {
+  if (Test-Path -LiteralPath $destination) { throw "Use a clean source snapshot, refusing to replace $destination" }
+}
+Get-ChildItem Env: | Where-Object { $_.Name -match '^(npm_config_|VITE_|GIT_CONFIG_)' } |
+  ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
+$env:GIT_CONFIG_NOSYSTEM = '1'
+$env:GIT_CONFIG_GLOBAL = 'NUL'
+$env:NODE_ENV = $null
+$env:SOURCE_DATE_EPOCH = '946684800'
+$env:NODE_OPTIONS = $null
+$env:NODE_PATH = $null
+$env:VITE_IS_PLATFORM = $null
+$env:npm_config_cache = Join-Path $InputRoot 'npm'
+$env:npm_config_userconfig = Join-Path $Cache 'user.npmrc'
+$env:npm_config_globalconfig = Join-Path $Cache 'global.npmrc'
+$env:npm_config_registry = 'https://registry.npmjs.org'
+$env:npm_config_replace_registry_host = 'always'
+$env:npm_config_offline = $OfflineBuild.ToString().ToLowerInvariant()
+$env:npm_config_update_notifier = 'false'
+$env:PIP_CONFIG_FILE = 'NUL'
 
 foreach($required in @(
   $ClaudeVerifier, $ProductIdentityPatch, $ProductSystemPrompt,
@@ -59,13 +87,6 @@ foreach($required in @(
 }
 
 function Say($m){ Write-Host "==> $m" -ForegroundColor Cyan }
-# 下到 .part 再 rename：断网留下的半截文件不会被下次误当成「已下好」；-UseBasicParsing 免 PS5.1 加载 IE DOM
-function Get-File($url,$out){
-  if((Test-Path $out) -and (Get-Item $out).Length -gt 0){ return }
-  Say "下载 $url"; $tmp = "$out.part"
-  Invoke-WebRequest $url -OutFile $tmp -TimeoutSec 600 -UseBasicParsing
-  if((Get-Item $tmp).Length -le 0){ throw "下载为空: $url" }
-  Move-Item $tmp $out -Force }
 function Unzip($zip,$dest){ Add-Type -AssemblyName System.IO.Compression.FileSystem -EA SilentlyContinue
   if(Test-Path $dest){ Remove-Item $dest -Recurse -Force }; [System.IO.Compression.ZipFile]::ExtractToDirectory($zip,$dest) }
 # robocopy 比 Copy-Item 快很多（node_modules 十万小文件）；/NFL /NDL /NJH /NJS 静音，/E 含空目录
@@ -83,7 +104,6 @@ function Native([scriptblock]$sb,[string]$what){
   if($LASTEXITCODE -ne 0){ throw "$what 失败 (exit=$LASTEXITCODE)" } }
 
 New-Item -ItemType Directory -Force -Path $Cache,$Stage | Out-Null
-Get-ChildItem $Stage -Force | Remove-Item -Recurse -Force   # 清空 staging
 foreach($d in 'runtime\node','runtime\python','runtime\pandoc','claudecodeui','claude\bin','tools','shell','legal'){
   New-Item -ItemType Directory -Force -Path (Join-Path $Stage $d) | Out-Null }
 
@@ -91,8 +111,7 @@ foreach($d in 'runtime\node','runtime\python','runtime\pandoc','claudecodeui','c
 # 1) 便携 Node.js（x64 zip：含 node.exe + npm）
 # ---------------------------------------------------------------------------
 Say "[1/7] Node.js $NodeVersion"
-$nodeZip = Join-Path $Cache "node-$NodeVersion-win-x64.zip"
-if(-not $SkipDownloads){ Get-File "https://nodejs.org/dist/$NodeVersion/node-$NodeVersion-win-x64.zip" $nodeZip }
+$nodeZip = Get-IgeminiInput node
 Unzip $nodeZip (Join-Path $Cache 'node')
 Mirror (Join-Path $Cache "node\node-$NodeVersion-win-x64") (Join-Path $Stage 'runtime\node')
 $NodeExe = Join-Path $Stage 'runtime\node\node.exe'
@@ -102,8 +121,7 @@ $NpmCmd  = Join-Path $Stage 'runtime\node\npm.cmd'
 # 2) 嵌入式 Python + 预装 wheels（含 pandas，与 macOS 对齐 —— 5 个固定工具不 import 它，但供 agent 临场用 python 做 CSV/XLSX 透视/合并）
 # ---------------------------------------------------------------------------
 Say "[2/7] Python embed $PyVersion + wheels"
-$pyZip = Join-Path $Cache "python-$PyVersion-embed-amd64.zip"
-if(-not $SkipDownloads){ Get-File "https://www.python.org/ftp/python/$PyVersion/python-$PyVersion-embed-amd64.zip" $pyZip }
+$pyZip = Get-IgeminiInput python
 $PyDir = Join-Path $Stage 'runtime\python'
 Unzip $pyZip $PyDir
 # 嵌入式 python 默认 ._pth 关掉了 site → 解开，并把 Lib\site-packages 加进路径，否则 pip 装的包 import 不到
@@ -112,17 +130,31 @@ $lines = (Get-Content $pth.FullName) -replace '^#\s*import site','import site'
 if((($lines) -join "`n") -notmatch 'Lib\\site-packages'){ $lines += 'Lib\site-packages' }
 Set-Content $pth.FullName $lines -Encoding ascii
 $PyExe = Join-Path $PyDir 'python.exe'
-$getpip = Join-Path $Cache 'get-pip.py'
-if(-not $SkipDownloads){ Get-File 'https://bootstrap.pypa.io/get-pip.py' $getpip }
-Native { & $PyExe $getpip --no-warn-script-location } 'get-pip'
-$pipArgs = @('-m','pip','install','--no-warn-script-location','--no-compile','--retries','5','--timeout','60')
-if($Proxy){ $pipArgs += @('--proxy',$Proxy) }
-# -i 主索引（默认清华更快；CI/海外用 -PyIndex https://pypi.org/simple）；pymupdf 的 mupdf dll 在 wheel 里
-$pipArgs += @('-i',$PyIndex,'--extra-index-url','https://pypi.org/simple','--only-binary=pymupdf,onnxruntime','-r',(Join-Path $PdfDir 'requirements.txt'),'python-docx','openpyxl','markdown','pandas')
-Native { & $PyExe @pipArgs } 'pip install wheels'
+$bootstrap = Get-IgeminiInput pip
+$wheelLock = Join-Path $Installer 'wheels.lock'
+$wheelHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $wheelLock).Hash
+$wheelDir = Join-Path $InputRoot "cp312-$wheelHash"
+$pipBootstrap = @'
+import runpy, sys
+sys.path.insert(0, sys.argv.pop(1))
+from pip._internal.operations.install import wheel
+wheel.PipScriptMaker.executable = r'<launcher_dir>\..\python.exe'
+wheel.fix_script = lambda path: False
+runpy.run_module('pip', run_name='__main__')
+'@
+$bootstrapArgs = @('-B','-c',$pipBootstrap,$bootstrap,'--isolated','--disable-pip-version-check','--no-cache-dir')
+$requirements = @('--only-binary=:all:','--require-hashes','--no-deps','-r',$wheelLock)
+if (-not $OfflineBuild) {
+  $downloadArgs = @('download','--dest',$wheelDir,'--index-url',$PyIndex,'--timeout','120')
+  if ($Proxy) { $downloadArgs += @('--proxy',$Proxy) }
+  Native { & $PyExe @bootstrapArgs @downloadArgs @requirements } 'locked Python download'
+}
+Native { & $PyExe @bootstrapArgs install --no-compile --no-warn-script-location --no-index --find-links $wheelDir --ignore-installed @requirements } 'offline Python wheels'
+Native { & $PyExe -B -m pip --isolated --disable-pip-version-check check } 'Python dependency closure'
+Native { & (Join-Path $PyDir 'Scripts\pip.exe') --version } 'portable pip launcher'
 # 干净机确认 import 全过（fitz 原生 dll、pdfplumber 依赖的 Pillow/cffi、pandas/numpy）。
 # 【不用 Native】——它合并 stderr 不按退出码中止；这里要【硬中止】，否则 pandas 等 pip 网络失败会静默产出残缺包。
-& $PyExe -c "import pymupdf, pdfplumber, docx, openpyxl, markdown, pandas; print('py-deps OK')"
+& $PyExe -B -c "import pymupdf, pdfplumber, docx, openpyxl, markdown, pandas; print('py-deps OK')"
 if($LASTEXITCODE -ne 0){ throw 'python 依赖 import 失败（pandas/numpy 等可能因 pip 网络失败未装上）—— 终止构建，避免产出不含 pandas 的残缺安装包' }
 & $PyExe -B $PythonRuntimePruner --root $PyDir --platform win32 --arch x64
 if($LASTEXITCODE -ne 0){ throw 'Python 运行时裁剪失败' }
@@ -135,8 +167,7 @@ if($LASTEXITCODE -ne 0){ throw 'Python 裁剪后 PDF 读写能力测试失败' }
 # 3) pandoc.exe（md2docx 核心依赖 + parsedoc 的 rtf/odt）
 # ---------------------------------------------------------------------------
 Say "[3/7] pandoc $PandocVersion"
-$pdZip = Join-Path $Cache "pandoc-$PandocVersion-windows-x86_64.zip"
-if(-not $SkipDownloads){ Get-File "https://github.com/jgm/pandoc/releases/download/$PandocVersion/pandoc-$PandocVersion-windows-x86_64.zip" $pdZip }
+$pdZip = Get-IgeminiInput pandoc
 Unzip $pdZip (Join-Path $Cache 'pandoc')
 Copy-Item (Join-Path $Cache "pandoc\pandoc-$PandocVersion\pandoc.exe") (Join-Path $Stage 'runtime\pandoc\pandoc.exe') -Force
 
@@ -145,7 +176,7 @@ Copy-Item (Join-Path $Cache "pandoc\pandoc-$PandocVersion\pandoc.exe") (Join-Pat
 # ---------------------------------------------------------------------------
 Say "[4/7] claudecodeui (build@$($Commit.Substring(0,7)))"
 $ccBuild = Join-Path $Cache 'claudecodeui'
-if(Test-Path $ccBuild){ Remove-Item $ccBuild -Recurse -Force }
+$sourceArchive = Get-IgeminiInput upstream
 New-Item -ItemType Directory -Force -Path $ccBuild | Out-Null
 $env:Path = "$(Split-Path $NodeExe);$env:Path"   # 让 npm/git 调到便携 node
 $electronSkipBefore = $env:ELECTRON_SKIP_BINARY_DOWNLOAD
@@ -153,9 +184,8 @@ $iGeminiVersionBefore = $env:VITE_IGEMINI_VERSION
 Push-Location $ccBuild
 try {
   Native { git init -q } 'git init'
-  git remote add origin $UpstreamUrl
-  Native { git fetch --depth 1 origin $Commit -q } 'git fetch'
-  Native { git checkout -q FETCH_HEAD } 'git checkout'
+  Native { git config core.autocrlf input } 'git EOL'
+  Native { tar.exe -xzf $sourceArchive --strip-components 1 } 'CloudCLI source archive'
   Native { git apply --binary --check $Patch } 'git apply --check'   # dry-run：patch 冲突/空/格式错立刻暴露
   Native { git apply --binary $Patch } 'git apply'                   # 94 文件白标；冲突即上游漂移 → 见 vendor/README.md
   # iGemini 隔离补丁（不进共享白标 patch）：覆盖 session/auth/skills/MCP/agent 等直接读盘路径。
@@ -171,9 +201,15 @@ try {
   if($LASTEXITCODE -ne 0){ throw 'iGemini 会话补丁失败' }
   $env:ELECTRON_SKIP_BINARY_DOWNLOAD = '1'                            # WebView2 壳不用 Electron 二进制
   $env:VITE_IGEMINI_VERSION = $Version                               # 网页关于/更新提示使用 iGemini 产品版本
-  Native { & $NpmCmd ci } 'npm ci'                                   # 严格按 lockfile，比 npm install 可靠
-  Native { & $NpmCmd run build } 'npm run build'                    # 出 dist\ + dist-server\
-  Native { & $NpmCmd prune --production } 'npm prune'               # 砍掉 devDependencies（646MB→~200MB）
+  if ((Get-FileHash -LiteralPath 'package-lock.json' -Algorithm SHA256).Hash -ne '76b52e381daba18fa32e7c40f0b6bc968d153ded9d93fd079c5f45d534186e98') {
+    throw 'CloudCLI patched npm lock mismatch'
+  }
+  Native { & $NpmCmd ci --ignore-scripts --include=dev --no-fund --no-audit } 'npm ci'
+  Native { & $NpmCmd run build } 'npm run build'
+  $sqlite = Get-IgeminiInput sqlite
+  Native { tar.exe -xzf $sqlite -C 'node_modules\better-sqlite3' build/Release/better_sqlite3.node } 'SQLite binding'
+  Unzip (Get-IgeminiInput rg) (Join-Path $ccBuild 'node_modules\@vscode\ripgrep\bin')
+  Native { & '.\node_modules\@vscode\ripgrep\bin\rg.exe' --version } 'ripgrep'
 } finally {
   if($null -eq $electronSkipBefore){ Remove-Item Env:\ELECTRON_SKIP_BINARY_DOWNLOAD -ErrorAction SilentlyContinue }
   else { $env:ELECTRON_SKIP_BINARY_DOWNLOAD = $electronSkipBefore }
@@ -218,18 +254,48 @@ Native {
 # 搬到 staging。⚠️ 只用【绝对路径】剔顶层 .git —— 绝不能按名字 /XD src，那会把 node_modules 里
 # 各个包自己的 src\ 也一并删掉（web-push 等的入口就在 src\index.js），弄坏运行期依赖 → 服务起不来。
 Mirror $ccBuild (Join-Path $Stage 'claudecodeui') -xd @((Join-Path $ccBuild '.git')) -xf @('*.map')
-# VERIFY: 用便携 node 起服务能 200： node runtime\node\node.exe + `npm run server`（见 run-server.ps1）
+$nativeProbe = @'
+const assert = require('node:assert/strict');
+const path = require('node:path');
+assert.equal(process.arch, 'x64');
+assert.equal(process.platform, 'win32');
+new (require('better-sqlite3'))(':memory:').close();
+require('bcrypt');
+const terminal = require('node-pty').spawn(
+  path.join(process.env.SystemRoot, 'System32', 'cmd.exe'),
+  ['/d', '/c', 'echo IGEMINI_CONPTY_OK'], {cols: 80, rows: 24}
+);
+let output = '';
+let completed = false;
+const timeout = setTimeout(() => {
+  if (!completed) terminal.kill();
+  process.exit(1);
+}, 15000);
+function verifyTerminal() {
+  if (completed && output.includes('IGEMINI_CONPTY_OK')) {
+    clearTimeout(timeout);
+    process.exit(0);
+  }
+}
+terminal.onData(data => { output += data; verifyTerminal(); });
+terminal.onExit(event => { assert.equal(event.exitCode, 0); completed = true; verifyTerminal(); });
+'@
+Push-Location (Join-Path $Stage 'claudecodeui')
+try {
+  Native { & $NodeExe -e $nativeProbe } 'packaged SQLite, bcrypt and ConPTY'
+} finally { Pop-Location }
 
 # ---------------------------------------------------------------------------
 # 5) claude CLI：装到临时 prefix → 只取单份 claude.exe（去掉 node_modules 里那份重复，省 215MB）
 # ---------------------------------------------------------------------------
 Say "[5/7] claude CLI (dedup → single claude.exe)"
-$claudePrefix = Join-Path $Cache 'claude-npm'
-if(Test-Path $claudePrefix){ Remove-Item $claudePrefix -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $claudePrefix | Out-Null
-Native { & $NpmCmd install "@anthropic-ai/claude-code@$ClaudeCodeVersion" --prefix $claudePrefix --no-fund --no-audit } 'npm install claude (pinned)'
-$pkg = Join-Path $claudePrefix 'node_modules\@anthropic-ai\claude-code'
+$pkg = Join-Path $Cache 'claude'
+$wrapperArchive = Get-IgeminiInput wrapper
+$nativeArchive = Get-IgeminiInput native
+New-Item -ItemType Directory -Path $pkg | Out-Null
+Native { tar.exe -xzf $wrapperArchive -C $pkg --strip-components 1 } 'Claude package'
 $nativeClaude = Join-Path $pkg 'bin\claude.exe'
+Native { tar.exe -xzf $nativeArchive -C (Join-Path $pkg 'bin') --strip-components 1 package/claude.exe } 'Claude binary'
 Native { & $NodeExe $ClaudeVerifier --package-root $pkg --binary $nativeClaude --platform win32-x64 --require-binary-sha256 } 'Claude 固定版本/哈希校验'
 Copy-Item $nativeClaude (Join-Path $Stage 'claude\bin\claude.exe') -Force
 # 随手把包根的小支撑文件也带上（*.cjs/*.d.ts/package.json/LICENSE，几百 KB），不带那份 214MB 重复二进制
@@ -272,7 +338,7 @@ foreach($py in Get-ChildItem (Join-Path $Stage 'tools') -Filter *.py){
 # 7) 原生壳 iGemini.exe（调现成 build.ps1）+ 启动器 + 法务（AGPL）+ 部署版 CLAUDE.md
 # ---------------------------------------------------------------------------
 Say "[7/7] iGemini.exe shell + launcher + legal"
-& (Join-Path $RepoRoot 'scripts\windows\webview-app\build.ps1') -Version $Version   # 产出 iGemini.exe + 3 个 DLL + igemini.ico（版本编进壳）
+& (Join-Path $RepoRoot 'scripts\windows\webview-app\build.ps1') -Version $Version -SkipDownloads:$OfflineBuild
 $wv = Join-Path $RepoRoot 'scripts\windows\webview-app'
 foreach($f in 'iGemini.exe','igemini.ico','igemini-taskbar.ico','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll','WebView2Loader.dll'){
   Copy-Item (Join-Path $wv $f) (Join-Path $Stage 'shell') -Force }
