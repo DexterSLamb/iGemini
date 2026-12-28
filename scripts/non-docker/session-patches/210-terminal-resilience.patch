@@ -1,0 +1,739 @@
+diff --git a/server/modules/websocket/services/round-terminal-replay.js b/server/modules/websocket/services/round-terminal-replay.js
+index 891b9b5..7b9c90b 100644
+--- a/server/modules/websocket/services/round-terminal-replay.js
++++ b/server/modules/websocket/services/round-terminal-replay.js
+@@ -4,11 +4,13 @@ import path from 'node:path';
+ import { promisify } from 'node:util';
+ import { StringDecoder } from 'node:string_decoder';
+ import { setTimeout as delay } from 'node:timers/promises';
++import { discard, pageSlice, stage } from './terminal-pages.js';
+ 
+ const write = promisify(fs.write);
+ const read = promisify(fs.read);
+ const highWater = 512 * 1024;
+ const segmentSize = 8 * highWater;
++const bufferedLimit = 2 * segmentSize;
+ const workers = new Set();
+ const waiting = new Set();
+ let releasing = false;
+@@ -29,13 +31,10 @@ function dispatchCheckpoints() {
+   }
+ }
+ 
+-// A tail of VT escape sequences cannot reconstruct a live menu. Keep every
+-// output and geometry change for this turn in a private temporary file.
+-// The file is never indexed or incorporated in the Claude transcript.
+ export class TurnTerminalReplay {
+   constructor(directory, token, flow = () => {}) {
+     this.file = path.join(directory,token+'.vt');
+-    this.fd = fs.openSync(this.file,'wx+',0o600);
++    this.fd = null;
+     this.stream = token;
+     this.retainedFrom = 0;
+     this.fileStart = 0;
+@@ -43,13 +42,22 @@ export class TurnTerminalReplay {
+     this.bytes = 0;
+     this.editorPaintEnd = 0;
+     this.written = 0;
+-    this.queue = [];
++    this.pages = [];
+     this.flow = flow;
+     this.paused = false;
+     this.closed = new Promise(resolve => { this.onClose = resolve; });
+     this.readers = 0;
++    this.directReaders = 0;
+     this.finished = false;
+-    if (process.platform !== 'win32') fs.unlinkSync(this.file);
++  }
++
++  open(file) {
++    const fd = fs.openSync(file,'wx+',0o600);
++    if (process.platform !== 'win32') {
++      try { fs.unlinkSync(file); }
++      catch (error) { fs.closeSync(fd); throw error; }
++    }
++    return fd;
+   }
+ 
+   enableShared() {
+@@ -60,11 +68,7 @@ export class TurnTerminalReplay {
+   rotate() {
+     if (!this.shared || this.finished || !this.snapshot || this.previous || this.written - this.fileStart < segmentSize) return;
+     const file = path.join(path.dirname(this.file),this.stream+'-'+this.written+'.vt');
+-    const fd = fs.openSync(file,'wx+',0o600);
+-    if (process.platform !== 'win32') {
+-      try { fs.unlinkSync(file); }
+-      catch (error) { fs.closeSync(fd); throw error; }
+-    }
++    const fd = this.open(file);
+     this.previous = {fd:this.fd,file:this.file,start:this.fileStart};
+     this.fd = fd;
+     this.file = file;
+@@ -72,52 +76,88 @@ export class TurnTerminalReplay {
+   }
+ 
+   retirePrevious() {
+-    if (!this.previous || this.reading || this.checkpointBusy || this.snapshot.end < this.fileStart) return;
++    if (!this.previous || this.directReaders || this.reading || this.checkpointBusy || this.snapshot.end < this.fileStart) return;
+     this.retainedFrom = this.fileStart;
+     this.closeFile(this.previous);
+     this.previous = null;
+   }
+ 
++  advance(end) {
++    discard(this.pages,this.written,end);
++    this.written = end;
++  }
++
++  compact() {
++    if (!this.retry || this.finished || this.error || this.checkpointBusy || this.reading || this.writing || this.directReaders ||
++        !this.snapshot || this.snapshot.end - this.written < segmentSize) return;
++    this.retirePrevious();
++    this.closeFile(this);
++    this.fd = null;
++    this.fileStart = this.retainedFrom = this.snapshot.end;
++    this.file = path.join(path.dirname(this.file),this.stream+'-'+this.fileStart+'.vt');
++    this.advance(this.fileStart);
++    this.pressure();
++  }
++
++  pressure() {
++    const limit = this.backoff ? bufferedLimit : highWater;
++    const pending = this.bytes - this.written;
++    const pause = !this.finished && !this.error && pending >= (this.paused ? limit / 2 : limit);
++    if (this.paused === pause) return;
++    this.paused = pause;
++    this.flow(pause);
++  }
++
+   append(frame,wire = JSON.stringify(frame)) {
+     if (this.finished || this.error) return;
+     if (!this.initialSize && frame.type === 'round_terminal_size') this.initialSize = {cols:frame.cols,rows:frame.rows};
+     const chunk = Buffer.from(wire+'\n');
+-    if (this.bytes - this.written + chunk.length > 8 * highWater) {
++    if (this.bytes - this.written + chunk.length > 2 * bufferedLimit) {
+       this.fail(Error('Terminal replay backlog exceeded'));
+       return;
+     }
+-    this.queue.push(chunk);
++    stage(this.pages,this.written,this.bytes,chunk);
+     this.bytes += chunk.length;
+     if (frame.type === 'output' && /❯|\x1b\[7m |\x1b\[(?:0|2)?K/.test(frame.data))
+       this.editorPaintEnd = this.bytes;
+-    if (!this.paused && this.bytes - this.written >= highWater) {
+-      this.paused = true;
+-      this.flow(true);
++    this.scheduleCheckpoint();
++    this.pressure();
++    this.flush();
++  }
++
++  async persist(end) {
++    this.rotate();
++    this.fd ??= this.open(this.file);
++    for (let position = this.written; position < end;) {
++      const data = pageSlice(this.pages,this.written,position,end);
++      const { bytesWritten } = await write(this.fd,data,0,data.length,position-this.fileStart);
++      if (!bytesWritten) throw Object.assign(Error('Terminal replay write stalled'),{code:'EIO'});
++      position += bytesWritten;
+     }
+-    if (!this.writing) this.flush();
++    this.advance(end);
+   }
+ 
+   flush() {
+-    const chunk = this.queue.length === 1 ? this.queue[0] : Buffer.concat(this.queue);
+-    this.queue = [];
+-    this.writing = (async () => {
+-      this.rotate();
+-      let offset = 0;
+-      while (offset < chunk.length) {
+-        const { bytesWritten } = await write(this.fd,chunk,offset,chunk.length-offset,this.written-this.fileStart+offset);
+-        if (!bytesWritten) throw Error('Terminal replay write stalled');
+-        offset += bytesWritten;
+-      }
+-      this.written += offset;
+-      this.scheduleCheckpoint();
+-    })().catch(error => this.fail(error)).finally(() => {
++    if (this.writing || this.retry || this.finished || this.error || this.bytes === this.written) return;
++    this.writing = this.persist(this.bytes).then(() => {
++      if (this.backoff) console.info('[Rounds] Terminal replay storage recovered');
++      this.backoff = 0;
++    },error => {
++      if (this.finished || this.error) return;
++      if (!error?.code || String(error.code).startsWith('ERR_')) return this.fail(error);
++      if (!this.backoff) console.warn('[Rounds] Terminal replay buffered:',error.code ?? 'IO');
++      this.backoff = Math.min(30000,(this.backoff || 250)*2);
++      this.retry = setTimeout(() => {
++        this.retry = null;
++        this.flush();
++      },this.backoff);
++      this.retry.unref();
++    }).finally(() => {
+       this.writing = null;
+-      if (this.paused && (this.error || this.bytes - this.written < highWater / 2)) {
+-        this.paused = false;
+-        this.flow(false);
+-      }
+-      if (this.queue.length && !this.error) this.flush();
+-      else this.closeIfFinished();
++      this.compact();
++      this.pressure();
++      this.flush();
++      this.closeIfFinished();
+     });
+   }
+ 
+@@ -125,7 +165,8 @@ export class TurnTerminalReplay {
+     waiting.delete(this);
+     this.error = error;
+     this.editorProbe?.finish(false);
+-    this.queue = [];
++    clearTimeout(this.retry);
++    this.pressure();
+   }
+ 
+   editorEmpty() {
+@@ -153,7 +194,7 @@ export class TurnTerminalReplay {
+     const threshold = this.shared ? 64*1024 : 256*1024;
+     if (!this.initialSize || this.finished || this.error || this.disabled || this.checkpointBusy ||
+         this.timer || this.retiring || waiting.has(this)) return;
+-    if (this.editorProbe ? this.written < this.editorProbe.end : this.written - (this.scanned ?? 0) < threshold) return;
++    if (!this.editorProbe && this.bytes - (this.scanned ?? 0) < threshold) return;
+     this.timer = setTimeout(() => {
+       this.timer = null;
+       if (this.finished || this.error || this.disabled || this.retiring) return;
+@@ -188,6 +229,7 @@ export class TurnTerminalReplay {
+         if (typeof snapshot.data === 'string') this.snapshot = snapshot;
+         this.checkpointBusy = false;
+         this.retirePrevious();
++        this.compact();
+         this.scheduleCheckpoint();
+         this.idleTimer = setTimeout(() => {
+           this.idle = true;
+@@ -215,17 +257,24 @@ export class TurnTerminalReplay {
+       this.worker.unref();
+     }
+     this.checkpointBusy = true;
+-    this.worker.postMessage({end:this.written,fd:this.fd,start:this.fileStart,previous:this.previous});
++    this.worker.postMessage({end:this.bytes,fd:this.fd,start:this.fileStart,previous:this.previous,
++      written:this.written,pages:this.pages});
+   }
+ 
+   async replay(ws, send, start = 0, end = this.bytes, throttle = undefined) {
+     this.readers++;
++    if (!throttle) this.directReaders++;
+     try {
+       // Snapshot the upper bound synchronously with subscriber registration.
+       // Later frames are queued by the subscriber while this stream drains.
+       if (start < 0 || start > end || end > this.bytes) throw Error('Invalid terminal cursor');
+-      while (!this.error && this.written < end) await this.writing;
+       if (this.error) throw this.error;
++      if (!throttle && !start && this.retainedFrom && this.snapshot?.end <= end && ws.readyState === 1) {
++        const {cols,rows,data,end:boundary} = this.snapshot;
++        send(ws,{type:'round_terminal_size',cols,rows},0);
++        send(ws,{type:'output',data:'\x1bc'+data},boundary);
++        start = boundary;
++      }
+       const block = Buffer.allocUnsafe(Math.min(65536,end));
+       const decoder = new StringDecoder('utf8');
+       let tail = '';
+@@ -234,17 +283,24 @@ export class TurnTerminalReplay {
+           if (throttle) return;
+           throw Error('Terminal cursor expired');
+         }
+-        const previous = offset < this.fileStart;
+-        const fd = previous ? this.previous.fd : this.fd;
+-        const position = offset - (previous ? this.previous.start : this.fileStart);
+-        const limit = previous ? Math.min(this.fileStart,end) : end;
+-        this.reading++;
+         let bytesRead;
+-        try {
+-          ({ bytesRead } = await read(fd,block,0,Math.min(block.length,limit-offset),position));
+-        } finally {
+-          this.reading--;
+-          this.retirePrevious();
++        if (offset >= this.written) {
++          const data = pageSlice(this.pages,this.written,offset,end);
++          block.set(data);
++          bytesRead = data.length;
++        } else {
++          const previous = offset < this.fileStart;
++          const fd = previous ? this.previous.fd : this.fd;
++          const position = offset - (previous ? this.previous.start : this.fileStart);
++          const limit = Math.min(previous ? this.fileStart : this.written,end);
++          this.reading++;
++          try {
++            ({ bytesRead } = await read(fd,block,0,Math.min(block.length,limit-offset),position));
++          } finally {
++            this.reading--;
++            this.retirePrevious();
++            this.compact();
++          }
+         }
+         if (!bytesRead) throw Error('Incomplete terminal replay');
+         offset += bytesRead;
+@@ -263,6 +319,11 @@ export class TurnTerminalReplay {
+       }
+       if (ws.readyState === 1 && (tail || decoder.end())) throw Error('Incomplete terminal replay');
+     } finally {
++      if (!throttle) {
++        this.directReaders--;
++        this.retirePrevious();
++        this.compact();
++      }
+       this.readers--;
+       this.closeIfFinished();
+     }
+@@ -270,6 +331,8 @@ export class TurnTerminalReplay {
+ 
+   finish() {
+     this.finished = true;
++    clearTimeout(this.retry);
++    this.pressure();
+     this.editorProbe?.finish(false);
+     waiting.delete(this);
+     clearTimeout(this.idleTimer);
+@@ -281,6 +344,7 @@ export class TurnTerminalReplay {
+   }
+ 
+   closeFile({fd,file}) {
++    if (fd == null) return;
+     try {
+       fs.closeSync(fd);
+       if (process.platform === 'win32') fs.rmSync(file,{force:true});
+@@ -290,10 +354,13 @@ export class TurnTerminalReplay {
+   }
+ 
+   closeIfFinished() {
+-    if (!this.finished || this.readers || this.writing || this.fd == null) return;
++    if (!this.finished || this.readers || this.writing || !this.onClose) return;
+     if (this.previous) this.closeFile(this.previous);
+     this.closeFile(this);
++    this.pages = [];
++    this.previous = null;
+     this.fd = null;
+     this.onClose();
++    this.onClose = null;
+   }
+ }
+diff --git a/server/modules/websocket/services/terminal-checkpoint.js b/server/modules/websocket/services/terminal-checkpoint.js
+index bb71189..2e0115d 100644
+--- a/server/modules/websocket/services/terminal-checkpoint.js
++++ b/server/modules/websocket/services/terminal-checkpoint.js
+@@ -2,6 +2,7 @@ import { parentPort, workerData } from 'node:worker_threads';
+ import fs from 'node:fs';
+ import Headless from '@xterm/headless';
+ import Serialize from '@xterm/addon-serialize';
++import { pageSlice } from './terminal-pages.js';
+ 
+ const terminal = new Headless.Terminal({
+   allowProposedApi:true,cols:workerData.seed?.cols ?? workerData.cols,rows:workerData.seed?.rows ?? workerData.rows,
+@@ -28,7 +29,7 @@ function emptyEditor() {
+     border(row-1) && border(row+1));
+ }
+ 
+-parentPort.on('message', async ({end,fd,start:boundary,previous}) => {
++parentPort.on('message', async ({end,fd,start:boundary,previous,written,pages}) => {
+   if (workerData.seed) {
+     await write(workerData.seed.data);
+     position = workerData.seed.end;
+@@ -38,9 +39,16 @@ parentPort.on('message', async ({end,fd,start:boundary,previous}) => {
+   let parts = [];
+   while (position < end) {
+     const older = position < boundary;
+-    const limit = older ? Math.min(boundary,end) : end;
++    const limit = older ? boundary : written;
+     const offset = position - (older ? previous.start : boundary);
+-    const count = fs.readSync(older ? previous.fd : fd,block,0,Math.min(block.length,limit-position),offset);
++    let count;
++    if (position >= written) {
++      const data = pageSlice(pages,written,position,end);
++      block.set(data);
++      count = data.length;
++    } else {
++      count = fs.readSync(older ? previous.fd : fd,block,0,Math.min(block.length,limit-position),offset);
++    }
+     if (!count) throw Error('Incomplete terminal journal');
+     position += count;
+     let start = 0;
+diff --git a/server/modules/websocket/services/terminal-pages.js b/server/modules/websocket/services/terminal-pages.js
+new file mode 100644
+index 0000000..75b9c68
+--- /dev/null
++++ b/server/modules/websocket/services/terminal-pages.js
+@@ -0,0 +1,25 @@
++const pageSize = 64 * 1024;
++const pageNumber = position => Math.floor(position / pageSize);
++
++export function pageSlice(pages, boundary, position, end) {
++  const page = pages[pageNumber(position) - pageNumber(boundary)];
++  const offset = position % pageSize;
++  return page.subarray(offset, offset + end - position);
++}
++
++export function stage(pages, boundary, position, chunk) {
++  let offset = 0;
++  while (offset < chunk.length) {
++    const slot = pageNumber(position) - pageNumber(boundary);
++    const page = pages[slot] ??= new Uint8Array(new SharedArrayBuffer(pageSize));
++    const start = position % pageSize;
++    const count = Math.min(pageSize - start,chunk.length - offset);
++    page.set(chunk.subarray(offset,offset+count),start);
++    offset += count;
++    position += count;
++  }
++}
++
++export function discard(pages, boundary, end) {
++  pages.splice(0,pageNumber(end) - pageNumber(boundary));
++}
+diff --git a/server/modules/websocket/tests/round-background.test.js b/server/modules/websocket/tests/round-background.test.js
+index 666a0e6..df23079 100644
+--- a/server/modules/websocket/tests/round-background.test.js
++++ b/server/modules/websocket/tests/round-background.test.js
+@@ -9,17 +9,25 @@ import {test} from 'node:test';
+ import {setTimeout as delay} from 'node:timers/promises';
+ 
+ const cli = process.env.IGEMINI_TEST_CLAUDE_CLI;
++const testStorage = process.env.IGEMINI_TEST_REPLAY_FAULT === '1';
+ class Terminal extends EventEmitter {
+   readyState=1;
+   text='';
+-  send(frame) { const msg=JSON.parse(frame); if (msg.type==='output') this.text+=msg.data; }
++  send(frame) {
++    const msg = JSON.parse(frame);
++    if (msg.type==='output') this.text+=msg.data;
++    if (msg.type==='round_terminal_control') this.control = msg;
++    if (msg.type==='round_terminal_ready') this.ready = true;
++    if (msg.type==='round_terminal_mark') this.ack?.(this,msg);
++  }
+   close() { this.readyState=3; this.emit('close'); }
+ }
+ async function until(check,label) {
+   for (let attempt=0;attempt<400;attempt++) { if (check()) return; await delay(50); }
+   throw Error('Timeout: '+label);
+ }
+-for (const bare of [true,false]) test((bare ? 'bare CLI' : 'managed Shell')+' submits once while busy and consumes a background notification', {skip:!cli,timeout:75000},async () => {
++for (const bare of [true,false]) test((bare ? 'bare CLI' : 'managed Shell')+' submits once while busy and consumes a background notification', {skip:!cli,timeout:75000},async context => {
++  const fault = testStorage && !bare;
+   const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ig-wake-test-')));
+   const cwd=path.join(home,'project'),config=path.join(home,'.claude-igemini');
+   fs.mkdirSync(config); fs.mkdirSync(cwd);
+@@ -64,11 +72,25 @@ for (const bare of [true,false]) test((bare ? 'bare CLI' : 'managed Shell')+' su
+   });
+   await new Promise((resolve,reject)=>model.once('error',reject).listen(0,'127.0.0.1',resolve));
+   process.env.ANTHROPIC_BASE_URL='http://127.0.0.1:'+model.address().port;
++  const options = fault ? {shared:1,delivery:1,reader:1} : {};
++  let replay, acknowledge;
++  if (fault) {
++    process.env.IGEMINI_SHARED_SHELL = '1';
++    const {TurnTerminalReplay} = await import('../services/round-terminal-replay.js');
++    const persist = TurnTerminalReplay.prototype.persist;
++    context.mock.method(TurnTerminalReplay.prototype,'persist',async function(end) {
++      replay = this;
++      if (this.written) throw Object.assign(Error('fixture'),{code:'ENOSPC'});
++      await persist.call(this,end);
++    });
++    ({acknowledge} = await import('../services/terminal-delivery.js'));
++  }
+   const {initializeDatabase,sessionsDb,projectsDb}=bare ? {} : await import('../../database/index.js');
+   const {initializeSessionCopies}=bare ? {} : await import('../../session-copies/index.js');
+   const {attachConsole,shutdownRoundTerminals}=bare ? {} : await import('../services/round-shell.js');
+   const {currentRound,observe}=bare ? {} : await import('../services/session-rounds.js');
+   const owner=randomUUID(),peer=randomUUID(),terminal=new Terminal();
++  terminal.ack = acknowledge;
+   let detach, native, nativeExit;
+   try {
+     let id=randomUUID();
+@@ -84,20 +106,34 @@ for (const bare of [true,false]) test((bare ? 'bare CLI' : 'managed Shell')+' su
+       nativeExit=new Promise(resolve=>native.onExit(resolve));
+       native.onData(data=>{terminal.text+=data;});
+     }
+-    const write=bare ? msg=>native.write(msg.data) : await attachConsole(terminal,1,{sessionId:id,clientId:owner,cols:100,rows:32});
+-    const type=data=>write({type:'input',data});
++    const write=bare ? msg=>native.write(msg.data) : await attachConsole(terminal,1,{sessionId:id,clientId:owner,cols:100,rows:32,...options});
++    const type=data=>write({type:'input',data,controlEpoch:terminal.control?.controlEpoch});
+     await until(()=>terminal.text.includes('2.1.220'),'pinned welcome');
+     await delay(450);
+     if(terminal.text.includes('Yes, I trust this folder')){type('\r');await delay(650);}
+     type(prompt);await delay(170);type('\r');
+     await until(()=>foreground,'background command started');
+     await delay(700);
+-    const guest=new Terminal();
++    let guest=new Terminal();
++    guest.ack = acknowledge;
+     const firstRun=bare ? null : currentRound(id);
+     if (!bare) {
+       assert(firstRun);
+-      const other=await attachConsole(guest,1,{sessionId:id,clientId:peer,cols:100,rows:32});
+-      other({type:'input',data:'other-client\r'});
++      const join = () => attachConsole(guest,1,{sessionId:id,clientId:peer,cols:100,rows:32,...options});
++      let other=await join();
++      if (fault) {
++        const stream = replay.stream;
++        await until(()=>guest.ready && guest.control?.mirror && guest.text.length>0,'mirror while storage failed');
++        assert.ok(replay.backoff && !replay.error);
++        guest.close();
++        guest = new Terminal();
++        guest.ack = acknowledge;
++        other = await join();
++        await until(()=>guest.ready && guest.control?.mirror && guest.text.length>0,'same live mirror after reconnect');
++        assert.equal(replay.stream,stream);
++        assert.equal(guest.control.instanceId,terminal.control.instanceId);
++      }
++      other({type:'input',data:'other-client\r',controlEpoch:guest.control?.controlEpoch});
+     }
+     type(draft);await delay(200);type('\r');
+     await until(()=>drafts===1 && releaseDraft,'one Enter accepted while background task is active');
+@@ -113,6 +149,7 @@ for (const bare of [true,false]) test((bare ? 'bare CLI' : 'managed Shell')+' su
+     await until(()=>notifications>0 || terminal.text.includes('RUN_IN_PROGRESS'),'notification delivered or blocked');
+     assert(!terminal.text.includes('RUN_IN_PROGRESS'),'unexpected hook rejection');
+     await until(()=>terminal.text.includes(wake) && (bare || !currentRound(id)),'final wake rendered and published');
++    if (fault) await until(()=>guest.text.includes(wake),'reconnected mirror sees background notification');
+     assert.equal(notifications,1);assert.equal(drafts,1);assert.equal(followups,1);
+     if (!bare) {
+       assert.equal(states.at(-1).outcome,'completed');
+diff --git a/server/modules/websocket/tests/round-terminal-replay.test.js b/server/modules/websocket/tests/round-terminal-replay.test.js
+index 2a8a4c6..62e309f 100644
+--- a/server/modules/websocket/tests/round-terminal-replay.test.js
++++ b/server/modules/websocket/tests/round-terminal-replay.test.js
+@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
+ import { EventEmitter } from 'node:events';
+ import { startHeartbeat } from '../services/socket-heartbeat.js';
+ import fs from 'node:fs/promises';
++import { fstatSync, writeSync } from 'node:fs';
+ import os from 'node:os';
+ import path from 'node:path';
+ import test from 'node:test';
+@@ -83,16 +84,228 @@ test('closing a reader does not close the replay descriptor for another client',
+   assert.deepEqual(await capture(replay),frames);
+ });
+ 
+-test('overload is explicit rather than reporting a partial snapshot as ready',async context => {
++test('a burst beyond the old four MiB backlog remains complete and ordered',async context => {
++  const pressure = [];
++  const replay = await fixture(context,paused => pressure.push(paused));
++  const frames = Array.from({length:100},(_,index) => ({type:'output',data:index+'🌏'.repeat(15000)}));
++  frames.forEach(frame => replay.append(frame));
++  assert.deepEqual(await capture(replay),frames);
++  await waitFor(() => replay.written === replay.bytes && !replay.writing);
++  assert.deepEqual(await capture(replay),frames);
++  assert.deepEqual(pressure,[true,false]);
++});
++
++test('ignoring sustained backpressure fails closed rather than reporting a partial snapshot as ready',async context => {
+   const pressure = [];
+   const replay = await fixture(context,paused => pressure.push(paused));
+   const frame = {type:'output',data:'x'.repeat(600_000)};
+-  for (let index=0;index<10;index++) replay.append(frame);
++  for (let index=0;index<30;index++) replay.append(frame);
+   await assert.rejects(capture(replay),/backlog/);
+   await replay.finish();
+   assert.deepEqual(pressure,[true,false]);
+ });
+ 
++const noSpace = () => Object.assign(Error('fixture'),{code:'ENOSPC'});
++
++test('a pending disk write never delays a new peer or exposes an uncommitted cursor twice',async context => {
++  const replay = await fixture(context);
++  let release;
++  const hold = new Promise(resolve => { release = resolve; });
++  context.after(release);
++  const persist = replay.persist.bind(replay);
++  context.mock.method(replay,'persist',async end => {
++    await hold;
++    await persist(end);
++  },{times:1});
++  const first = {type:'output',data:'first'};
++  replay.append(first);
++  const owner = subscribe(replay,{shared:true});
++  const viewer = subscribe(replay,{shared:true,mirror:true});
++  await waitFor(() => owner.ready() && viewer.ready());
++  assert.ok(owner.writable() && !viewer.writable());
++  const marker = viewer.frames.find(frame => frame.type === 'round_terminal_mark');
++  assert.equal(marker.offset,replay.bytes);
++  viewer.peer.release();
++  const second = {type:'output',data:'second'};
++  replay.append(second);
++  owner.peer.push(second);
++  const back = subscribe(replay,{shared:true,mirror:true,resume:marker});
++  await waitFor(back.ready);
++  assert.equal(replay.written,0);
++  release();
++  await waitFor(() => !replay.writing);
++  assert.equal(back.output(),'second');
++  assert.equal(owner.output(),'firstsecond');
++  owner.peer.release();
++  back.peer.release();
++});
++
++test('a torn VT record is invisible to simultaneous readers before, during and after storage repair',async context => {
++  const replay = await fixture(context);
++  const first = {type:'output',data:'start'};
++  replay.append(first);
++  await replay.writing;
++  const boundary = replay.bytes;
++  let release;
++  const hold = new Promise(resolve => { release = resolve; });
++  context.after(release);
++  const persist = replay.persist.bind(replay);
++  let attempts = 0;
++  context.mock.method(replay,'persist',async end => {
++    if (++attempts === 1) {
++      writeSync(replay.fd,Buffer.alloc(4096-boundary,33),0,4096-boundary,boundary);
++      throw noSpace();
++    }
++    await hold;
++    await persist(end);
++  });
++  const torn = {type:'output',data:'中🌍'.repeat(26000)+'\r\n'};
++  const next = {type:'output',data:'still alive'};
++  replay.append(torn);
++  await replay.writing;
++  assert.equal(fstatSync(replay.fd).size,4096);
++  assert.equal(replay.written,boundary);
++  const before = capture(replay);
++  replay.append(next);
++  assert.deepEqual(await before,[first,torn]);
++  assert.deepEqual(await capture(replay),[first,torn,next]);
++  await waitFor(() => attempts === 2);
++  const live = {type:'output',data:'repair in flight'};
++  replay.append(live);
++  const after = capture(replay);
++  release();
++  await waitFor(() => !replay.writing && replay.written === replay.bytes);
++  assert.equal(fstatSync(replay.fd).size,replay.bytes);
++  assert.deepEqual(await after,[first,torn,next,live]);
++  assert.deepEqual(await capture(replay),[first,torn,next,live]);
++  const resumed = [];
++  await replay.replay(socket(),(_peer,frame) => resumed.push(frame),boundary);
++  assert.deepEqual(resumed,[torn,next,live]);
++  assert.equal(replay.pages.length,1);
++});
++
++test('no writable file: a shared shell compacts only verified screens, tracks drafts and resumes live',async context => {
++  const replay = await fixture(context);
++  replay.enableShared();
++  let full = true;
++  const open = replay.open.bind(replay);
++  context.mock.method(replay,'open',file => {
++    if (full) throw noSpace();
++    return open(file);
++  });
++  replay.append({type:'round_terminal_size',cols:80,rows:24});
++  await replay.writing;
++  assert.equal(replay.fd,null);
++  const resume = {stream:replay.stream,offset:replay.bytes};
++  for (let pass=0;pass<3;pass++) {
++    for (let count=0;count<70;count++) replay.append({type:'output',data:'\r'.repeat(32000)});
++    replay.append({type:'output',data:'\r\nmarker-'+pass});
++    const boundary = replay.bytes;
++    await waitFor(() => replay.retainedFrom === boundary);
++    assert.ok(!replay.error && replay.pages.length <= 1);
++  }
++  const rule = '─'.repeat(80);
++  const draw = text => replay.append({type:'output',data:'\x1b[2J\x1b[H'+rule+'\r\n❯\u00a0'+text+'\r\n'+rule+'\x1b[2;3H'});
++  draw('protected');
++  assert.equal(await replay.editorEmpty(),false);
++  draw('');
++  assert.equal(await replay.editorEmpty(),true);
++  const view = subscribe(replay,{shared:true,resume});
++  await waitFor(view.ready);
++  assert.equal(view.frames[0].retained,false);
++  assert.ok(view.writable());
++  const live = {type:'output',data:'live marker'};
++  replay.append(live);
++  view.peer.push(live);
++  await waitFor(() => view.output().endsWith(live.data));
++  assert.equal(view.output().split(live.data).length,2);
++  full = false;
++  await waitFor(() => replay.fd != null && replay.written === replay.bytes);
++  const result = [];
++  await replay.replay(socket(),(_peer,frame)=>result.push(frame),replay.retainedFrom);
++  assert.equal(result.at(-1).data,live.data);
++  view.peer.release();
++});
++
++test('a stalled standalone shell waits for a complete screen and restores the exact tail for older clients',async context => {
++  const replay = await fixture(context);
++  context.mock.method(replay,'open',() => {throw noSpace();});
++  const size = {type:'round_terminal_size',cols:100,rows:32};
++  replay.append(size);
++  await replay.writing;
++  for (let count=0;count<70;count++) replay.append({type:'output',data:'\r'.repeat(32000)});
++  replay.append({type:'output',data:'\x1b['});
++  await waitFor(() => replay.scanned === replay.bytes);
++  assert.equal(replay.retainedFrom,0);
++  assert.ok(!replay.snapshot);
++  replay.append({type:'output',data:'0msafe'});
++  await replay.editorEmpty();
++  await waitFor(() => replay.retainedFrom === replay.bytes);
++  const tail = {type:'output',data:'continued'};
++  replay.append(tail);
++  const frames = await capture(replay);
++  assert.deepEqual(frames[0],size);
++  assert.ok(frames[1].data.includes('safe'));
++  assert.deepEqual(frames.slice(2),[tail]);
++});
++
++test('a failed segment rotation preserves the prior file and reconnect cursor',async context => {
++  const replay = await fixture(context);
++  replay.enableShared();
++  replay.append({type:'round_terminal_size',cols:80,rows:24});
++  for (let count=0;count<70;count++) replay.append({type:'output',data:'\r'.repeat(32000)});
++  await waitFor(() => replay.snapshot?.end === replay.bytes && replay.written === replay.bytes);
++  const offset = replay.bytes;
++  context.mock.method(replay,'open',() => {throw noSpace();},{times:1});
++  const extra = {type:'output',data:'ends here'};
++  replay.append(extra);
++  await replay.writing;
++  assert.ok(replay.retry && !replay.error);
++  const result = [];
++  await replay.replay(socket(),(_peer,frame) => result.push(frame),offset);
++  assert.deepEqual(result,[extra]);
++  await waitFor(() => !replay.writing && replay.written === replay.bytes);
++  assert.equal(replay.fileStart,offset);
++  assert.notEqual(replay.fd,null);
++});
++
++test('non-shared pressure pauses just this terminal, then drains in order after recovery',async context => {
++  const paused = [];
++  const replay = await fixture(context,flag => paused.push(flag));
++  const another = await fixture(context);
++  context.mock.method(replay,'open',() => {throw noSpace();},{times:1});
++  const first = {type:'output',data:'start'};
++  replay.append(first);
++  await replay.writing;
++  const frames = [first];
++  while (!paused.length && frames.length < 180) {
++    const frame = {type:'output',data:frames.length+'x'.repeat(60000)};
++    frames.push(frame);
++    replay.append(frame);
++  }
++  assert.deepEqual(paused,[true]);
++  another.append(first);
++  assert.deepEqual(await capture(another),[first]);
++  assert.deepEqual(await capture(replay),frames);
++  await waitFor(() => replay.written === replay.bytes && !replay.writing);
++  assert.deepEqual(paused,[true,false]);
++  assert.deepEqual(await capture(replay),frames);
++});
++
++test('closing during storage failure cancels retries without stranding active readers',async context => {
++  const replay = await fixture(context);
++  const open = context.mock.method(replay,'open',() => {throw noSpace();});
++  const frame = {type:'output',data:'buffered'};
++  replay.append(frame);
++  await replay.writing;
++  const read = capture(replay);
++  await Promise.all([replay.finish(),replay.finish()]);
++  assert.deepEqual(await read,[frame]);
++  await delay(550);
++  assert.equal(open.mock.callCount(),1);
++  assert.equal(replay.pages.length,0);
++});
++
+ async function waitFor(condition) {
+   for (let retry=0;retry<500;retry++) {
+     if (condition()) return;
