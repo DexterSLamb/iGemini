@@ -1,24 +1,30 @@
 ﻿param(
-  [ValidateSet('Driver','Cold','Offline')][string]$Phase = 'Driver',
-  [string]$ProbeAddress
+  [ValidateSet('Driver','Cold','OfflineCheck','Offline')][string]$Phase = 'Driver',
+  [string]$ProbeAddress,
+  [string]$ExpectedSid
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-if ($PSVersionTable.PSVersion.Major -ne 5 -or -not [Environment]::Is64BitProcess) {
+if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1 -or
+    -not [Environment]::Is64BitProcess) {
   throw 'Run with Windows PowerShell 5.1 x64'
+}
+if ($Phase -in 'OfflineCheck','Offline') {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+  if ($identity.User.Value -ne $ExpectedSid -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Expected the isolated non-administrator account'
+  }
+  if (-not $env:SystemRoot -or -not $env:ProgramFiles -or -not $env:USERPROFILE -or
+      $env:USERPROFILE -ne [Environment]::GetFolderPath('UserProfile') -or
+      $env:GITHUB_WORKSPACE -or $env:GITHUB_SHA -or $env:RUNNER_TEMP) {
+    throw 'Missing Windows profile or inherited runner environment'
+  }
 }
 $source = (Resolve-Path "$PSScriptRoot\..\..\..").Path
 $version = (Get-Content "$PSScriptRoot\VERSION" -Raw).Trim()
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version' }
 $binary = "iGemini-Setup-x64-v$version.exe"
-$compiler = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'
-$probeScript = @('[Setup]', 'AppName=iGemini', 'AppVersion=1', 'DefaultDirName={autopf}\iGemini')
-$probeOutput = $probeScript | & $compiler '/O-' '-'
-$probeExit = $LASTEXITCODE
-$engine = @($probeOutput | Where-Object { $_ -match '^\s*Compiler engine version:' })
-if ($probeExit -ne 0 -or $engine.Count -ne 1 -or $engine[0] -cne 'Compiler engine version: Inno Setup 6.7.1') {
-  throw "Expected Inno Setup 6.7.1 (ISCC exit=$probeExit, version lines=$($engine.Count))"
-}
 
 function Test-Egress([bool]$Blocked) {
   $socket = [Net.Sockets.TcpClient]::new()
@@ -31,6 +37,21 @@ function Test-Egress([bool]$Blocked) {
         $failure.SocketErrorCode -ne [Net.Sockets.SocketError]::AccessDenied) { throw }
     Write-Host 'Outbound network blocked by OS policy'
   } finally { $socket.Dispose() }
+}
+
+if ($Phase -in 'OfflineCheck','Offline') { Test-Egress $true }
+$compiler = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'
+$probeScript = @('[Setup]', 'AppName=iGemini', 'AppVersion=1', 'DefaultDirName={autopf}\iGemini')
+$probeOutput = $probeScript | & $compiler '/O-' '-'
+$probeExit = $LASTEXITCODE
+$engine = @($probeOutput | Where-Object { $_ -match '^\s*Compiler engine version:' })
+if ($probeExit -ne 0 -or $engine.Count -ne 1 -or $engine[0] -cne 'Compiler engine version: Inno Setup 6.7.1') {
+  throw "Expected Inno Setup 6.7.1 (ISCC exit=$probeExit, version lines=$($engine.Count))"
+}
+
+if ($Phase -eq 'OfflineCheck') {
+  [Console]::Out.WriteLine('OfflineCheck verified')
+  exit 0
 }
 
 if ($Phase -ne 'Driver') {
@@ -57,7 +78,38 @@ if ($Phase -ne 'Driver') {
       throw "Wrong file version: $target"
     }
   }
+  [Console]::Out.WriteLine("$Phase verified")
   exit 0
+}
+
+function Invoke-OfflinePhase([ValidateSet('OfflineCheck','Offline')][string]$Mode) {
+  $start = [Diagnostics.ProcessStartInfo]::new()
+  $start.FileName = $ps
+  $start.Arguments = '-NoProfile -NonInteractive -File "{0}" -Phase {1} -ProbeAddress {2} -ExpectedSid {3}' -f
+    "$offline\$entry", $Mode, $ProbeAddress, $sid
+  $start.WorkingDirectory = $offline
+  $start.UseShellExecute = $false
+  $start.UserName = $account
+  $start.Domain = $env:COMPUTERNAME
+  $start.Password = $password
+  $start.LoadUserProfile = $true
+  $start.RedirectStandardInput = $true
+  $start.RedirectStandardOutput = $true
+  $start.RedirectStandardError = $true
+  $process = [Diagnostics.Process]::Start($start)
+  try {
+    $process.StandardInput.Close()
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    $process.WaitForExit()
+    $lines = ($stdout.GetAwaiter().GetResult() -replace '\x00','') -split '\r?\n'
+    $diagnostics = ($stderr.GetAwaiter().GetResult() -replace '\x00','') -split '\r?\n'
+    $lines | Select-Object -Last 24
+    if ($process.ExitCode -ne 0 -or $lines -cnotcontains "$Mode verified") {
+      $diagnostics | Select-Object -Last 24
+      throw "$Mode failed or missing verification (exit=$($process.ExitCode))"
+    }
+  } finally { $process.Dispose() }
 }
 
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
@@ -86,23 +138,23 @@ foreach ($work in $cold,$offline) {
   git checkout-index --all "--prefix=$($work.Replace('\','/'))/src/"
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$work\$entry")) { throw 'Source export failed' }
 }
-$ps = "$PSHOME\powershell.exe"
-& $ps -NoProfile -NonInteractive -File "$cold\$entry" -Phase Cold -ProbeAddress $ProbeAddress
-if ($LASTEXITCODE -ne 0) { throw 'Cold build failed' }
-
-$cache = "$cold\inputs\win-x64"
-$transfer = "$offline\inputs\win-x64"
-New-Item -ItemType Directory -Path "$transfer\npm" | Out-Null
-foreach ($item in Get-ChildItem -LiteralPath $cache -Force) {
-  if ($item.Name -eq 'npm') { continue }
-  if ($item.PSIsContainer -and $item.Name -match '^cp312-[a-f0-9]{64}$') {
-    New-Item -ItemType Directory -Path "$transfer\$($item.Name)" | Out-Null
-    Copy-Item "$($item.FullName)\*.whl" "$transfer\$($item.Name)"
-  } elseif (-not $item.PSIsContainer -and $item.Name -match '^(?:[a-f0-9]{64}|[a-f0-9]{128})$') {
-    Copy-Item -LiteralPath $item.FullName -Destination $transfer
-  } else { throw 'Unexpected build cache entry' }
+function Copy-OfflineInputs {
+  $cache = "$cold\inputs\win-x64"
+  $transfer = "$offline\inputs\win-x64"
+  New-Item -ItemType Directory -Path "$transfer\npm" | Out-Null
+  foreach ($item in Get-ChildItem -LiteralPath $cache -Force) {
+    if ($item.Name -eq 'npm') { continue }
+    if ($item.PSIsContainer -and $item.Name -match '^cp312-[a-f0-9]{64}$') {
+      New-Item -ItemType Directory -Path "$transfer\$($item.Name)" | Out-Null
+      Copy-Item "$($item.FullName)\*.whl" "$transfer\$($item.Name)"
+    } elseif (-not $item.PSIsContainer -and $item.Name -match '^(?:[a-f0-9]{64}|[a-f0-9]{128})$') {
+      Copy-Item -LiteralPath $item.FullName -Destination $transfer
+    } else { throw 'Unexpected build cache entry' }
+  }
+  Copy-Item -LiteralPath "$cache\npm\_cacache" -Destination "$transfer\npm" -Recurse
 }
-Copy-Item -LiteralPath "$cache\npm\_cacache" -Destination "$transfer\npm" -Recurse
+$ps = "$PSHOME\powershell.exe"
+Test-Egress $false
 $account = "ig-$nonce"
 $rule = "ig-offline-$nonce"
 $password = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'aA1!') -AsPlainText -Force
@@ -116,25 +168,13 @@ try {
   icacls $offline /grant "*$($sid):(OI)(CI)M" | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Offline workspace ACL failed' }
   New-NetFirewallRule -Name $rule -DisplayName $rule -Profile Any -Action Block -Direction Outbound -LocalUser "D:(A;;CC;;;$sid)" | Out-Null
-  $credential = [PSCredential]::new("$env:COMPUTERNAME\$account", $password)
-  $arguments = "-NoProfile -NonInteractive -File $offline\$entry -Phase Offline -ProbeAddress $ProbeAddress"
-  $launch = @{
-    FilePath = $ps
-    ArgumentList = $arguments
-    Credential = $credential
-    LoadUserProfile = $true
-    UseNewEnvironment = $true
-    WorkingDirectory = $offline
-    RedirectStandardOutput = "$root\offline.out"
-    RedirectStandardError = "$root\offline.err"
-  }
-  $job = Start-Process @launch -Wait -PassThru
-  Get-Content "$root\offline.out" -Tail 24
-  if ($job.ExitCode -ne 0) {
-    Get-Content "$root\offline.err" -Tail 24
-    throw 'Offline build failed'
-  }
+  Invoke-OfflinePhase OfflineCheck
+  & $ps -NoProfile -NonInteractive -File "$cold\$entry" -Phase Cold -ProbeAddress $ProbeAddress
+  if ($LASTEXITCODE -ne 0) { throw 'Cold build failed' }
+  Copy-OfflineInputs
+  Invoke-OfflinePhase Offline
 } finally {
+  $password.Dispose()
   try { Remove-LocalUser -SID $user.SID } finally {
     Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
   }
