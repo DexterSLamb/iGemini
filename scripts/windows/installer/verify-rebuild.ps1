@@ -12,8 +12,12 @@ $version = (Get-Content "$PSScriptRoot\VERSION" -Raw).Trim()
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version' }
 $binary = "iGemini-Setup-x64-v$version.exe"
 $compiler = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'
-if ((Get-Item -LiteralPath $compiler).VersionInfo.FileVersion -notmatch '^6\.7\.1(\D|$)') {
-  throw 'This payload verifier requires Inno Setup 6.7.1'
+$probeScript = @('[Setup]', 'AppName=iGemini', 'AppVersion=1', 'DefaultDirName={autopf}\iGemini')
+$probeOutput = $probeScript | & $compiler '/O-' '-'
+$probeExit = $LASTEXITCODE
+$engine = @($probeOutput | Where-Object { $_ -match '^\s*Compiler engine version:' })
+if ($probeExit -ne 0 -or $engine.Count -ne 1 -or $engine[0] -cne 'Compiler engine version: Inno Setup 6.7.1') {
+  throw "Expected Inno Setup 6.7.1 (ISCC exit=$probeExit, version lines=$($engine.Count))"
 }
 
 function Test-Egress([bool]$Blocked) {
