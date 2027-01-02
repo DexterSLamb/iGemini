@@ -54,6 +54,7 @@ SHELL_PATCHES = (
     "200-shell-reader-reflow.patch",
     "205-shell-projection.patch",
     "210-terminal-resilience.patch",
+    "215-markdown-ranges.patch",
 )
 
 
